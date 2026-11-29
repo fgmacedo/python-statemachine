@@ -44,6 +44,11 @@ def humanize_id(id: str) -> str:
     return _SEPARATOR_RE.sub(" ", id).strip().capitalize()
 
 
+def _is_sync_bridge_loop() -> bool:
+    """Whether the current loop runs only during synchronous state machine calls."""
+    return asyncio.get_running_loop() is getattr(_cached_loop, "loop", None)
+
+
 def run_async_from_sync(coroutine: "Any") -> "Any":
     """
     Compatibility layer to run an async coroutine from a synchronous context.

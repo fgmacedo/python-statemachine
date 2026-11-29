@@ -19,6 +19,9 @@ from typing import TYPE_CHECKING
 from typing import Any
 from typing import runtime_checkable
 
+from .contrib.timeout import _Timeout
+from .utils import _is_sync_bridge_loop
+
 try:
     from typing import Protocol
 except ImportError:  # pragma: no cover
@@ -463,7 +466,10 @@ class InvokeManager:
         invocation: Invocation,
     ):
         try:
-            if handler is not None and _has_async_run(handler):
+            if isinstance(handler, _Timeout) and not _is_sync_bridge_loop():
+                await handler._run_async(ctx)
+                result = None
+            elif handler is not None and _has_async_run(handler):
                 # Async IInvoke: call run() and await the coroutine directly
                 # on the event loop (no executor needed).
                 result = await handler.run(ctx)
