@@ -1,11 +1,15 @@
 """Tests for the timeout contrib module."""
 
+import asyncio
 import threading
+from concurrent.futures import Future
+from contextlib import closing
 
 import pytest
 from statemachine.contrib.timeout import _Timeout
 from statemachine.contrib.timeout import timeout
 
+from statemachine import Event
 from statemachine import State
 from statemachine import StateChart
 
@@ -33,6 +37,33 @@ class TestTimeoutValidation:
 
 class TestTimeoutBasic:
     """Timeout fires done.invoke.<state> when no custom event is specified."""
+
+    async def test_only_sync_handler_uses_executor(self, mocker):
+        loop = asyncio.get_running_loop()
+        run_in_executor = mocker.spy(loop, "run_in_executor")
+        completed = loop.create_future()
+
+        class SyncHandler:
+            def run(self, ctx):
+                return threading.get_ident()
+
+        class SM(StateChart):
+            waiting = State(initial=True, invoke=timeout(0.01))
+            working = State(invoke=SyncHandler())
+            done = State(final=True)
+            done_invoke_waiting = waiting.to(working)
+            done_invoke_working = working.to(done)
+
+            async def on_enter_done(self, data):
+                completed.set_result(data)
+
+        sm = SM()
+        await sm.activate_initial_state()
+        worker_thread = await asyncio.wait_for(completed, timeout=2)
+
+        assert worker_thread != threading.get_ident()
+        run_in_executor.assert_called_once()
+        assert run_in_executor.call_args.args[0] is None
 
     async def test_timeout_fires_done_invoke(self, sm_runner):
         class SM(StateChart):
@@ -64,6 +95,53 @@ class TestTimeoutBasic:
 
 class TestTimeoutCustomEvent:
     """Timeout fires a custom event via the `on` parameter."""
+
+    def test_async_machine_driven_from_synchronous_code(self, monkeypatch):
+        from statemachine.utils import _cached_loop
+
+        delivered: Future = Future()
+
+        class SM(StateChart):
+            waiting = State(initial=True, invoke=timeout(0.01, on="expired"))
+            expired = waiting.to(None)
+
+            async def on_expired(self):
+                delivered.set_result(asyncio.get_running_loop())
+
+        with closing(asyncio.new_event_loop()) as loop:
+            monkeypatch.setattr(_cached_loop, "loop", loop, raising=False)
+            sm = SM()
+            sm.activate_initial_state()
+            try:
+                # Synchronous callers do not pump the event loop between calls.
+                delivered.result(timeout=2)
+            finally:
+                for task in asyncio.all_tasks(loop):
+                    loop.run_until_complete(task)
+                loop.run_until_complete(loop.shutdown_default_executor())
+                if delivered.done() and delivered.result() is not loop:
+                    delivered.result().close()
+
+    async def test_internal_timeout_event_follows_queued_external_event(self):
+        loop = asyncio.get_running_loop()
+        final_state = loop.create_future()
+
+        class SM(StateChart):
+            waiting = State(initial=True, invoke=timeout(0.01, on="expired"))
+            selected = State(final=True)
+            late = State(final=True)
+            choose = waiting.to(selected)
+            expired = Event(waiting.to(late), internal=True)
+
+            async def on_enter_state(self, target):
+                if target.final:
+                    loop.call_soon_threadsafe(final_state.set_result, target.id)
+
+        sm = SM()
+        await sm.activate_initial_state()
+        sm.choose.put()
+
+        assert await asyncio.wait_for(final_state, timeout=2) == "selected"
 
     async def test_custom_event_fires(self, sm_runner):
         class SM(StateChart):

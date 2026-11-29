@@ -32,6 +32,10 @@ In this example, if the machine stays in `waiting` for 5 seconds,
 If any other event causes a transition out of `waiting` first,
 the timer is cancelled automatically.
 
+When the async engine runs on your event loop, the timer waits without using
+a worker thread. Synchronous callers keep the thread-based timer, so custom
+timeout events can still fire between calls to the machine.
+
 
 ## Custom timeout event
 

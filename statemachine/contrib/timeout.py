@@ -14,6 +14,7 @@ Example::
         expired = waiting.to(timed_out)
 """
 
+import asyncio
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -41,6 +42,12 @@ class _Timeout:
         if self.on is not None:
             ctx.send(self.on)
         return None
+
+    async def _run_async(self, ctx: "InvokeContext") -> None:
+        await asyncio.sleep(self.duration)
+        if self.on is not None:
+            # A timer fires outside the macrostep that started it.
+            await ctx.machine.send(self.on, internal=False)
 
     def __repr__(self) -> str:
         args = f"{self.duration}"
