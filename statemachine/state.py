@@ -38,7 +38,8 @@ class _ToState(_TransitionBuilder):
         transitions = TransitionList(
             Transition(self._state, cast("State | None", state), **kwargs) for state in states
         )
-        self._state.transitions.add_transitions(transitions)
+        if not self._state._defined:
+            self._state.transitions.add_transitions(transitions)
         return transitions
 
 
@@ -52,7 +53,8 @@ class _FromState(_TransitionBuilder):
         for origin in states:
             state = cast(State, origin)
             transition = Transition(state, self._state, **kwargs)
-            state.transitions.add_transitions(transition)
+            if not state._defined:
+                state.transitions.add_transitions(transition)
             transitions.add_transitions(transition)
         return transitions
 
@@ -257,6 +259,7 @@ class State:
         self._id: str = ""
         self._callbacks = _callbacks
         self.parent: "State | None" = None
+        self._defined = False
         self.transitions = TransitionList()
         self._specs = CallbackSpecList()
         self.enter = self._specs.grouper(CallbackGroup.ENTER).add(
@@ -298,6 +301,8 @@ class State:
         return self._hash
 
     def _setup(self):
+        # A class that extends this state will attach its transitions to its own graph.
+        self._defined = True
         self.enter.add("on_enter_state", priority=CallbackPriority.GENERIC, is_convention=True)
         self.enter.add(f"on_enter_{self.id}", priority=CallbackPriority.NAMING, is_convention=True)
         self.exit.add("on_exit_state", priority=CallbackPriority.GENERIC, is_convention=True)
