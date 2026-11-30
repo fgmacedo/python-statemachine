@@ -31,7 +31,6 @@ XFAIL_BOTH = {
     "Exiting_004": "requires:exit_point: exit point effect runs before the state exit",
     "Fork_002": "requires:fork: fork branch effects interleave with entries",
     "History_002-B": "unclassified: completions of two regions share one microstep",
-    "History_002-D": "conflict:K10: history restores a final state, completion loops",
     "Join_001": "requires:join: join effects run after all exits",
     "Join_002": "requires:join: join effects run after all exits",
     "Join_003": "requires:join: join guard evaluated once per incoming transition",
