@@ -43,9 +43,9 @@ GHSA-v4jc-pm6r-3vj8.
 | `enable_self_transition_entries` | `True` | `False` | Execute entry/exit actions on self-transitions |
 | `atomic_configuration_update` | `False` | `True` | When to update {ref}`configuration <querying-configuration>` during a microstep |
 | `catch_errors_as_events` | `True` | `False` | Catch action errors as `error.execution` events |
+| `clear_history_on_final` | `False` | `False` | Clear a completed region's {ref}`history <history-states>` |
 
-Each attribute is described below, with cross-references to the pages that
-cover the topic in depth.
+The sections below describe the settings whose defaults differ between the two classes.
 
 
 ## `allow_event_without_transition`
