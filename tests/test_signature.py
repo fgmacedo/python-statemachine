@@ -1,9 +1,17 @@
+import asyncio
+import gc
 import inspect
+import weakref
 from functools import partial
 
 import pytest
 from statemachine.dispatcher import callable_method
+from statemachine.engines.async_ import AsyncEngine
+from statemachine.engines.sync import SyncEngine
 from statemachine.signature import SignatureAdapter
+
+from statemachine import State
+from statemachine import StateChart
 
 
 def single_positional_param(a):
@@ -290,3 +298,69 @@ class TestCachedBindExpected:
         # 2nd call: cache hit, same behavior
         result2 = wrapped("other", "more", event="ev2", key="b")
         assert result2 == ("ev2", ("more",), {"key": "b"})
+
+
+@pytest.mark.parametrize("async_first", [False, True])
+def test_same_named_callbacks_select_engine_independently(async_first):
+    def make_machine(use_async):
+        class Machine(StateChart):
+            idle = State(initial=True)
+            done = State(final=True)
+            go = idle.to(done)
+
+            if use_async:
+
+                async def on_go(self):
+                    return "async"
+
+            else:
+                # The two callbacks intentionally share a qualified name but differ in asyncness.
+                def on_go(self):  # type: ignore[misc]
+                    return "sync"
+
+        return Machine()
+
+    if async_first:
+        async_machine = make_machine(True)
+        sync_machine = make_machine(False)
+    else:
+        sync_machine = make_machine(False)
+        async_machine = make_machine(True)
+
+    assert isinstance(sync_machine._engine, SyncEngine)
+    assert isinstance(async_machine._engine, AsyncEngine)
+    assert sync_machine.go() == "sync"
+
+    async def run_async_machine():
+        return await async_machine.go()
+
+    assert asyncio.run(run_async_machine()) == "async"
+
+
+def test_same_named_callbacks_keep_distinct_defaults():
+    def make_callback(default):
+        def callback(value=default):
+            return value
+
+        return callback
+
+    first = make_callback(11)
+    second = make_callback(22)
+    first_sig = SignatureAdapter.from_callable(first)
+    second_sig = SignatureAdapter.from_callable(second)
+
+    assert first_sig.parameters["value"].default == 11
+    assert second_sig.parameters["value"].default == 22
+    assert SignatureAdapter.from_callable(first) is first_sig
+
+
+def test_signature_cache_does_not_keep_callback_alive():
+    def callback(value):
+        return value
+
+    ref = weakref.ref(callback)
+    SignatureAdapter.from_callable(callback)
+    del callback
+    gc.collect()
+
+    assert ref() is None

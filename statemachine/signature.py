@@ -1,49 +1,48 @@
 from __future__ import annotations
 
-from functools import partial
 from inspect import BoundArguments
 from inspect import Parameter
 from inspect import Signature
 from inspect import iscoroutinefunction
 from itertools import chain
+from types import FunctionType
 from types import MethodType
 from typing import Any
+from weakref import WeakKeyDictionary
 
 BindCacheKey = tuple[int, frozenset[str]]
 BindTemplate = tuple[tuple[str, ...], str | None, str | None]  # noqa: UP007
 
 
 def _make_key(method):
-    method = method.func if isinstance(method, partial) else method
-    if isinstance(method, property):  # pragma: no cover
-        assert method.fget is not None
-        method = method.fget
     if isinstance(method, MethodType):
-        return hash(
-            (
-                method.__qualname__,
-                method.__self__.__class__.__name__,
-                method.__code__.co_varnames,
-            )
-        )
-    else:
-        return hash((method.__qualname__, method.__code__.co_varnames))
+        return method.__func__
+    if isinstance(method, FunctionType):
+        return method
+    return None
 
 
 def signature_cache(user_function):
-    cache = {}
-    cache_get = cache.get
+    cache = WeakKeyDictionary()
+    bound_cache = WeakKeyDictionary()
 
     def cached_function(cls, method):
         key = _make_key(method)
-        sig = cache_get(key)
+        if key is None:
+            return user_function(cls, method)
+        signatures = bound_cache if isinstance(method, MethodType) else cache
+        sig = signatures.get(key)
         if sig is None:
             sig = user_function(cls, method)
-            cache[key] = sig
+            signatures[key] = sig
 
         return sig
 
-    cached_function.clear_cache = cache.clear
+    def clear_cache():
+        cache.clear()
+        bound_cache.clear()
+
+    cached_function.clear_cache = clear_cache
     cached_function.make_key = _make_key
 
     return cached_function
