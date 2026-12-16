@@ -191,6 +191,38 @@ class TestParallelStates:
         vals = set(sm.configuration_values)
         assert {RegionA.ACTIVE, RegionB.ON} <= vals or vals == {"done"}
 
+    async def test_top_level_parallel_with_siblings_keeps_running_when_all_regions_final(
+        self, sm_runner
+    ):
+        """A completed top-level parallel does not end a machine that has siblings (#741)."""
+
+        class Machine(StateChart):
+            class work(State.Parallel):
+                class region_a(State.Compound):
+                    a = State(initial=True)
+                    a_done = State(final=True)
+                    finish_a = a.to(a_done)
+
+                class region_b(State.Compound):
+                    b = State(initial=True)
+                    b_done = State(final=True)
+                    finish_b = b.to(b_done)
+
+            other = State()
+            end = State(final=True)
+            leave_work = work.to(other)
+            finish = other.to(end)
+
+        sm = await sm_runner.start(Machine)
+        await sm_runner.send(sm, "finish_a")
+        await sm_runner.send(sm, "finish_b")
+
+        assert sm.is_terminated is False
+        assert "a_done" in sm.configuration_values
+
+        await sm_runner.send(sm, "leave_work")
+        assert set(sm.configuration_values) == {"other"}
+
     async def test_top_level_parallel_not_terminated_when_one_region_pending(self, sm_runner):
         """Machine keeps running when only one region reaches final."""
         sm = await sm_runner.start(Session)
