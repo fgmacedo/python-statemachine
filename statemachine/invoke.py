@@ -212,6 +212,18 @@ class _ChildCancelled(Exception):
     """A child callback raised CancelledError while its parent was still active."""
 
 
+def _invoke_error(error: Exception) -> BaseException | None:
+    return error.__cause__ if isinstance(error, _ChildCancelled) else error
+
+
+def _activation_error(activation: asyncio.Task[Any]) -> BaseException | None:
+    """Read the child's outcome without catching cancellation of the waiter."""
+    try:
+        return activation.exception()
+    except asyncio.CancelledError as error:
+        return error
+
+
 def _raise_child_error(error: BaseException | None):
     if isinstance(error, asyncio.CancelledError):
         raise _ChildCancelled from error
@@ -275,10 +287,7 @@ class StateChartInvoker:
             try:
                 await asyncio.wait((activation, finished), return_when=asyncio.FIRST_COMPLETED)
                 if activation.done():
-                    try:
-                        activation.result()
-                    except asyncio.CancelledError as exc:
-                        raise _ChildCancelled from exc
+                    _raise_child_error(_activation_error(activation))
                 error = await finished
             finally:
                 child._engine.stop()
@@ -506,9 +515,7 @@ class InvokeManager:
                 # unrelated macrostep in progress, or stall if no macrostep is
                 # active (the internal queue is only drained within a macrostep).
                 # This matches done.invoke, which also uses the external queue.
-                self.sm.send(
-                    "error.execution", error=e.__cause__ if isinstance(e, _ChildCancelled) else e
-                )
+                self.sm.send("error.execution", error=_invoke_error(e))
         else:
             if not ctx.cancelled.is_set():
                 self.sm.send(f"done.invoke.{ctx.invokeid}", data=result)
@@ -588,9 +595,7 @@ class InvokeManager:
             return
         except Exception as e:
             if not ctx.cancelled.is_set():
-                await self.sm.send(
-                    "error.execution", error=e.__cause__ if isinstance(e, _ChildCancelled) else e
-                )
+                await self.sm.send("error.execution", error=_invoke_error(e))
         else:
             if not ctx.cancelled.is_set():
                 await self._send_done_async(ctx.invokeid, result)
