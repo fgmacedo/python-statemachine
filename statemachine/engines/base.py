@@ -1,6 +1,8 @@
 import logging
 from collections.abc import Callable
 from collections.abc import Iterator
+from concurrent.futures import Future
+from concurrent.futures import InvalidStateError
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -44,6 +46,11 @@ def _processing_step(engine: "BaseEngine") -> Iterator[None]:
     token = _running_engine.set(engine)
     try:
         yield
+    except BaseException as exc:
+        engine._finish_invocation(exc)
+        raise
+    else:
+        engine._finish_invocation()
     finally:
         _running_engine.reset(token)
 
@@ -147,6 +154,7 @@ class BaseEngine:
         self.internal_queue = EventQueue()
         self._sentinel = object()
         self.running = True
+        self._completion: Future[BaseException | None] | None = None
         self._processing = Lock()
         self._cache: dict = {}  # Cache for _get_args_kwargs results
         self._invoke_manager = InvokeManager(self)
@@ -542,6 +550,14 @@ class BaseEngine:
         """Add a state to the configuration if not using atomic updates."""
         if not self.sm.atomic_configuration_update:
             self.sm._config.add(target)
+
+    def _finish_invocation(self, error: BaseException | None = None):
+        """Notify the parent after the terminal transition, including its after callbacks."""
+        if not self.running and self._completion is not None:
+            try:
+                self._completion.set_result(error)
+            except InvalidStateError:
+                pass  # The parent cancelled the invocation or an earlier step finished it.
 
     def stop(self):
         """Stop this engine externally (e.g. when a parent cancels a child invocation)."""
