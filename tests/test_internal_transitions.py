@@ -239,6 +239,47 @@ class TestInternalTransitions:
         assert recorder.log == ["exit second", "effect resume", "enter second"]
         assert sm.configuration_values == {"steps", "second"}
 
+    @pytest.mark.parametrize(
+        ("prepare", "exited"),
+        [((), "first"), (("advance",), "second")],
+        ids=["from_initial_child", "from_other_child"],
+    )
+    async def test_local_transition_to_empty_history_enters_source_default(
+        self, sm_runner, base, prepare, exited
+    ):
+        sm, recorder = await start(sm_runner, history_machine(base), *prepare)
+
+        await sm_runner.send(sm, "resume")
+
+        assert recorder.log == [f"exit {exited}", "effect resume", "enter first"]
+        assert sm.configuration_values == {"steps", "first"}
+
+    async def test_local_transition_to_empty_history_of_a_nested_state(self, sm_runner, base):
+        class Wizard(base):
+            class steps(State.Compound):
+                intro = State(initial=True)
+
+                class form(State.Compound):
+                    name = State(initial=True)
+                    email = State()
+                    h = HistoryState()
+
+                    advance = name.to(email)
+
+                begin = intro.to(form)
+
+            done = State(final=True)
+
+            resume = steps.to(steps.form.h, internal=True, on="effect")
+            finish = steps.to(done)
+
+        sm, recorder = await start(sm_runner, Wizard)
+
+        await sm_runner.send(sm, "resume")
+
+        assert recorder.log == ["exit intro", "effect resume", "enter form", "enter name"]
+        assert sm.configuration_values == {"steps", "form", "name"}
+
 
 def test_multi_target_internal_from_an_atomic_source_is_external():
     sm = load(

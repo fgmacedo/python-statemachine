@@ -290,6 +290,10 @@ enter escalated
 
 ```
 
+The source also stays active when the target is one of its own
+{ref}`history states <history-states>`. A history state with nothing recorded
+and no default transition enters the source's initial child.
+
 A compound or parallel state that targets itself with `internal=True` is
 still exited and re-entered, as the SCXML specification requires: its children
 restart from their initial states. A parallel source is also exited and

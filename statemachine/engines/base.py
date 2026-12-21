@@ -339,21 +339,19 @@ class BaseEngine:
         2) no descendant of it has this property.
         """
         states = self.get_effective_target_states(transition)
+        source = transition.source
         if not states:
             return None
         elif (
             transition.internal
-            and transition.source.is_compound
-            and all(state.is_descendant(transition.source) for state in states)
+            and source.is_compound
+            and all(target.is_descendant(source) for target in transition.targets)
+            # An empty history state of the source stands for the source's default entry.
+            and all(state == source or state.is_descendant(source) for state in states)
         ):
-            return transition.source
-        elif (
-            transition.internal
-            and transition.is_self
-            and len(transition.targets) == 1
-            and transition.source.is_atomic
-        ):
-            return transition.source
+            return source
+        elif transition.is_atomic_internal_self:
+            return source
         else:
             return self.find_lcca([transition.source] + list(states))
 
@@ -820,12 +818,16 @@ class BaseEngine:
                 state,
                 parent,
             )
-            self.add_descendant_states_to_enter(
-                StateTransition(transition=info.transition, state=parent),
-                states_to_enter,
-                states_for_default_entry,
-                default_history_content,
-            )
+            parent_info = StateTransition(transition=info.transition, state=parent)
+            if self.get_transition_domain(info.transition) == parent:
+                # The parent stays active: only its default descendants are entered.
+                self._add_initial_states_to_enter(
+                    parent_info, states_to_enter, states_for_default_entry, default_history_content
+                )
+            else:
+                self.add_descendant_states_to_enter(
+                    parent_info, states_to_enter, states_for_default_entry, default_history_content
+                )
             return
 
         for info_to_add in infos:

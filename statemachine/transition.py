@@ -110,6 +110,12 @@ class Transition:
         """All target states. For single-target transitions, returns a one-element list."""
         return self._targets
 
+    @property
+    def is_atomic_internal_self(self) -> bool:
+        """Whether this is an ``internal=True`` self-transition on an atomic state, the only
+        internal transition that exits and enters no state."""
+        return self.internal and self.is_self and len(self._targets) == 1 and self.source.is_atomic
+
     def __repr__(self):
         return (
             f"{type(self).__name__}({self.source.name!r}, {self.target and self.target.name!r}, "
