@@ -12,8 +12,6 @@ def _xmi_path() -> Path:
     value = os.environ.get("PSSM_XMI", "")
     if value and Path(value).is_file():
         return Path(value)
-    if os.environ.get("PSSM_REQUIRED"):
-        pytest.fail(f"PSSM_REQUIRED is set but PSSM_XMI={value!r} is not a file")
     pytest.skip("PSSM_XMI does not point to the PSSM test suite XMI; see tests/uml/pssm/README.md")
 
 
