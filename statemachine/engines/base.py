@@ -339,21 +339,19 @@ class BaseEngine:
         2) no descendant of it has this property.
         """
         states = self.get_effective_target_states(transition)
+        source = transition.source
         if not states:
             return None
         elif (
             transition.internal
-            and transition.source.is_compound
-            and all(state.is_descendant(transition.source) for state in states)
+            and source.is_compound
+            and all(target.is_descendant(source) for target in transition.targets)
+            # An empty history state of the source stands for the source's default entry.
+            and all(state == source or state.is_descendant(source) for state in states)
         ):
-            return transition.source
-        elif (
-            transition.internal
-            and transition.is_self
-            and transition.target
-            and transition.target.is_atomic
-        ):
-            return transition.source
+            return source
+        elif transition.is_atomic_internal_self:
+            return source
         else:
             return self.find_lcca([transition.source] + list(states))
 
@@ -690,6 +688,11 @@ class BaseEngine:
             default_history_content: A dictionary to hold temporary content for history states.
         """
         for transition in transitions:
+            # Determine the ancestor state (transition domain)
+            ancestor = self.get_transition_domain(transition)
+            if ancestor is not None and ancestor in transition.targets:
+                continue
+
             # Process each target state of the transition
             for target_state in transition.targets:
                 info = StateTransition(transition=transition, state=target_state)
@@ -697,11 +700,10 @@ class BaseEngine:
                     info, states_to_enter, states_for_default_entry, default_history_content
                 )
 
-            # Determine the ancestor state (transition domain)
-            ancestor = self.get_transition_domain(transition)
-
             # Add ancestor states to enter for each effective target state
             for effective_target in self.get_effective_target_states(transition):
+                if effective_target == ancestor:
+                    continue
                 info = StateTransition(transition=transition, state=effective_target)
                 self.add_ancestor_states_to_enter(
                     info,
@@ -741,8 +743,7 @@ class BaseEngine:
             return
 
         # Add the state to the entry set
-        if self._enters_target(info.transition):
-            states_to_enter.add(info)
+        states_to_enter.add(info)
         state = info.state
 
         if state.parallel:
@@ -753,21 +754,6 @@ class BaseEngine:
             self._add_initial_states_to_enter(
                 info, states_to_enter, states_for_default_entry, default_history_content
             )
-
-    def _enters_target(self, transition: Transition) -> bool:
-        """Whether taking ``transition`` enters its target.
-
-        An internal transition to its own source, or to a descendant of it, does not, unless
-        the machine enables self-transition entries.
-        """
-        return (
-            self.sm.enable_self_transition_entries
-            or not transition.internal
-            or not (
-                transition.is_self
-                or (transition.target and transition.target.is_descendant(transition.source))
-            )
-        )
 
     def _add_history_states_to_enter(
         self,
@@ -834,12 +820,16 @@ class BaseEngine:
                 state,
                 parent,
             )
-            self.add_descendant_states_to_enter(
-                StateTransition(transition=info.transition, state=parent),
-                states_to_enter,
-                states_for_default_entry,
-                default_history_content,
-            )
+            parent_info = StateTransition(transition=info.transition, state=parent)
+            if self.get_transition_domain(info.transition) == parent:
+                # The parent stays active: only its default descendants are entered.
+                self._add_initial_states_to_enter(
+                    parent_info, states_to_enter, states_for_default_entry, default_history_content
+                )
+            else:
+                self.add_descendant_states_to_enter(
+                    parent_info, states_to_enter, states_for_default_entry, default_history_content
+                )
             return
 
         for info_to_add in infos:

@@ -67,7 +67,9 @@ timeout 120 uv run pytest tests/uml/pssm -n 4
 
 ## Regenerating
 
-Download the XMI to a git-ignored location (any directory outside the repository, or the
+CI does not run the drift test: run it after changing `convert.py` or `overlays/`, and from
+time to time against the published XMI. Download the XMI with a browser (omg.org refuses
+scripted clients) to a git-ignored location (any directory outside the repository, or the
 repository root, where `PSSM_TestSuite.xmi` is ignored), then:
 
 ```bash
@@ -77,5 +79,4 @@ uv run pytest tests/uml/pssm/test_pssm_drift.py
 ```
 
 The converter checks the sha256 above before reading the file. Without `PSSM_XMI` the
-drift test is skipped; `PSSM_REQUIRED=1` turns the skip into a failure, which is how the
-`pssm-drift` CI job runs it.
+drift test is skipped.
