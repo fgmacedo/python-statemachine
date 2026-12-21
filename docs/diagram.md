@@ -701,7 +701,9 @@ A transition from a state back to itself.
 
 ### Internal transitions
 
-An internal transition declared with `internal=True`. See {ref}`internal transition` for the states it exits and enters.
+An `internal=True` self-transition on an atomic state exits and enters nothing, so it is
+shown as an action inside the state. Every other internal transition is drawn as an arrow.
+See {ref}`internal transitions <internal-transition>` for the states each one exits and enters.
 
 ```{literalinclude} ../tests/machines/showcase_internal.py
 :pyobject: InternalSC

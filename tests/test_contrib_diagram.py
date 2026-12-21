@@ -683,6 +683,79 @@ class TestExtract:
         internal_actions = [a for a in s1.actions if a.type == ActionType.INTERNAL]
         assert internal_actions == []
 
+    def test_internal_transitions_that_exit_or_enter_states_are_edges(self):
+        """Only an atomic internal self-transition is an in-state action."""
+        from statemachine.contrib.diagram.extract import extract
+
+        class Ticket(StateChart):
+            class open(State.Compound, name="Open"):
+                new = State(initial=True)
+                escalated = State()
+
+                note = new.to.itself(internal=True, on="log")
+
+            closed = State(final=True)
+
+            def log(self): ...
+
+            escalate = open.to(open.escalated, internal=True, on="log")
+            restart = open.to.itself(internal=True, on="log")
+            triage = open.to(open.escalated, internal=True, cond="urgent")
+            close = open.to(closed)
+
+            urgent = False
+
+        graph = extract(Ticket)
+        by_event = {t.event.lower(): t for t in graph.transitions if t.event}
+        assert by_event["escalate"].targets == ["escalated"]
+        assert by_event["restart"].targets == ["open"]
+        assert [event for event, t in by_event.items() if t.is_internal] == ["note"]
+
+        open_state = next(s for s in graph.states if s.id == "open")
+        assert [a for a in open_state.actions if a.type == ActionType.INTERNAL] == []
+        new = next(s for s in open_state.children if s.id == "new")
+        assert [a.body for a in new.actions if a.type == ActionType.INTERNAL] == ["note / log"]
+
+    def test_only_initial_transitions_are_marked_initial(self):
+        """An eventless transition from a compound state to a child is drawn as an edge."""
+        from statemachine.contrib.diagram.extract import extract
+
+        class Ticket(StateChart):
+            class open(State.Compound, name="Open"):
+                new = State(initial=True)
+                escalated = State()
+
+            closed = State(final=True)
+
+            open.to(open.escalated, internal=True, cond="urgent")
+            close = open.to(closed)
+
+            urgent = False
+
+        graph = extract(Ticket)
+        from_open = [t for t in graph.transitions if t.source == "open" and not t.event]
+        assert sorted((t.targets, t.is_initial) for t in from_open) == [
+            (["escalated"], False),
+            (["new"], True),
+        ]
+
+    @pytest.mark.parametrize("fmt", ["dot", "mermaid", "md"])
+    def test_internal_transitions_of_compound_states_are_rendered(self, fmt):
+        class Ticket(StateChart):
+            class open(State.Compound, name="Open"):
+                new = State(initial=True)
+                escalated = State()
+
+            closed = State(final=True)
+
+            escalate = open.to(open.escalated, internal=True)
+            restart = open.to.itself(internal=True)
+            close = open.to(closed)
+
+        text = format(Ticket, fmt).lower()
+        assert "escalate" in text
+        assert "restart" in text
+
     def test_extract_invalid_type_raises(self):
         """extract() raises TypeError for invalid input."""
         from statemachine.contrib.diagram.extract import extract
