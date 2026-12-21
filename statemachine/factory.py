@@ -1,5 +1,8 @@
 import re
+from copy import copy
+from copy import deepcopy
 from typing import Any
+from typing import cast
 
 from . import registry
 from .callbacks import CallbackGroup
@@ -16,6 +19,8 @@ from .graph import iterate_states_and_transitions
 from .graph import states_without_path_to_final_states
 from .i18n import _
 from .spec_parser import names_in_boolean_expr
+from .state import AnyState
+from .state import HistoryState
 from .state import State
 from .states import States
 from .transition import Transition
@@ -32,6 +37,66 @@ def _can_store_apart(existing: Any, owners: list[tuple[State, Any]]) -> bool:
     return all(is_unbounded_reference(func) for _, func in owners) and (
         existing is None or isinstance(existing, Event) or is_unbounded_reference(existing)
     )
+
+
+def _declared_transitions(attrs: dict[str, Any]) -> dict[Transition, None]:
+    """Collect each transition once, even when multiple events use it."""
+    declared: dict[Transition, None] = {}
+    for value in attrs.values():
+        if isinstance(value, Transition):
+            declared[value] = None
+        elif isinstance(value, TransitionList):
+            declared.update(dict.fromkeys(value))
+        elif isinstance(value, Event) or getattr(value, "is_event", False):
+            declared.update(dict.fromkeys(value._transitions or ()))
+    return declared
+
+
+def _remap_transition(transition: Transition, states: dict[int, State]) -> None:
+    transition.source = states.get(id(transition.source), transition.source)
+    transition._targets = [states.get(id(target), target) for target in transition.targets]
+    transition.is_self = transition.target is transition.source
+
+
+def _copy_inherited_graph(
+    states: list[State], copies: dict[int, State], replacements: dict[int, State]
+) -> dict[Transition, Transition]:
+    """Copy the graph relationships, preserving user values and callback identities."""
+    transitions: dict[Transition, Transition] = {}
+    for state in states:
+        target = copies[id(state)]
+        target._defined = False
+        target.parent = copies.get(id(state.parent))
+        target.states = [copies[id(child)] for child in state.states]
+        target.history = [cast(HistoryState, copies[id(child)]) for child in state.history]
+        for child in (*target.states, *target.history):
+            setattr(target, child.id, child)
+        target.transitions = TransitionList()
+        for transition in state.transitions:
+            # Keep declared event and callback objects, but give their containers to
+            # the child. An event alias adds naming-convention specs during setup.
+            memo: dict[int, Any] = dict(replacements)
+            for referenced in (transition.source, *transition.targets):
+                memo.setdefault(id(referenced), referenced)
+            for event in transition.events:
+                memo[id(event)] = event
+            for spec in transition._specs:
+                memo[id(spec.func)] = spec.func
+                memo[id(spec.cond)] = spec.cond
+            cloned = deepcopy(transition, memo)
+            target.transitions.add_transitions(cloned)
+            transitions[transition] = cloned
+    return transitions
+
+
+def _remap_event_transitions(
+    declaration: Transition | TransitionList | None, copies: dict[Transition, Transition]
+) -> TransitionList | None:
+    if isinstance(declaration, Transition):
+        return TransitionList([copies.get(declaration, declaration)])
+    if declaration is not None and copies:
+        return TransitionList(copies.get(transition, transition) for transition in declaration)
+    return declaration
 
 
 class StateMachineMetaclass(type):
@@ -71,8 +136,9 @@ class StateMachineMetaclass(type):
         cls.prepare = cls._specs.grouper(CallbackGroup.PREPARE).add(
             "prepare_event", priority=CallbackPriority.GENERIC, is_convention=True
         )
-        cls.add_inherited(bases)
-        cls.add_from_attributes(attrs)
+        inherited, transition_copies = cls._localize_inherited_graph(attrs, bases)
+        cls.add_inherited(bases, inherited)
+        cls.add_from_attributes(attrs, transition_copies)
         cls._collect_class_listeners(attrs, bases)
         cls._update_event_references()
 
@@ -386,29 +452,83 @@ class StateMachineMetaclass(type):
             class_listeners.append(entry)
         cls._class_listeners: list[Any] = class_listeners
 
-    def add_inherited(cls, bases):
+    def _localize_inherited_graph(
+        cls, attrs: dict[str, Any], bases: tuple[type, ...]
+    ) -> tuple[dict[int, State], dict[Transition, Transition]]:
+        """Copy graph structure before attaching transitions that extend a base class."""
+        declared = _declared_transitions(attrs)
+        if not declared:
+            return {}, {}
+        states = list(
+            iterate_states(state for base in bases for state in getattr(base, "states", ()))
+        )
+        if not states:
+            return {}, {}
+
+        # A declaration may use a state from a grandparent whose graph was already extended.
+        active_states = {state.value: state for state in states}
+        original_states = {
+            id(state): active_states[state.value]
+            for base in cls.__mro__[1:]
+            for state in iterate_states(getattr(base, "states", ()))
+            if state.value in active_states
+        }
+        if not any(
+            id(t.source) in original_states or isinstance(t.source, AnyState) for t in declared
+        ):
+            return {}, {}
+
+        copies = {id(state): copy(state) for state in states}
+        replacements = {identity: copies[id(state)] for identity, state in original_states.items()}
+        replacements.update(copies)
+
+        transition_copies = _copy_inherited_graph(states, copies, replacements)
+
+        for value in attrs.values():
+            roots = (
+                [value] if isinstance(value, State) else value if isinstance(value, States) else ()
+            )
+            for item in iterate_states_and_transitions(roots):
+                if isinstance(item, Transition):
+                    _remap_transition(item, replacements)
+        for transition in declared:
+            if transition in transition_copies:
+                continue
+            inherited_source = id(transition.source) in replacements
+            _remap_transition(transition, replacements)
+            if inherited_source:
+                transition.source.transitions.add_transitions(transition)
+        return copies, transition_copies
+
+    def add_inherited(cls, bases, copies):
         for base in bases:
             for state in getattr(base, "states", []):
-                cls.add_state(state.id, state)
+                inherited = copies.get(id(state), state)
+                if inherited is not state and state.id not in cls.__dict__:
+                    setattr(cls, state.id, inherited)
+                cls.add_state(state.id, inherited)
 
             events = getattr(base, "_events", {})
             for event in events:
                 cls.add_event(event=Event(id=event.id, name=event.name))
 
-    def add_from_attributes(cls, attrs):  # noqa: C901
+    def add_from_attributes(cls, attrs, transition_copies):  # noqa: C901
         for key, value in attrs.items():
             if isinstance(value, States):
                 cls._add_states_from_dict(value)
             if isinstance(value, State):
                 cls.add_state(key, value)
             elif isinstance(value, (Transition, TransitionList)):
+                transitions = _remap_event_transitions(value, transition_copies)
                 for event_id in _expand_event_id(key):
-                    cls.add_event(event=Event(transitions=value, id=event_id))
+                    cls.add_event(event=Event(transitions=transitions, id=event_id))
             elif isinstance(value, (Event,)):
                 event_ids = [value.id] if value._has_real_id else _expand_event_id(key)
                 for event_id in event_ids:
                     new_event = Event(
-                        transitions=value._transitions,
+                        transitions=_remap_event_transitions(
+                            value._transitions, transition_copies
+                        ),
                         id=event_id,
                         name=value.name,
                         delay=value.delay,
@@ -419,20 +539,21 @@ class StateMachineMetaclass(type):
                 if key not in event_ids:
                     setattr(cls, key, new_event)
             elif getattr(value, "attr_name", None):
-                cls._add_unbounded_callback(key, value)
+                cls._add_unbounded_callback(key, value, transition_copies)
 
     def _add_states_from_dict(cls, states):
         for state_id, state in states.items():
             cls.add_state(state_id, state)
 
-    def _add_unbounded_callback(cls, attr_name, func):
+    def _add_unbounded_callback(cls, attr_name, func, transition_copies):
         # if func is an event, the `attr_name` will be replaced by an event trigger,
         # so we'll also give the ``func`` a new unique name to be used by the callback
         # machinery that is stored at ``func.attr_name``
         setattr(cls, func.attr_name, func)
         if func.is_event:
+            transitions = _remap_event_transitions(func._transitions, transition_copies)
             for event_id in _expand_event_id(attr_name):
-                cls.add_event(event=Event(func._transitions, id=event_id))
+                cls.add_event(event=Event(transitions, id=event_id))
 
     def add_state(cls, id, state: State):
         state._set_id(id)
