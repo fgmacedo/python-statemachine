@@ -335,8 +335,8 @@ class TestInternalTransitions:
         assert sm.configuration_values == {"session", "editor", "clean", "status", "busy"}
 
 
-def test_multi_target_internal_from_an_atomic_source_is_external():
-    sm = load(
+async def test_multi_target_internal_from_an_atomic_source_is_external(sm_runner):
+    beacons = load(
         json.dumps(
             {
                 "name": "Beacons",
@@ -372,8 +372,9 @@ def test_multi_target_internal_from_an_atomic_source_is_external():
         ),
         format="json",
         validate=True,
-    )()
+    )
 
-    sm.send("light")
+    sm = await sm_runner.start(beacons)
+    await sm_runner.send(sm, "light")
 
     assert sm.configuration_values == {"beacons", "east", "east_dark", "west", "west_lit"}
