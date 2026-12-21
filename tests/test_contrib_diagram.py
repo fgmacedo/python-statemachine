@@ -756,6 +756,37 @@ class TestExtract:
         assert "escalate" in text
         assert "restart" in text
 
+    def test_eventless_transition_leaving_a_compound_state_is_an_edge(self):
+        from statemachine.contrib.diagram.extract import extract
+
+        class Ticket(StateChart):
+            class open(State.Compound, name="Open"):
+                new = State(initial=True)
+
+            closed = State(final=True)
+
+            open.to(closed, cond="resolved")
+
+            resolved = False
+
+        graph = extract(Ticket)
+        leaving = next(t for t in graph.transitions if t.targets == ["closed"])
+        assert not leaving.is_initial
+        assert "| Open  |       | resolved | Closed |" in format(Ticket, "md")
+
+    def test_initial_transition_does_not_make_a_compound_bidirectional(self):
+        from statemachine.contrib.diagram.extract import extract
+
+        class Ticket(StateChart):
+            draft = State(initial=True)
+
+            class open(State.Compound, name="Open"):
+                new = State(initial=True, final=True)
+
+            submit = draft.to(open)
+
+        assert extract(Ticket).bidirectional_compound_ids == set()
+
     def test_dot_edges_of_a_bidirectional_compound_use_declared_anchors(self):
         class Ticket(StateChart):
             class open(State.Compound, name="Open"):

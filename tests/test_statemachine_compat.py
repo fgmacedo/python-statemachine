@@ -13,6 +13,7 @@ behaviour that differs from ``StateChart`` defaults:
 import warnings
 
 import pytest
+from statemachine.factory import StateMachineMetaclass
 
 from statemachine import State
 from statemachine import StateMachine
@@ -285,6 +286,13 @@ class TestSelfTransitionNoEntries:
                 s2 = State(final=True)
 
                 go = s1.to(s2)
+
+    def test_the_base_class_declaring_the_flag_does_not_warn(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            StateMachineMetaclass._warn_deprecated_attributes(
+                (), {"enable_self_transition_entries": True}
+            )
 
     def test_inheriting_the_flag_does_not_warn(self):
         with warnings.catch_warnings():
