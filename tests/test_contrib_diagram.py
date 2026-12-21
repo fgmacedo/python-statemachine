@@ -756,6 +756,26 @@ class TestExtract:
         assert "escalate" in text
         assert "restart" in text
 
+    def test_dot_edges_of_a_bidirectional_compound_use_declared_anchors(self):
+        class Ticket(StateChart):
+            class open(State.Compound, name="Open"):
+                new = State(initial=True)
+                assigned = State(final=True)
+
+                assign = new.to(assigned)
+
+            closed = State(final=True)
+
+            restart = open.to.itself(internal=True)
+            comment = open.to(None, on="add_comment")
+            close = open.to(closed)
+
+            def add_comment(self): ...
+
+        endpoints = re.findall(r"^(\w+) -> (\w+)", format(Ticket, "dot"), flags=re.MULTILINE)
+        anchors = {node for edge in endpoints for node in edge if "anchor" in node}
+        assert anchors == {"open_anchor_in", "open_anchor_out"}
+
     def test_extract_invalid_type_raises(self):
         """extract() raises TypeError for invalid input."""
         from statemachine.contrib.diagram.extract import extract

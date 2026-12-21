@@ -100,7 +100,7 @@ class DotRenderer:
     def _state_node_id(self, state_id: str) -> str:
         """Get the node ID to use for edges. Compound states use an anchor node."""
         if state_id in self._compound_ids:
-            return f"{state_id}_anchor"
+            return self._compound_edge_anchor(state_id, "in")
         return state_id
 
     def _compound_edge_anchor(self, state_id: str, direction: str) -> str:
