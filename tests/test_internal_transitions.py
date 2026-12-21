@@ -280,6 +280,60 @@ class TestInternalTransitions:
         assert recorder.log == ["exit intro", "effect resume", "enter form", "enter name"]
         assert sm.configuration_values == {"steps", "form", "name"}
 
+    async def test_local_transition_to_empty_history_leaves_ancestors_untouched(
+        self, sm_runner, base
+    ):
+        class Wizard(base):
+            class flow(State.Compound):
+                class steps(State.Compound):
+                    first = State(initial=True)
+                    second = State()
+                    h = HistoryState()
+
+                    advance = first.to(second)
+
+            done = State(final=True)
+
+            resume = flow.steps.to(flow.steps.h, internal=True, on="effect")
+            finish = flow.to(done)
+
+        sm, recorder = await start(sm_runner, Wizard, "advance")
+
+        await sm_runner.send(sm, "resume")
+
+        assert recorder.log == ["exit second", "effect resume", "enter first"]
+        assert sm.configuration_values == {"flow", "steps", "first"}
+
+    async def test_local_transition_to_empty_history_leaves_sibling_regions_untouched(
+        self, sm_runner, base
+    ):
+        class Console(base):
+            class session(State.Parallel):
+                class editor(State.Compound):
+                    clean = State(initial=True)
+                    dirty = State()
+                    h = HistoryState()
+
+                    edit = clean.to(dirty)
+
+                class status(State.Compound):
+                    ready = State(initial=True)
+                    busy = State()
+
+                    work = ready.to(busy)
+
+            closed = State(final=True)
+
+            revert = session.editor.to(session.editor.h, internal=True, on="effect")
+            quit = session.to(closed)
+
+        sm, recorder = await start(sm_runner, Console, "edit", "work")
+
+        await sm_runner.send(sm, "revert")
+
+        assert recorder.log == ["exit dirty", "effect revert", "enter clean"]
+        assert sm.configuration_values == {"session", "editor", "clean", "status", "busy"}
+
 
 def test_multi_target_internal_from_an_atomic_source_is_external():
     sm = load(

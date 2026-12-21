@@ -702,6 +702,8 @@ class BaseEngine:
 
             # Add ancestor states to enter for each effective target state
             for effective_target in self.get_effective_target_states(transition):
+                if effective_target == ancestor:
+                    continue
                 info = StateTransition(transition=transition, state=effective_target)
                 self.add_ancestor_states_to_enter(
                     info,
