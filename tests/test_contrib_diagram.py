@@ -683,6 +683,130 @@ class TestExtract:
         internal_actions = [a for a in s1.actions if a.type == ActionType.INTERNAL]
         assert internal_actions == []
 
+    def test_internal_transitions_that_exit_or_enter_states_are_edges(self):
+        """Only an atomic internal self-transition is an in-state action."""
+        from statemachine.contrib.diagram.extract import extract
+
+        class Ticket(StateChart):
+            class open(State.Compound, name="Open"):
+                new = State(initial=True)
+                escalated = State()
+
+                note = new.to.itself(internal=True, on="log")
+
+            closed = State(final=True)
+
+            def log(self): ...
+
+            escalate = open.to(open.escalated, internal=True, on="log")
+            restart = open.to.itself(internal=True, on="log")
+            triage = open.to(open.escalated, internal=True, cond="urgent")
+            close = open.to(closed)
+
+            urgent = False
+
+        graph = extract(Ticket)
+        by_event = {t.event.lower(): t for t in graph.transitions if t.event}
+        assert by_event["escalate"].targets == ["escalated"]
+        assert by_event["restart"].targets == ["open"]
+        assert [event for event, t in by_event.items() if t.is_internal] == ["note"]
+
+        open_state = next(s for s in graph.states if s.id == "open")
+        assert [a for a in open_state.actions if a.type == ActionType.INTERNAL] == []
+        new = next(s for s in open_state.children if s.id == "new")
+        assert [a.body for a in new.actions if a.type == ActionType.INTERNAL] == ["note / log"]
+
+    def test_only_initial_transitions_are_marked_initial(self):
+        """An eventless transition from a compound state to a child is drawn as an edge."""
+        from statemachine.contrib.diagram.extract import extract
+
+        class Ticket(StateChart):
+            class open(State.Compound, name="Open"):
+                new = State(initial=True)
+                escalated = State()
+
+            closed = State(final=True)
+
+            open.to(open.escalated, internal=True, cond="urgent")
+            close = open.to(closed)
+
+            urgent = False
+
+        graph = extract(Ticket)
+        from_open = [t for t in graph.transitions if t.source == "open" and not t.event]
+        assert sorted((t.targets, t.is_initial) for t in from_open) == [
+            (["escalated"], False),
+            (["new"], True),
+        ]
+
+    @pytest.mark.parametrize("fmt", ["dot", "mermaid", "md"])
+    def test_internal_transitions_of_compound_states_are_rendered(self, fmt):
+        class Ticket(StateChart):
+            class open(State.Compound, name="Open"):
+                new = State(initial=True)
+                escalated = State()
+
+            closed = State(final=True)
+
+            escalate = open.to(open.escalated, internal=True)
+            restart = open.to.itself(internal=True)
+            close = open.to(closed)
+
+        text = format(Ticket, fmt).lower()
+        assert "escalate" in text
+        assert "restart" in text
+
+    def test_eventless_transition_leaving_a_compound_state_is_an_edge(self):
+        from statemachine.contrib.diagram.extract import extract
+
+        class Ticket(StateChart):
+            class open(State.Compound, name="Open"):
+                new = State(initial=True)
+
+            closed = State(final=True)
+
+            open.to(closed, cond="resolved")
+
+            resolved = False
+
+        graph = extract(Ticket)
+        leaving = next(t for t in graph.transitions if t.targets == ["closed"])
+        assert not leaving.is_initial
+        assert "| Open  |       | resolved | Closed |" in format(Ticket, "md")
+
+    def test_initial_transition_does_not_make_a_compound_bidirectional(self):
+        from statemachine.contrib.diagram.extract import extract
+
+        class Ticket(StateChart):
+            draft = State(initial=True)
+
+            class open(State.Compound, name="Open"):
+                new = State(initial=True, final=True)
+
+            submit = draft.to(open)
+
+        assert extract(Ticket).bidirectional_compound_ids == set()
+
+    def test_dot_edges_of_a_bidirectional_compound_use_declared_anchors(self):
+        class Ticket(StateChart):
+            class open(State.Compound, name="Open"):
+                new = State(initial=True)
+                assigned = State(final=True)
+
+                assign = new.to(assigned)
+
+            closed = State(final=True)
+
+            restart = open.to.itself(internal=True)
+            comment = open.to(None, on="add_comment")
+            close = open.to(closed)
+
+            def add_comment(self): ...
+
+        endpoints = re.findall(r"^(\w+) -> (\w+)", format(Ticket, "dot"), flags=re.MULTILINE)
+        anchors = {node for edge in endpoints for node in edge if "anchor" in node}
+        assert anchors == {"open_anchor_in", "open_anchor_out"}
+
     def test_extract_invalid_type_raises(self):
         """extract() raises TypeError for invalid input."""
         from statemachine.contrib.diagram.extract import extract

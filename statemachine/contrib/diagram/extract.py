@@ -61,7 +61,7 @@ def _extract_state_actions(state: "State", getter) -> list[DiagramAction]:
         actions.append(DiagramAction(type=ActionType.EXIT, body=exit_))
 
     for transition in state.transitions:
-        if transition.internal:
+        if transition.is_atomic_internal_self:
             on_text = str(getter(transition.on))
             if on_text:
                 actions.append(
@@ -145,7 +145,8 @@ def _extract_transitions_from_state(state: "State") -> list[DiagramTransition]:
                 targets=target_ids,
                 event=_format_event_names(transition),
                 guards=cond_strs,
-                is_internal=transition.internal,
+                is_internal=transition.is_atomic_internal_self,
+                is_initial=transition.initial,
             )
         )
     return result
@@ -185,8 +186,7 @@ def _collect_bidirectional_compound_ids(
     for t in transitions:
         if t.is_internal:
             continue
-        # Skip implicit initial transitions
-        if t.source in compound_ids and not t.event and t.targets:
+        if t.is_initial:
             continue
         if t.source in compound_ids:
             outgoing.add(t.source)
@@ -194,16 +194,6 @@ def _collect_bidirectional_compound_ids(
             if target_id in compound_ids:
                 incoming.add(target_id)
     return outgoing & incoming
-
-
-def _mark_initial_transitions(
-    transitions: list[DiagramTransition],
-    compound_ids: set[str],
-) -> None:
-    """Mark implicit initial transitions (compound state → child, no event)."""
-    for t in transitions:
-        if t.source in compound_ids and not t.event and t.targets and not t.is_internal:
-            t.is_initial = True
 
 
 def _resolve_initial_states(states: list[DiagramState]) -> None:
@@ -275,7 +265,6 @@ def extract(machine_or_class: "MachineRef") -> DiagramGraph:
 
     compound_ids = _collect_compound_ids(states)
     bidir_ids = _collect_bidirectional_compound_ids(transitions, compound_ids)
-    _mark_initial_transitions(transitions, compound_ids)
     _resolve_initial_states(states)
 
     return DiagramGraph(
