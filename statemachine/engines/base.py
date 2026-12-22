@@ -149,6 +149,7 @@ class BaseEngine:
         self.running = True
         self._processing = Lock()
         self._cache: dict = {}  # Cache for _get_args_kwargs results
+        self._transition_domains: dict[Transition, State | None] = {}
         self._invoke_manager = InvokeManager(self)
         self._macrostep_count: int = 0
         self._microstep_count: int = 0
@@ -159,6 +160,7 @@ class BaseEngine:
     def clear_cache(self):
         """Clears the cache. Should be called at the start of each processing loop."""
         self._cache.clear()
+        self._transition_domains.clear()
 
     def put(self, trigger_data: TriggerData, internal: bool = False):
         """Put the trigger on the queue without blocking the caller.
@@ -338,6 +340,13 @@ class BaseEngine:
            descendants of it
         2) no descendant of it has this property.
         """
+        # Exiting a compound state can populate its history. Entry must use
+        # the same domain as exit, even when it restores that new history.
+        if transition not in self._transition_domains:
+            self._transition_domains[transition] = self._compute_transition_domain(transition)
+        return self._transition_domains[transition]
+
+    def _compute_transition_domain(self, transition: Transition) -> "State | None":
         states = self.get_effective_target_states(transition)
         source = transition.source
         if not states:
