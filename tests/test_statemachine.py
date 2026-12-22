@@ -4,6 +4,7 @@ from statemachine.orderedset import OrderedSet
 from statemachine import HistoryState
 from statemachine import State
 from statemachine import StateChart
+from statemachine import StateMachine
 from statemachine import exceptions
 from tests.models import MyModel
 
@@ -780,6 +781,51 @@ class TestEnabledEvents:
 
         sm = MyMachine()
         assert [e.id for e in sm.enabled_events()] == ["go"]
+
+    @pytest.mark.parametrize("guard_type", ["name", "lambda", "bound_method"])
+    @pytest.mark.parametrize("score", [59, 60])
+    async def test_same_guard_in_cond_and_unless(self, sm_runner, guard_type, score):
+        class Applicant:
+            def eligible(self, score):
+                return score >= 60
+
+        applicant = Applicant()
+        guard = {
+            "name": "eligible",
+            "lambda": lambda score: score >= 60,
+            "bound_method": applicant.eligible,
+        }[guard_type]
+
+        class Review(StateMachine):
+            pending = State(initial=True)
+            approved = State(final=True)
+            submit = pending.to(approved, cond=guard, unless=guard)
+
+        sm = await sm_runner.start(Review, model=applicant)
+        enabled = sm.enabled_events(score=score)
+        if sm_runner.is_async:
+            enabled = await enabled
+        assert enabled == []
+        with pytest.raises(exceptions.TransitionNotAllowed):
+            await sm_runner.send(sm, "submit", score=score)
+        assert sm.pending.is_active
+
+    async def test_repeated_guard_within_one_list_runs_once(self, sm_runner):
+        calls = []
+
+        class Review(StateMachine):
+            pending = State(initial=True)
+            approved = State(final=True)
+            submit = pending.to(approved, cond=["eligible", "eligible"])
+
+            def eligible(self):
+                calls.append("eligible")
+                return True
+
+        sm = await sm_runner.start(Review)
+        await sm_runner.send(sm, "submit")
+        assert sm.approved.is_active
+        assert calls == ["eligible"]
 
 
 class TestInvalidStateValueNonNone:
