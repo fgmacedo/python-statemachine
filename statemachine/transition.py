@@ -23,8 +23,11 @@ class Transition:
         event (Optional[Union[str, List[str]]]): List of designators of events that trigger this
             transition. Can be either a list of strings, or a space-separated string list of event
             descriptors.
-        internal (bool): Is the transition internal or external? Internal transitions
-            don't execute the state entry/exit actions. Default ``False``.
+        internal (bool): Is the transition internal or external? An atomic source targeting
+            itself is neither exited nor entered, and a compound source targeting a
+            descendant stays active. A compound or parallel source targeting itself, or a
+            parallel source targeting a descendant, is exited and re-entered, as in SCXML.
+            Default ``False``.
         validators (Optional[Union[str, Callable, List[Callable]]]): The validation callbacks to
             be invoked before the transition is executed.
         cond (Optional[Union[str, Callable, List[Callable]]]): The condition callbacks to be
@@ -106,6 +109,12 @@ class Transition:
     def targets(self) -> "list[State]":
         """All target states. For single-target transitions, returns a one-element list."""
         return self._targets
+
+    @property
+    def is_atomic_internal_self(self) -> bool:
+        """Whether this is an ``internal=True`` self-transition on an atomic state, the only
+        internal transition that exits and enters no state."""
+        return self.internal and self.is_self and len(self._targets) == 1 and self.source.is_atomic
 
     def __repr__(self):
         return (

@@ -1,6 +1,7 @@
 """Tests for the timeout contrib module."""
 
 import threading
+import time
 
 import pytest
 from statemachine.contrib.timeout import _Timeout
@@ -8,6 +9,14 @@ from statemachine.contrib.timeout import timeout
 
 from statemachine import State
 from statemachine import StateChart
+
+
+async def _process_until(sm_runner, sm, state, timeout=2.0):
+    """Run the processing loop until ``state`` is active or ``timeout`` seconds pass."""
+    deadline = time.monotonic() + timeout
+    while state not in sm.configuration_values and time.monotonic() < deadline:
+        await sm_runner.sleep(0.02)
+        await sm_runner.processing_loop(sm)
 
 
 class TestTimeoutValidation:
@@ -41,8 +50,7 @@ class TestTimeoutBasic:
             done_invoke_waiting = waiting.to(done)
 
         sm = await sm_runner.start(SM)
-        await sm_runner.sleep(0.15)
-        await sm_runner.processing_loop(sm)
+        await _process_until(sm_runner, sm, "done")
 
         assert "done" in sm.configuration_values
 
@@ -72,8 +80,7 @@ class TestTimeoutCustomEvent:
             expired = waiting.to(timed_out)
 
         sm = await sm_runner.start(SM)
-        await sm_runner.sleep(0.15)
-        await sm_runner.processing_loop(sm)
+        await _process_until(sm_runner, sm, "timed_out")
 
         assert "timed_out" in sm.configuration_values
 
@@ -107,8 +114,7 @@ class TestTimeoutComposition:
             too_slow = loading.to(stuck)
 
         sm = await sm_runner.start(SM)
-        await sm_runner.sleep(0.15)
-        await sm_runner.processing_loop(sm)
+        await _process_until(sm_runner, sm, "ready")
 
         assert "ready" in sm.configuration_values
 
@@ -130,8 +136,7 @@ class TestTimeoutComposition:
             too_slow = loading.to(stuck)
 
         sm = await sm_runner.start(SM)
-        await sm_runner.sleep(0.15)
-        await sm_runner.processing_loop(sm)
+        await _process_until(sm_runner, sm, "stuck")
 
         assert "stuck" in sm.configuration_values
         # The slow handler should have been cancelled when the state exited
