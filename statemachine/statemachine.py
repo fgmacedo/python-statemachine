@@ -105,6 +105,10 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     produce an ``error.execution`` internal event instead of propagating, as mandated by the
     SCXML specification. If ``False``, exceptions propagate normally."""
 
+    clear_history_on_final: bool = False
+    """If ``True``, clear a completed region's history so subsequent history entry
+    follows its default transition. By default, history also records final states."""
+
     start_configuration_values: list[Any] = []
     """Default state values to be entered when the state machine starts.
 
