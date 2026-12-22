@@ -29,6 +29,7 @@ from .exceptions import TransitionNotAllowed
 from .factory import StateMachineMetaclass
 from .graph import iterate_states_and_transitions
 from .i18n import _
+from .invoke import _bind_invoked_child
 from .model import Model
 from .signature import SignatureAdapter
 from .state import InstanceState
@@ -175,7 +176,9 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         # for async code, the user should manually call `await sm.activate_initial_state()`
         # after state machine creation.
         self._engine = self._get_engine()
-        self._engine.start(**kwargs)
+        with _bind_invoked_child(self):
+            if self._engine.running:
+                self._engine.start(**kwargs)
 
     def _get_engine(self):
         if self._callbacks.has_async_callbacks:

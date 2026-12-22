@@ -10,8 +10,12 @@ import asyncio
 import threading
 import uuid
 from collections.abc import Callable
+from collections.abc import Iterator
+from concurrent.futures import CancelledError
 from concurrent.futures import Future
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field
 from inspect import iscoroutinefunction
@@ -178,27 +182,129 @@ class Invocation:
     _handler: Any = None
 
 
-class StateChartInvoker:
-    """Wraps a :class:`StateChart` subclass as an :class:`IInvoke` handler.
+_invoking: "ContextVar[tuple[StateChartInvoker, InvokeContext] | None]" = ContextVar(
+    "_invoking", default=None
+)
 
-    When ``run(ctx)`` is called, it instantiates and runs the child machine
-    synchronously. The child machine's final result (if any) becomes the
-    return value.
-    """
+
+@contextmanager
+def _bind_invoked_child(child: "StateChart") -> Iterator[None]:
+    """Allow cancellation while the initial transition processes delayed events."""
+    current = _invoking.get()
+    if current is None or type(child) is not current[0]._child_class:
+        yield
+        return
+
+    invoker, ctx = current
+    child._engine._completion = Future()
+    token = _invoking.set(None)
+    invoker._child = child
+    try:
+        if ctx.cancelled.is_set():
+            child._engine.stop()
+        yield
+    finally:
+        invoker._child = None
+        _invoking.reset(token)
+
+
+class _ChildCancelled(Exception):
+    """A child callback raised CancelledError while its parent was still active."""
+
+
+def _invoke_error(error: Exception) -> BaseException | None:
+    return error.__cause__ if isinstance(error, _ChildCancelled) else error
+
+
+def _activation_error(activation: asyncio.Task[Any]) -> BaseException | None:
+    """Read the child's outcome without catching cancellation of the waiter."""
+    try:
+        return activation.exception()
+    except asyncio.CancelledError as error:
+        return error
+
+
+def _raise_child_error(error: BaseException | None):
+    if isinstance(error, asyncio.CancelledError):
+        raise _ChildCancelled from error
+    if error is not None:
+        raise error
+
+
+class StateChartInvoker:
+    """Invoke a child machine until it terminates or the owning state exits."""
 
     def __init__(self, child_class: "type[StateChart]"):
         self._child_class = child_class
         self._child: "StateChart | None" = None
 
-    def run(self, _ctx: "InvokeContext") -> Any:
-        self._child = self._child_class()
-        # The child machine starts automatically in its constructor.
-        # If it has final states, it will terminate on its own.
-        return None
+    def _start(self, ctx: InvokeContext) -> "StateChart":
+        token = _invoking.set((self, ctx))
+        try:
+            child = self._child_class()
+        except (CancelledError, asyncio.CancelledError) as exc:
+            raise _ChildCancelled from exc
+        finally:
+            _invoking.reset(token)
+        self._child = child
+        if ctx.cancelled.is_set():
+            self.on_cancel()
+        return child
+
+    @staticmethod
+    def _completion(child: "StateChart") -> "Future[BaseException | None]":
+        completion: Future[BaseException | None] | None = child._engine._completion
+        assert completion is not None
+        return completion
+
+    def run(self, ctx: InvokeContext) -> None:
+        child = self._start(ctx)
+        if child._callbacks.has_async_callbacks:
+            try:
+                asyncio.run(self._wait_for_child(child))
+            except asyncio.CancelledError:
+                return
+        else:
+            try:
+                error = self._completion(child).result()
+            except CancelledError:
+                return
+            _raise_child_error(error)
+
+    async def run_async(self, ctx: InvokeContext) -> None:
+        loop = asyncio.get_running_loop()
+        child = await loop.run_in_executor(None, self._start, ctx)
+        await self._wait_for_child(child)
+
+    async def _wait_for_child(self, child: "StateChart") -> None:
+        completion = self._completion(child)
+        if completion.cancelled():
+            child._engine.stop()
+            return
+        finished = asyncio.wrap_future(completion)
+        if child._callbacks.has_async_callbacks:
+            activation = asyncio.create_task(child.activate_initial_state())
+            try:
+                await asyncio.wait((activation, finished), return_when=asyncio.FIRST_COMPLETED)
+                if activation.done():
+                    _raise_child_error(_activation_error(activation))
+                error = await finished
+            finally:
+                child._engine.stop()
+                activation.cancel()
+                active = child._engine._invoke_manager._active.values()
+                nested = [inv.task for inv in active if inv.task is not None]
+                await asyncio.gather(activation, *nested, return_exceptions=True)
+        else:
+            error = await finished
+        _raise_child_error(error)
 
     def on_cancel(self):
-        _stop_child_machine(self._child)
-        self._child = None
+        child, self._child = self._child, None
+        if child is not None:
+            self._completion(child).cancel()
+            if not child._callbacks.has_async_callbacks:
+                _stop_child_machine(child)
 
 
 class InvokeGroup:
@@ -409,7 +515,7 @@ class InvokeManager:
                 # unrelated macrostep in progress, or stall if no macrostep is
                 # active (the internal queue is only drained within a macrostep).
                 # This matches done.invoke, which also uses the external queue.
-                self.sm.send("error.execution", error=e)
+                self.sm.send("error.execution", error=_invoke_error(e))
         else:
             if not ctx.cancelled.is_set():
                 self.sm.send(f"done.invoke.{ctx.invokeid}", data=result)
@@ -463,7 +569,10 @@ class InvokeManager:
         invocation: Invocation,
     ):
         try:
-            if handler is not None and _has_async_run(handler):
+            if type(handler) is StateChartInvoker:
+                await handler.run_async(ctx)
+                result = None
+            elif handler is not None and _has_async_run(handler):
                 # Async IInvoke: call run() and await the coroutine directly
                 # on the event loop (no executor needed).
                 result = await handler.run(ctx)
@@ -483,13 +592,10 @@ class InvokeManager:
                     None, lambda: callback.call(ctx=ctx, machine=ctx.machine, **ctx.kwargs)
                 )
         except asyncio.CancelledError:
-            # Intentionally swallowed: the owning state was exited, so this
-            # invocation was cancelled — there is nothing to propagate.
             return
         except Exception as e:
             if not ctx.cancelled.is_set():
-                # External queue — see comment in _run_sync_handler.
-                await self.sm.send("error.execution", error=e)
+                await self.sm.send("error.execution", error=_invoke_error(e))
         else:
             if not ctx.cancelled.is_set():
                 await self._send_done_async(ctx.invokeid, result)
@@ -639,6 +745,8 @@ class InvokeManager:
 
         if isinstance(underlying, _InvokeCallableWrapper):
             inner = underlying._invoke_handler
+            if type(inner) is StateChartInvoker:
+                return StateChartInvoker(inner._child_class)
             if isinstance(inner, type) and issubclass(inner, StateChart):
                 return StateChartInvoker(inner)
             # Return the inner handler directly if it's an IInvoke instance
