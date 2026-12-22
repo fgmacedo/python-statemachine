@@ -8,6 +8,8 @@ Theme: Gollum's dual personality — remembers which was active.
 """
 
 import pytest
+from statemachine.exceptions import InvalidDefinition
+from statemachine.transition import Transition
 
 from statemachine import HistoryState
 from statemachine import State
@@ -262,3 +264,58 @@ class TestHistoryDefaultEntry:
         await sm_runner.send(sm, "back")
 
         assert {"top", "region", "r1"} == set(sm.configuration_values)
+
+
+@pytest.mark.parametrize("internal", [False, True])
+async def test_history_target_cannot_share_its_parent_with_another_target(sm_runner, internal):
+    class Chart(StateChart):
+        validate_disconnected_states = False
+
+        class mode(State.Compound):
+            idle = State(initial=True)
+            saved = HistoryState()
+
+            class active(State.Parallel):
+                class left(State.Compound):
+                    ready = State(initial=True)
+
+                class right(State.Compound):
+                    waiting = State(initial=True)
+                    ready = State()
+                    go = waiting.to(ready)
+
+            start = idle.to(active)
+
+    sm = await sm_runner.start(Chart)
+    with pytest.raises(InvalidDefinition, match="History target"):
+        Transition(
+            Chart.mode, [Chart.mode.saved, Chart.mode.active.right.ready], internal=internal
+        )
+    assert set(sm.configuration_values) == {"mode", "idle"}
+
+
+async def test_history_target_can_be_combined_with_a_target_in_another_region(sm_runner):
+    class Chart(StateChart):
+        validate_disconnected_states = False
+
+        class active(State.Parallel):
+            class left(State.Compound):
+                idle = State(initial=True)
+                saved = HistoryState()
+
+            class right(State.Compound):
+                waiting = State(initial=True)
+                ready = State()
+                advance = waiting.to(ready)
+
+    Chart.active.transitions.add_transitions(
+        Transition(
+            Chart.active, [Chart.active.left.saved, Chart.active.right.ready], event="recall"
+        )
+    )
+
+    sm = await sm_runner.start(Chart)
+    await sm_runner.send(sm, "recall")
+    assert Chart.active.left.idle in sm.configuration
+    assert Chart.active.right.ready in sm.configuration
+    assert Chart.active.right.waiting not in sm.configuration
