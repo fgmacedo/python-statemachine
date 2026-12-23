@@ -57,8 +57,44 @@ class _FromState(_TransitionBuilder):
         return transitions
 
 
+def declared_states(key: str, value: Any) -> "Generator[State, None, None]":
+    """Yield the states a class body entry declares, setting each id as it is reached."""
+    # Lazy import to avoid circular dependency (states.py imports state.py)
+    from .states import States
+
+    if isinstance(value, States):
+        for state_id, state in value.items():
+            yield state._set_id(state_id)
+    elif isinstance(value, State):
+        yield value._set_id(key)
+
+
+def decorated_name(value: Any) -> "str | None":
+    """Return the unique name of a function added as a callback by decoration."""
+    attr_name = getattr(value, "attr_name", None)
+    return attr_name if isinstance(attr_name, str) else None
+
+
+def declared_events(
+    key: str, value: Any
+) -> "tuple[list[Event], Transition | TransitionList | None]":
+    """Return the events a class body entry declares and the transitions they trigger."""
+    if isinstance(value, Event):
+        event_ids = [value.id] if value._has_real_id else _expand_event_id(key)
+        events = [
+            Event(id=event_id, name=value.name, delay=value.delay, internal=value.internal)
+            for event_id in event_ids
+        ]
+        return events, value._transitions
+    if decorated_name(value) and value.is_event:
+        value = value._transitions
+    if isinstance(value, (Transition, TransitionList)):
+        return [Event(id=event_id) for event_id in _expand_event_id(key)], value
+    return [], None
+
+
 class NestedStateFactory(type):
-    def __new__(  # type: ignore [misc]  # noqa: C901
+    def __new__(  # type: ignore [misc]
         cls, classname, bases, attrs, name="", **kwargs
     ) -> "State":
         if not bases:
@@ -72,48 +108,26 @@ class NestedStateFactory(type):
             inherited_kwargs.update(getattr(base, "_factory_kwargs", {}))
         inherited_kwargs.update(kwargs)
 
-        # Lazy import to avoid circular dependency (states.py imports state.py)
-        from .states import States
-
-        states = []
-        history = []
+        states: list[State] = []
+        history: list[HistoryState] = []
         callbacks = {}
-        # Order is significant: a ``HistoryState`` is a ``State``, and an ``Event`` is a
-        # callable ``str``, so both would be captured by a later branch.
         for key, value in attrs.items():
-            if isinstance(value, States):
-                for state_id, state in value.items():
-                    state._set_id(state_id)
+            for state in declared_states(key, value):
+                if isinstance(state, HistoryState):
+                    history.append(state)
+                else:
                     states.append(state)
-            elif isinstance(value, HistoryState):
-                value._set_id(key)
-                history.append(value)
-            elif isinstance(value, State):
-                value._set_id(key)
-                states.append(value)
-            elif isinstance(value, TransitionList):
-                for event_id in _expand_event_id(key):
-                    value.add_event(event_id)
-            elif isinstance(value, Event):
-                event_ids = [value.id] if value._has_real_id else _expand_event_id(key)
-                events = [
-                    Event(
-                        id=event_id,
-                        name=value.name,
-                        delay=value.delay,
-                        internal=value.internal,
-                    )
-                    for event_id in event_ids
-                ]
-                if value._transitions is not None:
-                    for event in events:
-                        value._transitions.add_event(event)
-            elif getattr(value, "attr_name", None):
-                if value.is_event:
-                    for event_id in _expand_event_id(key):
-                        value._transitions.add_event(event_id)
-                callbacks[value.attr_name] = value
-            elif callable(value):
+
+            events, transitions = declared_events(key, value)
+            # A single transition, taken out of its list, stays eventless in a nested body.
+            if transitions is not None and not isinstance(value, Transition):
+                for event in events:
+                    transitions.add_event(event)
+
+            attr_name = decorated_name(value)
+            if attr_name:
+                callbacks[attr_name] = value
+            elif callable(value) and not events:
                 callbacks[key] = value
 
         return State(

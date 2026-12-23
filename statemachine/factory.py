@@ -9,7 +9,6 @@ from .callbacks import CallbackSpecList
 from .callbacks import SpecReference
 from .callbacks import is_unbounded_reference
 from .event import Event
-from .event import _expand_event_id
 from .exceptions import InvalidDefinition
 from .graph import disconnected_states
 from .graph import iterate_states
@@ -18,9 +17,10 @@ from .graph import states_without_path_to_final_states
 from .i18n import _
 from .spec_parser import names_in_boolean_expr
 from .state import State
+from .state import declared_events
+from .state import declared_states
+from .state import decorated_name
 from .states import States
-from .transition import Transition
-from .transition_list import TransitionList
 
 
 def _same_callable(func: Any, other: Any) -> bool:
@@ -408,44 +408,26 @@ class StateMachineMetaclass(type):
             for event in events:
                 cls.add_event(event=Event(id=event.id, name=event.name))
 
-    def add_from_attributes(cls, attrs):  # noqa: C901
+    def add_from_attributes(cls, attrs):
         for key, value in attrs.items():
-            if isinstance(value, States):
-                cls._add_states_from_dict(value)
-            if isinstance(value, State):
-                cls.add_state(key, value)
-            elif isinstance(value, (Transition, TransitionList)):
-                for event_id in _expand_event_id(key):
-                    cls.add_event(event=Event(transitions=value, id=event_id))
-            elif isinstance(value, (Event,)):
-                event_ids = [value.id] if value._has_real_id else _expand_event_id(key)
-                for event_id in event_ids:
-                    new_event = Event(
-                        transitions=value._transitions,
-                        id=event_id,
-                        name=value.name,
-                        delay=value.delay,
-                        internal=value.internal,
-                    )
-                    cls.add_event(event=new_event, old_event=value)
-                # Ensure the event is accessible by the Python attribute name
-                if key not in event_ids:
-                    setattr(cls, key, new_event)
-            elif getattr(value, "attr_name", None):
-                cls._add_unbounded_callback(key, value)
+            for state in declared_states(key, value):
+                cls.add_state(state.id, state)
 
-    def _add_states_from_dict(cls, states):
-        for state_id, state in states.items():
-            cls.add_state(state_id, state)
+            attr_name = decorated_name(value)
+            if attr_name:
+                # The event takes the name of the function it decorates, which stays
+                # reachable under the unique name the callback machinery looks up.
+                setattr(cls, attr_name, value)
 
-    def _add_unbounded_callback(cls, attr_name, func):
-        # if func is an event, the `attr_name` will be replaced by an event trigger,
-        # so we'll also give the ``func`` a new unique name to be used by the callback
-        # machinery that is stored at ``func.attr_name``
-        setattr(cls, func.attr_name, func)
-        if func.is_event:
-            for event_id in _expand_event_id(attr_name):
-                cls.add_event(event=Event(func._transitions, id=event_id))
+            events, transitions = declared_events(key, value)
+            old_event = value if isinstance(value, Event) else None
+            for event in events:
+                if transitions:
+                    event._transitions = transitions  # pyright: ignore[reportAttributeAccessIssue]
+                cls.add_event(event, old_event=old_event)
+            # Ensure the event is accessible by the Python attribute name
+            if old_event is not None and key not in events:
+                setattr(cls, key, events[-1])
 
     def add_state(cls, id, state: State):
         state._set_id(id)
