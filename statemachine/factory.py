@@ -32,6 +32,7 @@ from .library_names import warn_clash
 from .spec_parser import names_in_boolean_expr
 from .state import State
 from .states import States
+from .transition import Transition
 
 
 def _same_callable(func: Any, other: Any) -> bool:
@@ -86,6 +87,25 @@ def _add_inherited(chart: "StateMachineMetaclass", bases: "tuple[type, ...]") ->
         for event in getattr(base, "_events", {}).values():
             has_attribute = isinstance(getattr(base, event.id, None), Event)
             _add_event(chart, Event(id=event.id, name=event.name), id_is_data=not has_attribute)
+
+
+def _add_transitions_to_inherited(chart: "StateMachineMetaclass") -> "list[Transition]":
+    """Register the events of the transitions that this class body adds to inherited states.
+
+    Must run before the states of the class body are added.
+    """
+    added = [
+        transition
+        for state in iterate_states(chart.states)
+        for transition in state.transitions
+        if not transition._is_registered
+    ]
+    for transition in added:
+        # Set here because a class that is rejected leaves the transition on the shared state.
+        transition._is_registered = True
+        for event in transition.events:
+            _add_event(chart, event)
+    return added
 
 
 def _add_declarations(
@@ -182,11 +202,13 @@ def _warn_state_names(
 
 
 def _warn_event_names(
-    chart: "StateMachineMetaclass", declarations: "Sequence[Declaration]"
+    chart: "StateMachineMetaclass",
+    declarations: "Sequence[Declaration]",
+    added_to_inherited: "Sequence[Transition]",
 ) -> None:
     ids: dict[str, str] = {}
     if not LIBRARY_NAMES.isdisjoint(chart._events):
-        for transition in declared_transitions(declarations):
+        for transition in (*added_to_inherited, *declared_transitions(declarations)):
             ids.update((event.id, event.id) for event in transition.events)
     for declared in declarations:
         for event in declared.events:
@@ -282,6 +304,8 @@ def _check_state_keys(
     histories: dict[str, State] = {}
     for state in iterate_states(top_level.values()):
         state._is_registered = True
+        for transition in state.transitions:
+            transition._is_registered = True
         if state.is_history:
             other = histories.setdefault(state.id, state)
             if other is not state:
@@ -593,14 +617,18 @@ class StateMachineMetaclass(type):
         body = {k: v for k, v in attrs.items() if k not in kept}
         # `type.__new__` takes the module from the calling frame, which would be this one.
         caller = sys._getframe(1).f_globals.get("__name__")
-        body.setdefault("__module__", caller or bases[0].__module__)
+        body.setdefault("__module__", caller or (bases[0].__module__ if bases else __name__))
         return super().__new__(mcs, name, bases, body, **kwargs)
 
     def __init__(cls, name: str, bases: tuple[type], attrs: dict[str, Any]) -> None:
         super().__init__(name, bases, attrs)
         if _is_chart_root(attrs.get("__statechart__")):
             # `dataclass(slots=True)`, for one, builds the class again from its `__dict__`.
-            attrs = {key: value for key, value in attrs.items() if key != "__statechart__"}
+            attrs = {
+                key: value
+                for key, value in attrs.items()
+                if key != "__statechart__" and not (key in ("name", "id") and type(value) is str)
+            }
         declarations = read_declarations(attrs.items())
         data = attrs.data if isinstance(attrs, ClassBody) else ()
         data_declarations = [d for entries in data for d in read_declarations(entries.items())]
@@ -626,6 +654,7 @@ class StateMachineMetaclass(type):
         )
         _warn_deprecated_attributes(bases, attrs)
         _add_inherited(cls, bases)
+        added_to_inherited = _add_transitions_to_inherited(cls)
         _add_declarations(cls, declarations)
         _add_declarations(cls, data_declarations, are_data=True)
         _collect_class_listeners(cls, declarations, bases)
@@ -634,7 +663,7 @@ class StateMachineMetaclass(type):
         cls.__statechart__ = root
         _check_rebound_names(cls, attrs)
         _warn_state_names(cls, declarations)
-        _warn_event_names(cls, declarations)
+        _warn_event_names(cls, declarations, added_to_inherited)
         if not data:
             _warn_discarded_attributes(cls, declarations)
 

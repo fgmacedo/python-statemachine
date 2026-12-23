@@ -1,11 +1,12 @@
+import copy
 import pickle
+import sys
 import warnings
 from enum import Enum
 from inspect import getattr_static
 from inspect import isawaitable
 
 import pytest
-from statemachine.class_body import is_dunder
 from statemachine.contrib.diagram import DotGraphMachine
 from statemachine.exceptions import NameClashWarning
 from statemachine.exceptions import StateMachineError
@@ -14,12 +15,20 @@ from statemachine.library_names import CLASS_ONLY_NAMES
 from statemachine.library_names import LIBRARY_NAMES
 from statemachine.library_names import REPLACEABLE_BY_EVENT
 from statemachine.library_names import REPLACEABLE_BY_STATE
+from statemachine.mixins import MachineMixin
 from statemachine.states import States
 
 from statemachine import Event
 from statemachine import State
 from statemachine import StateChart
 from statemachine import StateMachine
+from statemachine import registry
+
+
+@pytest.fixture(autouse=True)
+def _no_django_discovery(monkeypatch):
+    monkeypatch.setattr(registry, "_initialized", True)
+
 
 AVAILABLE_BY_ID = LIBRARY_NAMES - {"__statechart__"}
 """``__statechart__`` is reserved: see ``TestReservedName`` in ``test_root_state.py``."""
@@ -39,7 +48,7 @@ def _defined_by_the_library(owner):
     return {
         name
         for name, value in vars(owner).items()
-        if not is_dunder(name)
+        if not (name.startswith("__") and name.endswith("__"))
         or _is_written_in_the_library(name, value)
         or name == "__statechart__"
     }
@@ -68,19 +77,29 @@ def chart_with_event(name, base=StateChart, **attrs):
     return chart, [str(w.message) for w in caught if w.category is NameClashWarning]
 
 
+class Recorder:
+    def __init__(self):
+        self.targets = []
+
+    def after_transition(self, target):
+        self.targets.append(target.id)
+
+
 async def resolved(value):
     return await value if isawaitable(value) else value
 
 
-async def assert_works(sm_runner, chart, path):
-    """Walk ``path``, pairs of event and state id, and use the whole public API at each step.
+def read_from(sm, name):
+    """Read a library attribute that the chart may have replaced, as its user has to do."""
+    value = getattr_static(StateChart, name)
+    return value.fget(sm) if isinstance(value, property) else value.__get__(sm)
 
-    A replaced attribute is read from ``StateChart``, as the user of that name has to do.
-    """
+
+async def assert_works(sm_runner, chart, path):
+    """Walk ``path``, pairs of event and state id, and use the whole public API at each step."""
 
     def read(name):
-        value = getattr_static(StateChart, name)
-        return value.fget(sm) if isinstance(value, property) else value.__get__(sm)
+        return read_from(sm, name)
 
     sm = await sm_runner.start(chart)
     for event, target in [*path, (None, None)]:
@@ -92,7 +111,7 @@ async def assert_works(sm_runner, chart, path):
             assert sm.states[state.id].is_active is (state.id in active)
             shortcut = vars(sm).get(state.id)
             assert not isinstance(shortcut, State) or shortcut.is_active is (state.id in active)
-        assert DotGraphMachine(sm)().to_string()
+        assert DotGraphMachine(sm)().get_name() == chart.__name__
         assert format(sm, "mermaid")
         if event is None:
             break
@@ -101,6 +120,51 @@ async def assert_works(sm_runner, chart, path):
         await resolved(read("send")(event))
         assert {state.id for state in sm.configuration} == {target}
     assert read("is_terminated")
+
+    await assert_delay_works(sm_runner, chart, *path[0])
+    for duplicate in (copy.deepcopy, lambda sm: pickle.loads(pickle.dumps(sm))):
+        await assert_copy_works(sm_runner, chart, path, duplicate)
+    for bind_events in (False, True):
+        await assert_mixin_works(chart, *path[0], bind_events)
+
+
+async def assert_delay_works(sm_runner, chart, event, target):
+    sm = await sm_runner.start(chart)
+    await resolved(read_from(sm, "send")(event, delay=1))
+    assert values(sm) == {target}
+
+
+async def assert_copy_works(sm_runner, chart, path, duplicate):
+    original = await sm_runner.start(chart, listeners=[Recorder()])
+    # Pickle finds the class by name in its module.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sys.modules[chart.__module__], chart.__name__, chart, raising=False)
+        sm = duplicate(original)
+    await resolved(read_from(sm, "activate_initial_state")())
+    for event, _target in path:
+        await resolved(read_from(sm, "send")(event))
+    targets = [target for _event, target in path]
+    # A machine that joins a running loop, or an async one, may record its start too.
+    (recorder,) = [one for one in read_from(sm, "active_listeners") if isinstance(one, Recorder)]
+    assert recorder.targets[-len(path) :] == targets
+    assert values(sm) == {targets[-1]}
+    assert values(original) == {"aa"}
+
+
+async def assert_mixin_works(chart, event, target, bind_events):
+    class Order(MachineMixin):
+        state_machine_name = f"{chart.__module__}.{chart.__name__}"
+        bind_events_as_methods = bind_events
+        state = None
+
+    order = Order()
+    sm = order.statemachine
+    await resolved(read_from(sm, "activate_initial_state")())
+    assert values(sm) == {"aa"}
+    assert hasattr(order, event) is bind_events
+    await resolved(getattr(order, event)() if bind_events else read_from(sm, "send")(event))
+    assert values(sm) == {target}
+    assert order.state == target
 
 
 def values(sm):
@@ -370,6 +434,89 @@ class TestEvents:
         assert sm.ran
         assert sm.configuration_values == {"zz"}
 
+    @pytest.mark.parametrize("name", ["name", "id", "raise_", "model", "configuration"])
+    @pytest.mark.parametrize("spelling", ["event", "event and name", "name"])
+    @pytest.mark.parametrize("nested", [True, False])
+    async def test_transition_from_an_inherited_state(self, sm_runner, name, spelling, nested):
+        """The same outcome as in the class that declares the state, whatever the spelling."""
+
+        class Base(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+            class outer(State.Compound):
+                a2 = State(initial=True)
+
+            enter = a.to(outer)
+            leave = outer.to(b)
+
+        source = Base.outer.states[0] if nested else Base.a
+        x = State(final=True)
+        body = {"x": x}
+        if spelling == "name":
+            body[name] = source.to(x)
+        else:
+            transitions = source.to(x, event=name)
+            if spelling == "event and name":
+                body["other"] = transitions
+
+        with pytest.warns(NameClashWarning) as caught:
+            chart = type(Base)("Order", (Base,), body)
+        assert len(caught) == 1
+        replaces = name in REPLACEABLE_BY_EVENT
+        outcome = "replaces the library" if replaces else f"gets no {name!r} shortcut"
+        assert f"Event {name!r} of Order" in str(caught[0].message)
+        assert outcome in str(caught[0].message)
+
+        sm = await sm_runner.start(chart)
+        assert isinstance(getattr(sm, name), Event) is replaces
+        if nested:
+            await sm_runner.send(sm, "enter")
+        await sm_runner.send(sm, name)
+        assert values(sm) == {"x"}
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            derived = type(Base)("Derived", (chart,), {})
+        assert isinstance(getattr(derived(), name), Event) is replaces
+
+    @pytest.mark.parametrize("name", ["name", "model"])
+    @pytest.mark.parametrize("spelling", ["event", "event and name", "name"])
+    @pytest.mark.parametrize("rejected", [True, False])
+    @pytest.mark.parametrize("from_document", [True, False])
+    def test_a_sibling_is_not_affected(self, name, spelling, rejected, from_document):
+        """The classes share the inherited state, so its new transition reaches both."""
+        if from_document:
+            on = {name: [{"target": "b"}]}
+            states = {"a": {"initial": True, "on": on}, "b": {"final": True}}
+            base = create_machine_class_from_definition("Base", states=states)
+        else:
+
+            class base(StateChart):
+                a = State(initial=True)
+                b = State(final=True)
+                go = a.to(b)
+
+        x = State(final=True)
+        body = {"x": x}
+        a = base.states_map["a"]
+        transitions = a.to(x) if spelling == "name" else a.to(x, event=name)
+        if spelling != "event":
+            body["other" if spelling == "event and name" else name] = transitions
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error" if rejected else "ignore")
+            if rejected:
+                with pytest.raises(NameClashWarning):
+                    type(base)("One", (base,), body)
+            else:
+                type(base)("One", (base,), body)
+
+            warnings.simplefilter("error")
+            two = type(base)("Two", (base,), {})
+        assert two.name == two().name == "Two"
+
     def test_event_named_on_the_transition(self):
         with pytest.warns(NameClashWarning, match="Event 'model' of Order"):
 
@@ -443,6 +590,20 @@ class TestInheritance:
         d.to(c, event=name)
         with pytest.warns(NameClashWarning, match=f"Event '{name}' of Order .*{outcome}"):
             type(document)("Order", (document,), {"c": c, "d": d})
+
+    @pytest.mark.parametrize("assigned", [True, False])
+    def test_transition_from_a_document_state_names_a_document_event(self, assigned):
+        document = create_machine_class_from_definition(
+            "Document",
+            states={"a": {"initial": True, "on": {"name": [{"target": "b"}]}}, "b": {}},
+            validate_trap_states=False,
+        )
+        c = State(final=True)
+        transitions = document.states_map["b"].to(c, event="name")
+        body = {"c": c, **({"other": transitions} if assigned else {})}
+        with pytest.warns(NameClashWarning, match="Event 'name' of Order replaces"):
+            chart = type(document)("Order", (document,), body)
+        assert isinstance(chart().name, Event)
 
     @pytest.mark.parametrize("name", ["raise_", "send", "is_terminated", "name"])
     def test_body_redeclares_an_event_of_a_document_chart(self, name):

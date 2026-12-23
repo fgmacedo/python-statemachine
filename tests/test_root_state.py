@@ -84,6 +84,7 @@ def rebuild(chart):
 class TestRebuiltClass:
     """A decorator may create the class again from its ``__dict__``, which holds a root."""
 
+    @pytest.mark.filterwarnings("error::statemachine.exceptions.NameClashWarning")
     @pytest.mark.parametrize(
         "decorator",
         [rebuild, dataclasses.dataclass(slots=True, init=False, eq=False, repr=False)],
@@ -107,6 +108,13 @@ class TestRebuiltClass:
         sm = await sm_runner.start(Siege)
         assert await sm_runner.send(sm, "storm") == "log"
         assert set(sm.configuration_values) == {"hall"}
+
+    @pytest.mark.filterwarnings("ignore::statemachine.exceptions.NameClashWarning")
+    @pytest.mark.parametrize("name", ["name", "id"])
+    def test_keeps_an_event_named_like_what_the_library_sets(self, name):
+        rebuilt = rebuild(type(StateChart)("Base", (StateChart,), {name: Event(name)}))
+        assert isinstance(getattr(rebuilt, name), Event)
+        assert [event.id for event in rebuilt.events] == [name]
 
 
 class TestInitialStateMessage:

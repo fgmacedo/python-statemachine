@@ -18,9 +18,8 @@ if TYPE_CHECKING:
     from .state import State
 
 
-def is_dunder(name: str) -> bool:
-    """Whether Python reserves ``name``: a nested body never shares a function under it."""
-    return len(name) > 4 and name.startswith("__") and name.endswith("__")
+WRITTEN_BY_PYTHON = "__annotate_func__"
+"""The only callable that the interpreter puts in a class body, since Python 3.14."""
 
 
 class ClassBody(dict):

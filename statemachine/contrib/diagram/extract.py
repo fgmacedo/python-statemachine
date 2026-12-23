@@ -254,6 +254,8 @@ def extract(machine_or_class: "MachineRef") -> DiagramGraph:
     Returns:
         A DiagramGraph representing the machine's structure.
     """
+    from statemachine.event import Event
+    from statemachine.state import State
     from statemachine.statemachine import StateChart
 
     if isinstance(machine_or_class, StateChart):
@@ -280,8 +282,13 @@ def extract(machine_or_class: "MachineRef") -> DiagramGraph:
     bidir_ids = _collect_bidirectional_compound_ids(transitions, compound_ids)
     _resolve_initial_states(states)
 
+    title = machine.name
+    if isinstance(title, (State, Event)):
+        # A state or event that took the name of the library attribute.
+        title = (machine if isinstance(machine, type) else type(machine)).__name__
+
     return DiagramGraph(
-        name=str(machine.name),
+        name=str(title),
         states=states,
         transitions=transitions,
         compound_state_ids=compound_ids,

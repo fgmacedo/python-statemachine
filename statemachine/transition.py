@@ -42,6 +42,9 @@ class Transition:
             after the transition is executed.
     """
 
+    _is_registered = False
+    """Whether some chart has the transition."""
+
     def __init__(
         self,
         source: "State",

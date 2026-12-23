@@ -11,6 +11,12 @@ from statemachine.registry import get_machine_cls
 
 from statemachine import State
 from statemachine import StateChart
+from statemachine import registry
+
+
+@pytest.fixture(autouse=True)
+def _no_django_discovery(monkeypatch):
+    monkeypatch.setattr(registry, "_initialized", True)
 
 
 class Base(StateChart):
@@ -84,6 +90,11 @@ def test_definition_has_the_module_of_the_class_factory():
         "Order", states={"a": {"initial": True, "final": True}}
     )
     assert chart.__module__ == "statemachine.io.class_factory"
+
+
+def test_caller_without_a_name_and_no_bases():
+    chart = eval('Meta("Order", (), {})', {"Meta": StateMachineMetaclass, "__name__": ""})
+    assert chart.__module__ == StateMachineMetaclass.__module__
 
 
 class TestClassKeywords:

@@ -147,7 +147,7 @@ class TestHelperOfANestedBodyNamedLikeTheLibrary:
 
     @pytest.mark.parametrize(
         "name",
-        ["send", "raise_", "enabled_events", "add_listener", "is_terminated", "model"],
+        ["send", "raise_", "enabled_events", "add_listener", "is_terminated", "model", "__str__"],
     )
     def test_warns(self, name):
         with pytest.warns(NameClashWarning) as caught:
@@ -177,34 +177,30 @@ class TestHelperOfANestedBodyNamedLikeTheLibrary:
 
 
 @pytest.mark.filterwarnings("error::statemachine.exceptions.NameClashWarning")
-def test_dunders_of_a_nested_body_are_not_callbacks():
-    def dunder(self): ...
+class TestDundersOfANestedBody:
+    @pytest.mark.parametrize("name", ["__log__", "__call__", "__len__", "__enter__", "___"])
+    async def test_are_shared_like_any_other_name(self, name, sm_runner):
+        class Order(StateChart):
+            class outer(State.Compound):
+                a = State(initial=True)
+                b = State(final=True)
+                go = a.to(b, on=name)
+                locals()[name] = lambda self: 1
 
-    names = ["__annotate_func__", "__str__", "__repr__", "__init__", "__call__"]
+        sm = await sm_runner.start(Order)
+        assert await sm_runner.send(sm, "go") == 1
+        assert getattr(sm, name)() == 1
 
-    class Order(StateChart):
-        class outer(State.Compound):
-            a: State = State(initial=True)
-            b: State = State(final=True)
-            go = a.to(b)
-            locals().update(dict.fromkeys(names, dunder))
+    def test_annotations_are_not_a_callback(self):
+        class Order(StateChart):
+            class outer(State.Compound):
+                a: State = State(initial=True)
+                b: State = State(final=True)
+                go = a.to(b)
 
-    assert not [name for name in names if vars(Order).get(name) is dunder]
-    assert Order.outer._scoped_callbacks == {}
-    assert Order().configuration_values == {"outer", "a"}
-
-
-def test_underscores_alone_are_not_a_dunder():
-    class Order(StateChart):
-        class outer(State.Compound):
-            a = State(initial=True)
-            b = State(final=True)
-            go = a.to(b, on="___")
-
-            def ___(self):
-                return "called"
-
-    assert Order().send("go") == "called"
+        assert Order.outer._scoped_callbacks == {}
+        assert not [name for name in vars(Order) if name.startswith("__annotat")]
+        assert Order().configuration_values == {"outer", "a"}
 
 
 def test_engine_hook_is_a_deliberate_override():
