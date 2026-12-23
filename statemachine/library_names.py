@@ -26,6 +26,7 @@ LIBRARY_NAMES = frozenset(
         "__format__",
         "__getstate__",
         "__init__",
+        "__prepare__",
         "__repr__",
         "__setattr__",
         "__setstate__",

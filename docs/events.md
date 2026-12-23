@@ -53,6 +53,9 @@ True
 
 ```
 
+Give the event a name of its own: a function or a state assigned to the same name later in the
+class body would replace it, which is an error. See {ref}`rebound-names`.
+
 For better IDE support (autocompletion, type checking) or to set a
 human-readable display name, use the `Event` class explicitly:
 

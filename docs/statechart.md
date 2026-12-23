@@ -397,11 +397,13 @@ JSON and YAML documents, `create_machine_class_from_definition()` and `States.fr
 
 ### Other clashes that warn
 
-The same category covers two more clashes in a class body:
+The same category covers other clashes in a class body:
 
 - A plain `name` or `id` attribute has no effect, because the library sets both from the
   class name.
 - A guard named like an event sends that event each time the guard is evaluated.
+- A method named like an event, such as one inherited from the base class, is discarded. See
+  {ref}`rebound-names`.
 
 ```py
 >>> with warnings.catch_warnings(record=True) as caught:

@@ -183,6 +183,75 @@ The `donedata` parameter can only be used on states marked as `final=True`:
 ```
 
 
+(rebound-names)=
+
+### A name bound twice
+
+A class body keeps only the last value bound to a name. When a second binding takes the name
+of an event, its transitions would be left without an event and fire on their own as soon as
+the chart starts. When it takes the name of a state, its transitions would lead to a state the
+chart does not have. Both are rejected, in the chart's body and in nested bodies:
+
+```py
+>>> try:
+...     class Job(StateChart):
+...         queued = State(initial=True)
+...         done = State(final=True)
+...         finish = queued.to(done)
+...
+...         def finish(self):
+...             print("finished")
+... except InvalidDefinition as e:
+...     print(e)
+'finish' is bound twice in the body of Job: first to an event, then to a function. To run the function when the event fires, decorate it with the transition (@source.to(target)) or name it on_finish.
+
+```
+
+Either spelling in the message works:
+
+```py
+>>> class Job(StateChart):
+...     queued = State(initial=True)
+...     running = State()
+...     done = State(final=True)
+...     start = queued.to(running)
+...
+...     @running.to(done)
+...     def finish(self):
+...         print("finished")
+...
+...     def on_start(self):
+...         print("started")
+
+>>> sm = Job()
+>>> sm.send("start")
+started
+>>> sm.send("finish")
+finished
+
+```
+
+Rebinding that loses nothing stays legal, such as `go |= b.to(c)`, or a temporary name whose
+transitions are collected into another event. So does rebinding plain attributes and methods.
+
+A method of a subclass named like an inherited event is discarded, because the event keeps the
+name. That emits a `NameClashWarning`, a `UserWarning` from `statemachine.exceptions`:
+
+```py
+>>> import warnings
+
+>>> with warnings.catch_warnings(record=True) as caught:
+...     warnings.simplefilter("always")
+...     class LoudJob(Job):
+...         def finish(self):
+...             print("FINISHED")
+
+>>> print(caught[0].message)
+The method 'finish' of LoudJob is discarded because 'finish' is an event. To run it when the event fires, name it on_finish.
+
+```
+
+
 (callback-name-collision)=
 
 ### Callback names across nested state bodies
@@ -344,6 +413,7 @@ Expressions support `and`, `or`, `not`, and parentheses. See
 | Initial transitions have no cond  | Class definition| No                         |
 | `donedata` on final states only   | Class definition| No                         |
 | Invalid listener entries          | Class definition| No                         |
+| A name bound twice                | Class definition| No                         |
 | Callback names in nested bodies   | Class definition| No                         |
 | Methods that build the chart      | Class definition| No                         |
 | Callback resolution               | Instance creation | No                       |

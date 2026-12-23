@@ -12,6 +12,7 @@ from .callbacks import CallbackSpecList
 from .event import Event
 from .event import _expand_event_id
 from .exceptions import InvalidDefinition
+from .graph import iterate_states
 from .i18n import _
 from .invoke import normalize_invoke_callbacks
 from .library_names import LIBRARY_NAMES
@@ -94,7 +95,104 @@ def declared_events(
     return [], None
 
 
+class ClassBody(dict):
+    """Class namespace that remembers each value replaced by a second binding of its name."""
+
+    def __init__(self, owner: str, nested: bool = False) -> None:
+        super().__init__()
+        self.owner = owner
+        self.nested = nested
+        self.replaced: list[tuple[str, Any, Any]] = []
+        """``(name, old value, new value)`` in binding order."""
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        if key in self and self[key] is not value:
+            self.replaced.append((key, self[key], value))
+        super().__setitem__(key, value)
+
+
+def _states_in(value: Any) -> "list[State]":
+    from .states import States
+
+    if isinstance(value, States):
+        return list(value)
+    return [value] if isinstance(value, State) else []
+
+
+def _kind_of(key: str, value: Any) -> str:
+    if _states_in(value):
+        return "a state"
+    if declared_events(key, value)[0]:
+        return "an event"
+    if callable(value):
+        return "a function"
+    return "another value"
+
+
+def _needs_event(transition: Transition) -> bool:
+    return transition.is_eventless and not transition.initial and not transition.source.is_history
+
+
+def declared_transitions(body: "dict[str, Any]") -> "list[Transition]":
+    """Return the transitions of a class body: from its states, or assigned to its names."""
+    found = TransitionList()
+    states = [state for value in body.values() for state in _states_in(value)]
+    for state in iterate_states(states):
+        found.add_transitions(state.transitions)
+    for key, value in list(body.items()):
+        found.add_transitions(declared_events(key, value)[1] or ())
+    return found.transitions
+
+
+def check_rebound_names(body: ClassBody) -> None:
+    """Reject a state or event replaced in its class body while its transitions still need it.
+
+    Must run when the whole chart is read: a replaced value may have another name in this body
+    or in an outer one.
+    """
+    used_as_target = {
+        id(target) for transition in declared_transitions(body) for target in transition.targets
+    }
+    for key, old, new in body.replaced:
+        # A nested body never gives an event to a single transition taken out of its list.
+        if body.nested and isinstance(old, Transition):
+            continue
+        transitions = TransitionList().add_transitions(declared_events(key, old)[1] or ())
+        # A state that some class body kept has an id.
+        lost_state = any(
+            state.transitions or id(state) in used_as_target
+            for state in iterate_states(s for s in _states_in(old) if not s.id)
+        )
+        if not lost_state and not any(_needs_event(transition) for transition in transitions):
+            continue
+
+        old_kind, new_kind = _kind_of(key, old), _kind_of(key, new)
+        if (old_kind, new_kind) == ("an event", "a function"):
+            hint = _(
+                "To run the function when the event fires, decorate it with the transition "
+                "(@source.to(target)) or name it on_{}."
+            ).format(key)
+        elif old_kind == new_kind == "an event":
+            hint = _(
+                "To trigger all the transitions with one event, combine them with '|'. "
+                "To leave them without an event, do not assign them to a name."
+            )
+        else:
+            hint = _("Give each one its own name.")
+        raise InvalidDefinition(
+            _("'{}' is bound twice in the body of {}: first to {}, then to {}. {}").format(
+                key, body.owner, old_kind, new_kind, hint
+            )
+        )
+
+
 class NestedStateFactory(type):
+    @classmethod
+    def __prepare__(  # type: ignore[override]
+        mcs, classname: str, bases: "tuple[type, ...]", /, **kwargs: Any
+    ) -> ClassBody:
+        return ClassBody(classname, nested=True)
+
     def __new__(  # type: ignore [misc]
         cls, classname, bases, attrs, name="", **kwargs
     ) -> "State":
@@ -132,7 +230,12 @@ class NestedStateFactory(type):
                 callbacks[key] = value
 
         return State(
-            name=name, states=states, history=history, _callbacks=callbacks, **inherited_kwargs
+            name=name,
+            states=states,
+            history=history,
+            _callbacks=callbacks,
+            _body=attrs,
+            **inherited_kwargs,
         )
 
     @classmethod
@@ -262,6 +365,7 @@ class State:
         invoke: Any = None,
         donedata: Any = None,
         _callbacks: Any = None,
+        _body: "dict[str, Any] | None" = None,
     ):
         self.name = name
         self.value = value
@@ -274,6 +378,8 @@ class State:
         self.is_active = False
         self._id: str = ""
         self._callbacks = _callbacks
+        self._unchecked_body = _body if isinstance(_body, ClassBody) and _body.replaced else None
+        """Class body with rebound names, until the chart that has the state checks them."""
         self.parent: "State | None" = None
         self.transitions = TransitionList()
         self._specs = CallbackSpecList()

@@ -24,7 +24,9 @@ from .library_names import REPLACEABLE_BY_EVENT
 from .library_names import REPLACEABLE_BY_STATE
 from .library_names import apply_name_policy
 from .spec_parser import names_in_boolean_expr
+from .state import ClassBody
 from .state import State
+from .state import check_rebound_names
 from .state import declared_events
 from .state import declared_states
 from .state import decorated_name
@@ -163,6 +165,31 @@ def _warn_overwritten_attributes(chart: "StateMachineMetaclass", attrs: dict[str
         )
 
 
+def _warn_discarded_methods(chart: "StateMachineMetaclass", attrs: dict[str, Any]) -> None:
+    for key, value in attrs.items():
+        is_method = callable(value) and not isinstance(value, State)
+        if not is_method or key not in chart._events or declared_events(key, value)[0]:
+            continue
+        if vars(chart)[key] is not value:
+            warnings.warn(
+                _(
+                    "The method {name!r} of {chart} is discarded because {name!r} is an event. "
+                    "To run it when the event fires, name it on_{name}."
+                ).format(name=key, chart=chart.__name__),
+                NameClashWarning,
+                stacklevel=3,
+            )
+
+
+def _check_rebound_names(chart: "StateMachineMetaclass", attrs: dict[str, Any]) -> None:
+    for state in iterate_states(chart.states):
+        if state._unchecked_body:
+            check_rebound_names(state._unchecked_body)
+            state._unchecked_body = None
+    if isinstance(attrs, ClassBody):
+        check_rebound_names(attrs)
+
+
 def _guards_that_are_events(chart: "StateMachineMetaclass") -> set[str]:
     names: set[str] = set()
     for specs in chart._all_specs():
@@ -198,6 +225,12 @@ def chart_root(chart: "StateMachineMetaclass") -> State:
 
 class StateMachineMetaclass(type):
     "Metaclass for constructing StateMachine classes"
+
+    @classmethod
+    def __prepare__(  # type: ignore[override]
+        mcs, classname: str, bases: "tuple[type, ...]", /, **kwargs: Any
+    ) -> ClassBody:
+        return ClassBody(classname)
 
     validate_disconnected_states: bool = True
     """If `True`, the state machine will validate that there are no unreachable states."""
@@ -264,6 +297,7 @@ class StateMachineMetaclass(type):
         )
         if not data:
             _warn_overwritten_attributes(cls, attrs)
+            _warn_discarded_methods(cls, attrs)
         for declarations in data:
             cls.add_from_attributes(declarations)
         cls._collect_class_listeners(_without_yielded_names(attrs), bases)
@@ -274,6 +308,7 @@ class StateMachineMetaclass(type):
                 _("The name '{}' is reserved. Rename it in '{}'.").format(root.id, name)
             )
         cls.__statechart__ = root
+        _check_rebound_names(cls, attrs)
 
         if not cls.states:
             return
