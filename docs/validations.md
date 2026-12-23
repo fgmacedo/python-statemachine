@@ -183,6 +183,49 @@ The `donedata` parameter can only be used on states marked as `final=True`:
 ```
 
 
+(repeated-state-keys)=
+
+### States with the same key
+
+The chart finds a state by its `value`, which defaults to the state's id. Two states with the
+same value, at any depth, are rejected:
+
+```py
+>>> try:
+...     class Bad(StateChart):
+...         class day(State.Compound):
+...             idle = State(initial=True)
+...
+...         class night(State.Compound):
+...             idle = State(initial=True)
+...
+...         sunset = day.to(night)
+... except InvalidDefinition as e:
+...     print(e)
+The value 'idle' identifies two states: 'idle' in 'day' and 'idle' in 'night'. Give each state its own id or its own value.
+
+```
+
+Children of sibling compounds may share an id when each one has its own `value`. The id of a
+`HistoryState` must always be unique, because what it remembers is stored by id.
+
+
+### Transitions to a state outside the chart
+
+The target of a transition must be a state that the chart declares:
+
+```py
+>>> try:
+...     class Bad(StateChart):
+...         home = State(initial=True)
+...         leave = home.to(State("Road", final=True))
+... except InvalidDefinition as e:
+...     print(e)
+The target of the transition leave from Home to Road is not a state of 'Bad'. Assign it to a name in the class body.
+
+```
+
+
 (rebound-names)=
 
 ### A name bound twice
@@ -401,6 +444,8 @@ Expressions support `and`, `or`, `not`, and parentheses. See
 | Initial transitions have no cond  | Class definition| No                         |
 | `donedata` on final states only   | Class definition| No                         |
 | Invalid listener entries          | Class definition| No                         |
+| States with the same key          | Class definition| No                         |
+| Transitions to unknown states     | Class definition| No                         |
 | A name bound twice                | Class definition| No                         |
 | `prepare_event` in several bodies | Class definition| No                         |
 | Methods that build the chart      | Class definition| No                         |

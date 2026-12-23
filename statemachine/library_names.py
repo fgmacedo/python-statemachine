@@ -157,6 +157,9 @@ def apply_name_policy(
         states: The states the class body declares, at any depth.
         events: The events the class body declares, by the attribute name they ask for.
     """
+    states = list(states)
+    for state in states:
+        _warn_children_without_shortcut(chart, state)
     for state in states:
         name = state.id
         if name not in LIBRARY_NAMES or not state._may_replace_library:
@@ -181,6 +184,20 @@ def apply_name_policy(
             setattr(chart, name, event)
         spelling = None if send_is_an_event else f"sm.send({event.id!r})"
         _warn(chart, _("Event {!r}").format(name), name, spelling, replaces=replaces)
+
+
+def _warn_children_without_shortcut(chart: "StateMachineMetaclass", compound: "State") -> None:
+    for child in (*compound.states, *compound.history):
+        has_shortcut = not child.id or vars(compound).get(child.id) is child
+        if child._may_replace_library and not has_shortcut:
+            warnings.warn(
+                _(
+                    "State {name!r} of {chart} has the name of an attribute of every state, so "
+                    "{compound!r} gets no {name!r} shortcut. Use sm.states[{name!r}]."
+                ).format(name=child.id, chart=chart.__name__, compound=compound.id),
+                NameClashWarning,
+                stacklevel=4,
+            )
 
 
 def _warn(

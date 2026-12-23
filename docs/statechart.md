@@ -404,6 +404,8 @@ The same category covers other clashes in a class body:
 - A guard named like an event sends that event each time the guard is evaluated.
 - A method named like an event, such as one inherited from the base class, is discarded. See
   {ref}`rebound-names`.
+- A child state named like an attribute that every state has, such as `exit`, gets no shortcut
+  on its compound state. See {ref}`compound-states`.
 
 ```py
 >>> with warnings.catch_warnings(record=True) as caught:

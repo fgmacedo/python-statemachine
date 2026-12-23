@@ -407,17 +407,20 @@ class State:
         for state in self.states:
             state.parent = self
             state._initial = state.initial or self.parallel
-            setattr(self, state.id, state)
 
         for history in self.history:
             history.parent = self
-            setattr(self, history.id, history)
+
+        for child in (*self.states, *self.history):
+            if child.id and not hasattr(self, child.id):
+                setattr(self, child.id, child)
 
     def __eq__(self, other):
         return (
             isinstance(other, State)
             and self.name == other.name
             and self.id == other.id
+            and self.value == other.value
             or (self.value == other)
         )
 

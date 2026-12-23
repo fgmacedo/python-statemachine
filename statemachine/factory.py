@@ -27,6 +27,7 @@ from .state import State
 from .state import check_rebound_names
 from .state import declared_events
 from .state import declared_states
+from .state import declared_transitions
 from .state import decorated_name
 from .states import States
 
@@ -173,6 +174,65 @@ def _check_rebound_names(chart: "StateMachineMetaclass", attrs: dict[str, Any]) 
             state._unchecked_body = None
     if isinstance(attrs, ClassBody):
         check_rebound_names(attrs)
+
+
+def _check_state_keys(
+    chart: "StateMachineMetaclass", declarations: "Sequence[dict[str, Any]]"
+) -> None:
+    """Reject two states with one key, and transitions to states that have none."""
+
+    def place(state: State) -> str:
+        return state.parent.id if state.parent else chart.__name__
+
+    # A subclass may declare again a state it inherits, which leaves `chart.states`.
+    own_states = [
+        state
+        for declared in declarations
+        for key, value in declared.items()
+        for state in declared_states(key, value)
+        if not state.parent
+    ]
+    by_value: dict[Any, State] = {}
+    histories: dict[str, State] = {}
+    for state in iterate_states([*chart.states, *own_states]):
+        if state.is_history:
+            other = histories.setdefault(state.id, state)
+            if other is not state:
+                raise InvalidDefinition(
+                    _(
+                        "The history state '{}' is declared in both '{}' and '{}'. "
+                        "Give each one its own id."
+                    ).format(state.id, place(other), place(state))
+                )
+            continue
+        other = by_value.setdefault(state.value, state)
+        if other is not state:
+            raise InvalidDefinition(
+                _(
+                    "The value {!r} identifies two states: '{}' in '{}' and '{}' in '{}'. "
+                    "Give each state its own id or its own value."
+                ).format(
+                    state.value,
+                    other.id or other.name,
+                    place(other),
+                    state.id or state.name,
+                    place(state),
+                )
+            )
+
+    def is_registered(target: Any) -> bool:
+        if not isinstance(target, State):
+            return False
+        return target.id in histories if target.is_history else target.value in by_value
+
+    for transition in (t for declared in declarations for t in declared_transitions(declared)):
+        if not all(is_registered(target) for target in transition.targets):
+            raise InvalidDefinition(
+                _(
+                    "The target of the {} is not a state of '{}'. "
+                    "Assign it to a name in the class body."
+                ).format(transition, chart.__name__)
+            )
 
 
 def _share_callbacks(chart: "StateMachineMetaclass") -> None:
@@ -340,6 +400,7 @@ class StateMachineMetaclass(type):
         if not cls.states:
             return
 
+        _check_state_keys(cls, (attrs, *data))
         cls._abstract = False
         cls._initials_by_document_order(root)
         cls.initial_state = cls._single_initial_state()

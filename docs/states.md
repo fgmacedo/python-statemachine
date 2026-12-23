@@ -58,6 +58,9 @@ True
 
 ```
 
+The value identifies the state, so it must be unique in the chart, at any depth. It defaults to
+the state's id, which is the name of the attribute. See {ref}`repeated-state-keys`.
+
 
 ## Initial state
 
@@ -122,6 +125,36 @@ Define them using the `State.Compound` inner class syntax:
 True
 
 ```
+
+Two compounds can reuse the id of a child when each child has its own `value`:
+
+```py
+>>> class Shifts(StateChart):
+...     class day(State.Compound):
+...         idle = State(initial=True, value="day.idle")
+...         busy = State(value="day.busy")
+...         open = idle.to(busy)
+...     class night(State.Compound):
+...         idle = State(initial=True, value="night.idle")
+...         busy = State(value="night.busy")
+...         patrol = idle.to(busy)
+...     sunset = day.to(night)
+
+>>> sm = Shifts()
+>>> sm.send("sunset")
+>>> sorted(sm.configuration_values)
+['night', 'night.idle']
+
+```
+
+The id alone no longer says which of the two is meant: `sm.idle` and `sm.states["idle"]` each
+return one of them. Check `sm.configuration_values` instead, and declare the transitions in the
+class body, where each compound has its own names.
+
+A child state is also an attribute of its compound, as in `Journey.shire.bag_end`. A child
+named like an attribute that every state has, such as `name`, `value` or `exit`, gets no such
+shortcut, and emits a `NameClashWarning`. Reach it by id, as in `sm.states["exit"]`: see
+{ref}`states-by-id`.
 
 Entering a compound activates both the parent and its `initial` child. You can query
 whether a state is compound using the `is_compound` property.
