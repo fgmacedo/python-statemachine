@@ -13,7 +13,6 @@ from .callbacks import SPECS_ALL
 from .callbacks import SPECS_SAFE
 from .callbacks import CallbackSpecList
 from .callbacks import CallbacksRegistry
-from .callbacks import SpecListGrouper
 from .callbacks import SpecReference
 from .configuration import Configuration
 from .dispatcher import Listener
@@ -137,7 +136,6 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     _protected_attrs: set
     _specs: CallbackSpecList
     _class_listeners: list[Any]
-    prepare: SpecListGrouper
 
     def __init__(
         self,

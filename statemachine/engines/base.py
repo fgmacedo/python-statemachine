@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 
+from ..callbacks import CallbackGroup
 from ..event import BoundEvent
 from ..event_data import EventData
 from ..event_data import TriggerData
@@ -155,6 +156,7 @@ class BaseEngine:
         self._macrostep_count: int = 0
         self._microstep_count: int = 0
         self._log_id = f"[{type(sm).__name__}]"
+        self._prepare_key = CallbackGroup.PREPARE.build_key(sm._specs)
         self._debug = logger.debug if logger.isEnabledFor(logging.DEBUG) else lambda *a, **k: None
         self._root_parallel_final_pending: "State | None" = None
 
@@ -432,7 +434,7 @@ class BaseEngine:
 
         args, kwargs = event_data.args, event_data.extended_kwargs
 
-        result = self.sm._callbacks.call(self.sm.prepare.key, *args, **kwargs)
+        result = self.sm._callbacks.call(self._prepare_key, *args, **kwargs)
         for new_kwargs in result:
             kwargs.update(new_kwargs)
 
