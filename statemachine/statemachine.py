@@ -34,12 +34,12 @@ from .library_names import LIBRARY_NAMES
 from .model import Model
 from .signature import SignatureAdapter
 from .state import InstanceState
+from .states import States
 from .utils import run_async_from_sync
 
 if TYPE_CHECKING:
     from .event import Event
     from .state import State
-    from .states import States
 
 TModel = TypeVar("TModel")
 
@@ -122,7 +122,9 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     """Lowercase version of :attr:`name` (e.g. ``"trafficlightmachine"``)."""
 
     states: "States"
-    """Collection of top-level :ref:`State` objects declared on this class."""
+    """Collection of the top-level :ref:`State` objects. Indexing it by id finds a state at any
+    depth. On an instance it holds the states of that instance: ``sm.states["draft"]`` is
+    ``sm.draft``."""
 
     states_map: dict[Any, "State"]
     """Mapping from each state's ``value`` to the corresponding :ref:`State` instance.
@@ -213,6 +215,9 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
             instance_states[state.value] = ist
             if state.id not in events and state._has_shortcut:
                 vars(self)[state.id] = ist
+        vars(self)["states"] = States(
+            {id: instance_states[state.value] for id, state in type(self).states.items()}
+        )
         return Configuration(
             instance_states=instance_states,
             model=self.model,
@@ -265,6 +270,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         del state["_callbacks"]
         del state["_config"]
         del state["_engine"]
+        del state["states"]
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -311,7 +317,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     def _add_listener(self, listeners: "Listeners", allowed_references: SpecReference = SPECS_ALL):
         registry = self._callbacks
         listeners.resolve(self._specs, registry=registry, allowed_references=allowed_references)
-        for visited in iterate_states_and_transitions(self.states):
+        for visited in iterate_states_and_transitions(type(self).states):
             listeners.resolve(
                 visited._specs,
                 registry=registry,
@@ -333,7 +339,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         )
 
         check_callbacks = self._callbacks.check
-        for visited in iterate_states_and_transitions(self.states):
+        for visited in iterate_states_and_transitions(type(self).states):
             try:
                 check_callbacks(visited._specs)
             except Exception as err:

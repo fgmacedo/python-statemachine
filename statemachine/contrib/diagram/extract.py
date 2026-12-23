@@ -254,6 +254,7 @@ def extract(machine_or_class: "MachineRef") -> DiagramGraph:
     Returns:
         A DiagramGraph representing the machine's structure.
     """
+    from statemachine.factory import chart_root
     from statemachine.statemachine import StateChart
 
     if isinstance(machine_or_class, StateChart):
@@ -269,11 +270,12 @@ def extract(machine_or_class: "MachineRef") -> DiagramGraph:
     if isinstance(machine, StateChart) and hasattr(machine, "configuration_values"):
         active_values = set(machine.configuration_values)
 
+    declared_states = chart_root(machine if isinstance(machine, type) else type(machine)).states
     states: list[DiagramState] = []
-    for state in machine.states:
+    for state in declared_states:
         states.append(_extract_state(state, machine, getter, active_values))
 
-    transitions = _extract_all_transitions(machine.states)
+    transitions = _extract_all_transitions(declared_states)
 
     compound_ids = _collect_compound_ids(states)
     bidir_ids = _collect_bidirectional_compound_ids(transitions, compound_ids)

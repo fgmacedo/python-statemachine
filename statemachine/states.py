@@ -1,5 +1,6 @@
 from enum import Enum
 
+from .graph import iterate_states
 from .state import State
 from .utils import ensure_iterable
 
@@ -60,7 +61,17 @@ class States:
         return len(self._states)
 
     def __getitem__(self, index):
-        return list(self)[index]
+        """Return the state with the given id, at any depth, or the top-level state or states
+        at the given position or slice."""
+        if not isinstance(index, str):
+            return list(self)[index]
+        if index in self._states:
+            return self._states[index]
+        for state in self:
+            for nested in iterate_states([state]):
+                if nested.id == index:
+                    return state._on_same_chart(nested)
+        raise KeyError(index)
 
     def __iter__(self):
         return iter(self._states.values())

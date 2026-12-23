@@ -247,6 +247,36 @@ True
 ```
 
 
+(states-by-id)=
+
+### A state by its id
+
+`sm.draft` and `sm.states["draft"]` are the same state. Index `states` when the id is only
+known at runtime, or when the attribute of that name is not the state (see
+{ref}`library-names`). It finds a state at any depth and raises a `KeyError` for an unknown
+id:
+
+```py
+>>> sm.states["bag_end"].is_active
+True
+
+>>> sm.states["road"] is sm.road
+True
+
+```
+
+Positions, slices, `len()` and iteration cover the top-level states only:
+
+```py
+>>> [state.id for state in sm.states]
+['shire', 'road']
+
+```
+
+The class has the same collection: `Journey.states["bag_end"]` is the state as declared,
+which has no machine and so is never active.
+
+
 (checking-termination)=
 
 ## Checking termination
@@ -310,7 +340,7 @@ the class and its instances:
 | Attribute | Type | Description |
 |---|---|---|
 | `name` | `str` | The class name (e.g., `"TrafficLight"`) |
-| `states` | `States` | Collection of all top-level states |
+| `states` | `States` | Collection of all top-level states, {ref}`indexed by id <states-by-id>` at any depth |
 | `final_states` | `list[State]` | Top-level states marked as `final` |
 | `events` | `list[Event]` | All events declared on the class |
 | `initial_state` | `State` | The top-level initial state |
@@ -351,8 +381,8 @@ Event 'configuration' of Order has the name of a library attribute, so Order get
 
 >>> sm = Order()
 >>> sm.send("configuration")
->>> sm.configuration_values
-OrderedSet(['model'])
+>>> sm.states["model"].is_active
+True
 
 ```
 

@@ -400,6 +400,10 @@ class State:
     def is_descendant(self, state: "State") -> bool:
         return state in self.ancestors()
 
+    def _on_same_chart(self, state: "State") -> "State":
+        """Return ``state`` as seen from where this one lives: a chart class or a machine."""
+        return state
+
 
 class InstanceState(State):
     """Per-instance proxy for a State, delegating attribute access to the underlying State.
@@ -424,9 +428,12 @@ class InstanceState(State):
     def __getattr__(self, name: str):
         value = getattr(self._state, name)
         if isinstance(value, State):
-            value = self._instance_states.get(value.value, value)
+            value = self._on_same_chart(value)
         self.__dict__[name] = value
         return value
+
+    def _on_same_chart(self, state: State) -> State:
+        return self._instance_states.get(state.value, state)
 
     def __eq__(self, other):
         return self._state == other
