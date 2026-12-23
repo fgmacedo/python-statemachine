@@ -35,6 +35,10 @@ def _can_store_apart(existing: Any, owners: list[tuple[State, Any]]) -> bool:
     )
 
 
+def _is_chart_root(value: Any) -> bool:
+    return isinstance(value, State) and isinstance(value.value, StateMachineMetaclass)
+
+
 def chart_root(chart: "StateMachineMetaclass") -> State:
     """The compound state whose body is the chart's class body.
 
@@ -69,6 +73,10 @@ class StateMachineMetaclass(type):
         cls.states: States = States()
         root = State(value=cls)._set_id("__statechart__")
         root.states = cls.states  # type: ignore[assignment]
+        if _is_chart_root(attrs.get(root.id)):
+            # `dataclass(slots=True)`, for one, builds the class again from its `__dict__`.
+            attrs = {key: value for key, value in attrs.items() if key != root.id}
+            delattr(cls, root.id)
         cls.states_map: dict[Any, State] = {}
         """Map of ``state.value`` to the corresponding :ref:`state`."""
 

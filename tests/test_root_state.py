@@ -1,5 +1,6 @@
 """The chart's class body is the body of a root compound state, which stays internal."""
 
+import dataclasses
 import pickle
 
 import pytest
@@ -74,6 +75,38 @@ class TestRootStructure:
             home = shire.bag_end
 
         assert [state.id for state in chart_root(Shire).states] == ["shire"]
+
+
+def rebuild(chart):
+    return type(chart)(chart.__name__, chart.__bases__, dict(chart.__dict__))
+
+
+class TestRebuiltClass:
+    """A decorator may create the class again from its ``__dict__``, which holds a root."""
+
+    @pytest.mark.parametrize(
+        "decorator",
+        [rebuild, dataclasses.dataclass(slots=True, init=False, eq=False, repr=False)],
+    )
+    async def test_without_states(self, sm_runner, decorator):
+        class Base(StateChart):
+            def log(self):
+                return "log"
+
+        rebuilt = decorator(Base)
+        assert rebuilt is not Base
+        assert chart_root(rebuilt) is not chart_root(Base)
+        assert chart_root(rebuilt).value is rebuilt
+        assert list(rebuilt.states) == []
+
+        class Siege(rebuilt):
+            gate = State(initial=True)
+            hall = State(final=True)
+            storm = gate.to(hall, on="log")
+
+        sm = await sm_runner.start(Siege)
+        assert await sm_runner.send(sm, "storm") == "log"
+        assert set(sm.configuration_values) == {"hall"}
 
 
 class TestInitialStateMessage:
