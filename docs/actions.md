@@ -332,6 +332,7 @@ applies to guards.
 There are three ways to attach an action to a state or transition: **naming
 conventions**, **inline parameters**, and **decorators**. All three can be
 combined — the priority rules above determine execution order.
+[](names.md) tells which names the library looks for and which are free for your own methods.
 
 (convention-callables)=
 

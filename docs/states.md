@@ -154,7 +154,7 @@ class body, where each compound has its own names.
 A child state is also an attribute of its compound, as in `Journey.shire.bag_end`. A child
 named like an attribute that every state has, such as `name`, `value` or `exit`, gets no such
 shortcut, and emits a `NameClashWarning`. Reach it by id, as in `sm.states["exit"]`: see
-{ref}`states-by-id`.
+{ref}`states-by-id`, and [](names.md) for the names the library uses.
 
 Entering a compound activates both the parent and its `initial` child. You can query
 whether a state is compound using the `is_compound` property.

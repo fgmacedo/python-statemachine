@@ -148,7 +148,7 @@ in two ways:
 
 `send()` finds the event by its `id`, so it also works when the attribute of that name
 is not the event. This is the case of an event named like an attribute that every machine
-has, such as `model`. The class definition warns about it, see {ref}`library-names`:
+has, such as `model`. The class definition warns about it, see [](names.md):
 
 ```py
 >>> class Printer(StateChart):
