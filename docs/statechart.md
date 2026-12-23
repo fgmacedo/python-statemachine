@@ -395,6 +395,32 @@ The name `__statechart__` is reserved: a state or event declared with it raises
 Ids that arrive as data never warn and never replace a library attribute. This covers SCXML,
 JSON and YAML documents, `create_machine_class_from_definition()` and `States.from_enum()`.
 
+### Other clashes that warn
+
+The same category covers two more clashes in a class body:
+
+- A plain `name` or `id` attribute has no effect, because the library sets both from the
+  class name.
+- A guard named like an event sends that event each time the guard is evaluated.
+
+```py
+>>> with warnings.catch_warnings(record=True) as caught:
+...     warnings.simplefilter("always")
+...     class Shipping(StateChart):
+...         name = "Shipping workflow"
+...         packing = State(initial=True)
+...         waiting = State()
+...         sent = State(final=True)
+...         ready = packing.to(waiting)
+...         ship = packing.to(sent, cond="ready") | waiting.to(sent)
+
+>>> for warning in caught:
+...     print(warning.message)
+The attribute 'name' in the body of Shipping has no effect: the library sets it from the class name. Rename it.
+The guard 'ready' of Shipping is also an event: evaluating the guard may send the event. Rename one of them.
+
+```
+
 ### Silencing the warning
 
 `NameClashWarning` is a `UserWarning`, so the standard filters apply. For one chart, wrap its

@@ -1,6 +1,8 @@
 import re
 import warnings
 from collections.abc import Sequence
+from inspect import signature
+from types import FunctionType
 from typing import Any
 
 from . import registry
@@ -11,6 +13,7 @@ from .callbacks import SpecReference
 from .callbacks import is_unbounded_reference
 from .event import Event
 from .exceptions import InvalidDefinition
+from .exceptions import NameClashWarning
 from .graph import disconnected_states
 from .graph import iterate_states
 from .graph import iterate_states_and_transitions
@@ -65,6 +68,124 @@ def _yields_to_library(key: str, value: Any) -> bool:
     if isinstance(value, State):
         return key not in REPLACEABLE_BY_STATE
     return key not in REPLACEABLE_BY_EVENT and bool(declared_events(key, value)[0])
+
+
+_BUILD_CALLS: "dict[str, tuple[int, tuple[str, ...]]]" = {
+    "_all_specs": (0, ()),
+    "_check": (0, ()),
+    "_check_disconnected_state": (0, ()),
+    "_check_final_states": (0, ()),
+    "_check_reachable_final_states": (0, ()),
+    "_check_trap_states": (0, ()),
+    "_collect_class_listeners": (2, ()),
+    "_expand_docstring": (0, ()),
+    "_initials_by_document_order": (1, ()),
+    "_names_resolved_by_name": (0, ()),
+    "_nested_callbacks": (0, ()),
+    "_setup": (0, ()),
+    "_single_initial_state": (0, ()),
+    "_unpack_builders_callbacks": (1, ()),
+    "_update_event_references": (0, ()),
+    "_update_lookup_names": (2, ()),
+    "_warn_deprecated_attributes": (2, ()),
+    "add_event": (1, ("old_event",)),
+    "add_inherited": (1, ()),
+}
+"""Methods the metaclass calls to build a chart with states, by name, with the number of
+positional arguments and the keyword arguments of the call."""
+
+_REGISTERS_STATES = frozenset({"add_from_attributes", "add_state"})
+"""Methods the metaclass calls to register states: a chart that replaces one has no states."""
+
+
+def _declares_events(declarations: "Sequence[dict[str, Any]]") -> bool:
+    return any(
+        declared_events(key, value)[0]
+        or any(s.transitions.unique_events for s in iterate_states(declared_states(key, value)))
+        for declared in declarations
+        for key, value in declared.items()
+    )
+
+
+def _reject_overridden_build_methods(
+    chart: "StateMachineMetaclass", bases: tuple[type], declarations: "Sequence[dict[str, Any]]"
+) -> None:
+    """A method looked up on the class hides the metaclass method, and is called unbound.
+
+    One whose signature takes the call the metaclass makes is a deliberate override.
+    """
+    inherits_states = any(getattr(base, "states", None) for base in bases)
+    if not inherits_states and not any(
+        any(True for _state in declared_states(key, value))
+        for declared in declarations
+        for key, value in declared.items()
+    ):
+        return
+    called = {*_BUILD_CALLS, *_REGISTERS_STATES}
+    if inherits_states:
+        called.remove("add_from_attributes")
+    if not any(getattr(base, "_events", None) for base in bases) and not _declares_events(
+        declarations
+    ):
+        called.remove("add_event")
+    for name in sorted(called):
+        func = next((vars(cls)[name] for cls in chart.__mro__ if name in vars(cls)), None)
+        if not isinstance(func, FunctionType):
+            continue
+        if name in _BUILD_CALLS:
+            positional, keywords = _BUILD_CALLS[name]
+            try:
+                signature(func).bind(*[None] * positional, **dict.fromkeys(keywords))
+                continue
+            except TypeError:
+                pass
+        raise InvalidDefinition(
+            _(
+                "The method {name!r} of {chart} has the name of a method the library calls on "
+                "the class to build the chart. Rename it."
+            ).format(name=name, chart=chart.__name__)
+        )
+
+
+def _warn_overwritten_attributes(chart: "StateMachineMetaclass", attrs: dict[str, Any]) -> None:
+    for key in ("name", "id"):
+        if key not in attrs or list(declared_states(key, attrs[key])):
+            continue
+        if declared_events(key, attrs[key])[0]:
+            continue
+        warnings.warn(
+            _(
+                "The attribute {key!r} in the body of {chart} has no effect: the library sets it "
+                "from the class name. Rename it."
+            ).format(key=key, chart=chart.__name__),
+            NameClashWarning,
+            stacklevel=3,
+        )
+
+
+def _guards_that_are_events(chart: "StateMachineMetaclass") -> set[str]:
+    names: set[str] = set()
+    for specs in chart._all_specs():
+        for spec in specs:
+            if spec.may_contain_boolean_expression:
+                names.update(names_in_boolean_expr(spec.attr_name))
+    return {name for name in names if isinstance(getattr(chart, name, None), Event)}
+
+
+def _warn_guards_that_are_events(chart: "StateMachineMetaclass", bases: tuple[type]) -> None:
+    inherited: set[str] = set()
+    for base in bases:
+        if isinstance(base, StateMachineMetaclass):
+            inherited |= _guards_that_are_events(base)
+    for name in sorted(_guards_that_are_events(chart) - inherited):
+        warnings.warn(
+            _(
+                "The guard {name!r} of {chart} is also an event: evaluating the guard may send "
+                "the event. Rename one of them."
+            ).format(name=name, chart=chart.__name__),
+            NameClashWarning,
+            stacklevel=3,
+        )
 
 
 def chart_root(chart: "StateMachineMetaclass") -> State:
@@ -131,6 +252,7 @@ class StateMachineMetaclass(type):
         cls._specs.grouper(CallbackGroup.PREPARE).add(
             "prepare_event", priority=CallbackPriority.GENERIC, is_convention=True
         )
+        _reject_overridden_build_methods(cls, bases, (attrs, *data))
         cls._warn_deprecated_attributes(bases, attrs)
         cls.add_inherited(bases)
         inherited_states, inherited_events = dict(cls.states_map), set(cls._events)
@@ -140,6 +262,8 @@ class StateMachineMetaclass(type):
             states=[s for v, s in cls.states_map.items() if inherited_states.get(v) is not s],
             events=_names_of_events(cls, attrs, inherited_events),
         )
+        if not data:
+            _warn_overwritten_attributes(cls, attrs)
         for declarations in data:
             cls.add_from_attributes(declarations)
         cls._collect_class_listeners(_without_yielded_names(attrs), bases)
@@ -162,6 +286,8 @@ class StateMachineMetaclass(type):
         cls._check()
         cls._setup()
         cls._unpack_builders_callbacks(attrs)
+        if not data:
+            _warn_guards_that_are_events(cls, bases)
         cls._expand_docstring()
 
     @staticmethod

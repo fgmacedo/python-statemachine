@@ -236,6 +236,11 @@ created. Invalid attribute names raise `InvalidDefinition` immediately,
 helping you catch typos early.
 ```
 
+```{warning}
+A name in a condition that is also an event of the chart sends that event each time the
+condition is evaluated. The class definition warns about it, see {ref}`library-names`.
+```
+
 #### Syntax elements
 
 **Names** refer to attributes on the state machine instance, its model, or
