@@ -1,9 +1,11 @@
 from collections.abc import Callable
 from collections.abc import Iterable
 from dataclasses import dataclass
+from dataclasses import replace
 from functools import partial
 from functools import reduce
 from operator import attrgetter
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -47,6 +49,22 @@ class Listener:
                 skip_attrs = set()
             all_attrs = set(dir(obj)) - skip_attrs
             return cls(obj, all_attrs, str(id(obj)))
+
+    @classmethod
+    def from_functions(cls, functions: "dict[str, Any]", obj, resolver_id: str) -> "Listener":
+        """Provide ``functions`` as if each one were a method of ``obj``."""
+        bound = {
+            # Looked up on the type: a bound method forwards ``__get__`` to its function.
+            name: type(func).__get__(func, obj, type(obj))
+            if hasattr(type(func), "__get__")
+            else func
+            for name, func in functions.items()
+        }
+        return cls(SimpleNamespace(**bound), set(bound), resolver_id)
+
+    def without(self, names: set[str]) -> "Listener":
+        """The same listener, not found by ``names`` but still found by function identity."""
+        return replace(self, all_attrs=self.all_attrs - names)
 
     def build_key(self, attr_name) -> str:
         return f"{attr_name}@{self.resolver_id}"
@@ -161,7 +179,7 @@ class Listeners:
         # if the attr is an unbounded method, we'll try to find the bounded method
         # on the self
         if not spec.is_bounded:
-            attr_name = spec.lookup_name
+            attr_name = spec.attr_name
             for listener in self.items:
                 func = getattr(listener.obj, attr_name, None)
                 # ``getattr`` may return a non-method that happens to share the name

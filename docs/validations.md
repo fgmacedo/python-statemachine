@@ -254,13 +254,11 @@ The method 'finish' of LoudJob is discarded because 'finish' is an event. To run
 
 (callback-name-collision)=
 
-### Callback names across nested state bodies
+### `prepare_event` in more than one body
 
-Callbacks declared inside a `State.Compound` or `State.Parallel` body are attached to the
-statechart class under their own names, so nested bodies share one namespace with each other
-and with the class body. A name reached by name (a naming convention such as
-`on_enter_<state>`, a string reference such as `cond="ready"`, or a plain method called as
-`self.ready()`) declared twice would keep only the last body:
+Each nested body has {ref}`its own callback names <nested-callback-names>`, so two bodies may
+declare the same one. `prepare_event()` is the exception: it runs for every event of the chart,
+whatever the active states are, so only one body can declare it:
 
 ```py
 >>> try:
@@ -268,30 +266,20 @@ and with the class body. A name reached by name (a naming convention such as
 ...         class war(State.Parallel):
 ...             class quest(State.Compound):
 ...                 start = State(initial=True)
-...                 end = State(final=True)
-...                 go = start.to(end)
 ...
-...                 def on_enter_end(self):
-...                     print("quest")
+...                 def prepare_event(self):
+...                     return {"region": "quest"}
 ...
 ...             class battle(State.Compound):
 ...                 fighting = State(initial=True)
-...                 won = State(final=True)
-...                 go = fighting.to(won)
 ...
-...                 def on_enter_end(self):
-...                     print("battle")
+...                 def prepare_event(self):
+...                     return {"region": "battle"}
 ... except InvalidDefinition as e:
 ...     print(e)
-Callback 'on_enter_end' is declared in both the 'quest' and the 'battle' state bodies. Nested state bodies share the class namespace. Rename one of them.
+Callback 'prepare_event' is declared in more than one body: quest, battle. It runs for every event of the chart, so declare it only once.
 
 ```
-
-The same callable assigned under one name in several bodies is not a collision, and a nested
-body may override a method inherited from a base class. A plain method named like an event or
-another attribute of the class is also rejected. Callbacks attached through a decorator, or by
-passing the function itself, may share a name, even with an event: each runs in the body that
-declares it, as long as no naming convention, string reference or plain method uses that name.
 
 ### Methods named like the ones that build the chart
 
@@ -414,7 +402,7 @@ Expressions support `and`, `or`, `not`, and parentheses. See
 | `donedata` on final states only   | Class definition| No                         |
 | Invalid listener entries          | Class definition| No                         |
 | A name bound twice                | Class definition| No                         |
-| Callback names in nested bodies   | Class definition| No                         |
+| `prepare_event` in several bodies | Class definition| No                         |
 | Methods that build the chart      | Class definition| No                         |
 | Callback resolution               | Instance creation | No                       |
 | Boolean expression parsing        | Instance creation | No                       |

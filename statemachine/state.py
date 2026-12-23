@@ -377,7 +377,10 @@ class State:
         self._final = final
         self.is_active = False
         self._id: str = ""
-        self._callbacks = _callbacks
+        self._callbacks: dict[str, Any] = _callbacks or {}
+        """Callables declared in the state's body, until the chart class takes them."""
+        self._scoped_callbacks: dict[str, Any] = {}
+        """Callables of the state's body that only the states inside it find by name."""
         self._unchecked_body = _body if isinstance(_body, ClassBody) and _body.replaced else None
         """Class body with rebound names, until the chart that has the state checks them."""
         self.parent: "State | None" = None
@@ -505,6 +508,10 @@ class State:
 
     def is_descendant(self, state: "State") -> bool:
         return state in self.ancestors()
+
+    def _keeps_callback(self, name: str) -> bool:
+        """Whether the state's body, or one around it, has ``name`` out of the chart's reach."""
+        return any(name in state._scoped_callbacks for state in (self, *self.ancestors()))
 
     def _on_same_chart(self, state: "State") -> "State":
         """Return ``state`` as seen from where this one lives: a chart class or a machine."""

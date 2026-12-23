@@ -607,6 +607,130 @@ transition without modifying the state machine class.
 ```
 
 
+(nested-callback-names)=
+
+## Callback names in nested bodies
+
+A `State.Compound` or `State.Parallel` body can declare callbacks next to its states. Who sees
+them depends on how many bodies declare the name:
+
+- **A name declared in a single body is visible to the whole chart.** Any state or transition
+  can use it, and other methods can call it as `self.name()`.
+- **When more than one body declares the name, each body sees its own.** The search starts at
+  the body that declares the state, or the source state of the transition, and goes outwards, up
+  to the chart's class body: the nearest declaration wins. A compound or parallel state also
+  searches its own body first for its own actions, such as `on_enter_<state>()`.
+
+{ref}`Model <models>` and {ref}`listener <listeners>` callbacks run in addition, as always.
+
+```py
+>>> class War(StateChart):
+...     class war(State.Parallel):
+...         class quest(State.Compound):
+...             start = State(initial=True)
+...             end = State()
+...             go = start.to(end, on="report")
+...
+...             def report(self):
+...                 print("quest")
+...
+...         class battle(State.Compound):
+...             fighting = State(initial=True)
+...             won = State()
+...             go = fighting.to(won, on="report")
+...
+...             def report(self):
+...                 print("battle")
+...
+...     peace = State(final=True)
+...     treaty = war.to(peace, on="report")
+...
+...     def report(self):
+...         print("chart")
+
+>>> sm = War()
+>>> _ = sm.send("go")
+quest
+battle
+
+>>> sm.send("treaty")
+chart
+
+```
+
+The same rule applies to the generic callbacks, so what they cover changes when a second body
+declares them. Here `on_enter_state()` is declared once and runs for every state of the chart,
+including `peace`:
+
+```py
+>>> class Truce(StateChart):
+...     class war(State.Compound):
+...         siege = State(initial=True)
+...
+...         def on_enter_state(self, target):
+...             print(f"war: {target.id}")
+...
+...     class feast(State.Compound):
+...         toast = State(initial=True)
+...
+...     peace = State(final=True)
+...     rest = war.to(feast)
+...     end = feast.to(peace)
+
+>>> sm = Truce()
+war: war
+war: siege
+>>> sm.send("rest")
+war: feast
+war: toast
+>>> sm.send("end")
+war: peace
+
+```
+
+Once `feast` declares it too, each one runs only for its own body, and none runs for `peace`:
+
+```py
+>>> class Truce(StateChart):
+...     class war(State.Compound):
+...         siege = State(initial=True)
+...
+...         def on_enter_state(self, target):
+...             print(f"war: {target.id}")
+...
+...     class feast(State.Compound):
+...         toast = State(initial=True)
+...
+...         def on_enter_state(self, target):
+...             print(f"feast: {target.id}")
+...
+...     peace = State(final=True)
+...     rest = war.to(feast)
+...     end = feast.to(peace)
+
+>>> sm = Truce()
+war: war
+war: siege
+>>> sm.send("rest")
+feast: feast
+feast: toast
+>>> sm.send("end")
+
+```
+
+Attribute access does not follow the search: `self.report()` in `War` always calls the method of
+the chart's class body, and raises an `AttributeError` when only nested bodies declare the name.
+Give a helper that you call through `self` a name of its own.
+
+In a subclass, a name that the base chart declares only once is replaced by a new declaration,
+in the subclass's class body or in a nested body that it adds. This is how a method is
+overridden, and it applies to the states of the base chart too.
+
+A nested body never replaces an attribute of `StateChart`, or a state or event of the chart. A
+helper named `send` in a nested body can be used by name in that body, and `sm.send()` still
+sends events.
+
+
 (preparing-events)=
 
 ## Preparing events

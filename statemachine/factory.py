@@ -9,8 +9,6 @@ from . import registry
 from .callbacks import CallbackGroup
 from .callbacks import CallbackPriority
 from .callbacks import CallbackSpecList
-from .callbacks import SpecReference
-from .callbacks import is_unbounded_reference
 from .event import Event
 from .exceptions import InvalidDefinition
 from .exceptions import NameClashWarning
@@ -35,14 +33,6 @@ from .states import States
 
 def _same_callable(func: Any, other: Any) -> bool:
     return type(func) is type(other) and func == other
-
-
-def _can_store_apart(existing: Any, owners: list[tuple[State, Any]]) -> bool:
-    """Only callbacks held by object can move to a key of their own: a name is still
-    reachable through ``self.<name>``, so it must not lose a plain method or attribute."""
-    return all(is_unbounded_reference(func) for _, func in owners) and (
-        existing is None or isinstance(existing, Event) or is_unbounded_reference(existing)
-    )
 
 
 def _is_chart_root(value: Any) -> bool:
@@ -73,7 +63,6 @@ def _yields_to_library(key: str, value: Any) -> bool:
 
 
 _BUILD_CALLS: "dict[str, tuple[int, tuple[str, ...]]]" = {
-    "_all_specs": (0, ()),
     "_check": (0, ()),
     "_check_disconnected_state": (0, ()),
     "_check_final_states": (0, ()),
@@ -82,13 +71,9 @@ _BUILD_CALLS: "dict[str, tuple[int, tuple[str, ...]]]" = {
     "_collect_class_listeners": (2, ()),
     "_expand_docstring": (0, ()),
     "_initials_by_document_order": (1, ()),
-    "_names_resolved_by_name": (0, ()),
-    "_nested_callbacks": (0, ()),
     "_setup": (0, ()),
     "_single_initial_state": (0, ()),
-    "_unpack_builders_callbacks": (1, ()),
     "_update_event_references": (0, ()),
-    "_update_lookup_names": (2, ()),
     "_warn_deprecated_attributes": (2, ()),
     "add_event": (1, ("old_event",)),
     "add_inherited": (1, ()),
@@ -190,12 +175,54 @@ def _check_rebound_names(chart: "StateMachineMetaclass", attrs: dict[str, Any]) 
         check_rebound_names(attrs)
 
 
+def _share_callbacks(chart: "StateMachineMetaclass") -> None:
+    """Bind on the chart each callback name that a single nested body declares.
+
+    A name that is already taken stays in the bodies that declare it, where only the
+    states inside find it.
+    """
+    declared: dict[str, list[tuple[State, Any]]] = {}
+    taken: set[str] = set()
+    for state in iterate_states(chart.states):
+        taken.update(state._scoped_callbacks, {state.id})
+        for name, func in state._callbacks.items():
+            declared.setdefault(name, []).append((state, func))
+        state._callbacks = {}
+
+    library = [base for base in chart.__mro__ if isinstance(base, StateMachineMetaclass)][-1]
+    if declared:
+        taken.update(dir(library), LIBRARY_NAMES)
+    for name, owners in declared.items():
+        func = owners[0][1]
+        existing = chart.__dict__.get(name)
+        rivals = [other for _state, other in owners] + ([] if existing is None else [existing])
+        if name not in taken and all(_same_callable(func, r) for r in rivals):
+            setattr(chart, name, func)
+            continue
+        if name == "prepare_event":
+            bodies = [state.id for state, _func in owners] + ([chart.__name__] if existing else [])
+            raise InvalidDefinition(
+                _(
+                    "Callback 'prepare_event' is declared in more than one body: {}. "
+                    "It runs for every event of the chart, so declare it only once."
+                ).format(", ".join(bodies))
+            )
+        for state, func in owners:
+            state._scoped_callbacks[name] = func
+
+
 def _guards_that_are_events(chart: "StateMachineMetaclass") -> set[str]:
     names: set[str] = set()
-    for specs in chart._all_specs():
-        for spec in specs:
-            if spec.may_contain_boolean_expression:
-                names.update(names_in_boolean_expr(spec.attr_name))
+    for state in iterate_states(chart.states):
+        body = state.parent
+        for transition in state.transitions:
+            for spec in transition._specs:
+                if spec.may_contain_boolean_expression:
+                    names.update(
+                        name
+                        for name in names_in_boolean_expr(spec.attr_name)
+                        if not (body and body._keeps_callback(name))
+                    )
     return {name for name in names if isinstance(getattr(chart, name, None), Event)}
 
 
@@ -320,7 +347,7 @@ class StateMachineMetaclass(type):
 
         cls._check()
         cls._setup()
-        cls._unpack_builders_callbacks(attrs)
+        _share_callbacks(cls)
         if not data:
             _warn_guards_that_are_events(cls, bases)
         cls._expand_docstring()
@@ -400,97 +427,6 @@ class StateMachineMetaclass(type):
             state._initial = True
             if not any(t for t in parent.transitions if t.initial and t.target == state):
                 parent.to(state, initial=True)  # pragma: no cover
-
-    def _unpack_builders_callbacks(cls, attrs: dict[str, Any]):
-        names_resolved_by_name = cls._names_resolved_by_name()
-        relocated: dict[Any, str] = {}
-        for attr_name, owners in cls._nested_callbacks().items():
-            existing = cls.__dict__.get(attr_name)
-            owners = [(s, f) for s, f in owners if not _same_callable(f, existing)]
-            if not owners:
-                continue
-            if existing is None and len(owners) == 1:
-                setattr(cls, attr_name, owners[0][1])
-                continue
-            if attr_name in names_resolved_by_name or not _can_store_apart(existing, owners):
-                cls._raise_callback_collision(attr_name, existing, owners, attrs)
-            for state, func in owners:
-                relocated[func] = f"{state.id}:{attr_name}"
-                setattr(cls, relocated[func], func)
-        own_states = [value for value in attrs.values() if isinstance(value, State)]
-        cls._update_lookup_names(relocated, own_states)
-
-    def _nested_callbacks(cls) -> dict[str, list[tuple[State, Any]]]:
-        """Distinct callables declared under each name, with the state body declaring them."""
-        claims: dict[str, list[tuple[State, Any]]] = {}
-        for state in iterate_states(cls.states):
-            if state._callbacks:
-                for attr_name, func in state._callbacks.items():
-                    owners = claims.setdefault(attr_name, [])
-                    if not any(_same_callable(func, other) for _, other in owners):
-                        owners.append((state, func))
-                state._callbacks = None
-        return claims
-
-    def _update_lookup_names(cls, relocated: dict[Any, str], own_states: list[State]):
-        """Inherited states share their specs with the base class, which must keep its own."""
-        if not relocated:
-            return
-        for visited in iterate_states_and_transitions(own_states):
-            for spec in visited._specs:
-                if spec.reference is SpecReference.CALLABLE and spec.func in relocated:
-                    spec.lookup_name = relocated[spec.func]
-
-    def _all_specs(cls):
-        yield cls._specs
-        for visited in iterate_states_and_transitions(cls.states):
-            yield visited._specs
-
-    def _names_resolved_by_name(cls) -> set[str]:
-        names: set[str] = set()
-        for specs in cls._all_specs():
-            for spec in specs:
-                if spec.may_contain_boolean_expression:
-                    names.update(names_in_boolean_expr(spec.attr_name))
-                elif spec.reference is SpecReference.NAME:
-                    names.add(spec.attr_name)
-        return names
-
-    def _raise_callback_collision(
-        cls,
-        attr_name: str,
-        existing: Any,
-        owners: list[tuple[State, Any]],
-        attrs: dict[str, Any],
-    ):
-        class_body_names = set(attrs)
-        class_body_names.update(
-            value.attr_name for value in attrs.values() if getattr(value, "attr_name", None)
-        )
-        state, func = owners[0]
-        if existing is None:
-            conflict = _("is declared in both the '{}' and the '{}' state bodies").format(
-                state.id, owners[1][0].id
-            )
-        elif isinstance(existing, Event):
-            conflict = _("in the '{}' state body clashes with the event '{}'").format(
-                state.id, existing.id
-            )
-        elif attr_name in class_body_names:
-            conflict = _("is declared in both the '{}' state body and the '{}' class body").format(
-                state.id, cls.__name__
-            )
-        else:
-            conflict = _("in the '{}' state body clashes with the '{}' attribute of '{}'").format(
-                state.id, attr_name, cls.__name__
-            )
-        name = func.__name__ if getattr(func, "is_event", False) else attr_name
-        raise InvalidDefinition(
-            _(
-                "Callback '{}' {}. Nested state bodies share the class namespace. "
-                "Rename one of them."
-            ).format(name, conflict)
-        )
 
     def _check(cls):
         cls._check_final_states()

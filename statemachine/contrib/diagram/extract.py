@@ -34,12 +34,14 @@ def _determine_state_type(state: "State") -> StateType:
     return StateType.REGULAR
 
 
-def _may_be_callback(cls: type, name: str) -> bool:
-    """Whether a convention name of a class can be bound to a callable.
+def _may_be_callback(cls: type, name: str, owner: "State | None") -> bool:
+    """Whether a convention name can be bound to a callable for the callbacks of ``owner``.
 
     A descriptor, such as a property, only has a value on an instance, so it is reported as
     a possible callback.
     """
+    if owner and owner._keeps_callback(name):
+        return True
     attr = getattr_static(cls, name, None)
     return callable(attr) or hasattr(type(attr), "__get__")
 
@@ -49,13 +51,15 @@ def _actions_getter(machine: "MachineRef"):
 
     if isinstance(machine, StateChart):
 
-        def getter(grouper):  # pyright: ignore[reportRedeclaration]
+        def getter(grouper, owner):  # pyright: ignore[reportRedeclaration]
             return machine._callbacks.str(grouper.key)
     else:
 
-        def getter(grouper):
+        def getter(grouper, owner):
             return ", ".join(
-                str(c) for c in grouper if not c.is_convention or _may_be_callback(machine, c.func)
+                str(c)
+                for c in grouper
+                if not c.is_convention or _may_be_callback(machine, c.func, owner)
             )
 
     return getter
@@ -64,8 +68,8 @@ def _actions_getter(machine: "MachineRef"):
 def _extract_state_actions(state: "State", getter) -> list[DiagramAction]:
     actions: list[DiagramAction] = []
 
-    entry = str(getter(state.enter))
-    exit_ = str(getter(state.exit))
+    entry = str(getter(state.enter, state))
+    exit_ = str(getter(state.exit, state))
 
     if entry:
         actions.append(DiagramAction(type=ActionType.ENTRY, body=entry))
@@ -74,7 +78,7 @@ def _extract_state_actions(state: "State", getter) -> list[DiagramAction]:
 
     for transition in state.transitions:
         if transition.is_atomic_internal_self:
-            on_text = str(getter(transition.on))
+            on_text = str(getter(transition.on, state.parent))
             if on_text:
                 actions.append(
                     DiagramAction(type=ActionType.INTERNAL, body=f"{transition.event} / {on_text}")

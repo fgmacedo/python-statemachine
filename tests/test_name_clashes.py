@@ -45,8 +45,6 @@ class TestMethodNamedLikeABuildMethod:
         "name",
         [
             "_initials_by_document_order",
-            "_raise_callback_collision",
-            "_unpack_builders_callbacks",
             "add_inherited",
             "events",
             "_get_initial_configuration",
@@ -209,6 +207,26 @@ class TestGuardThatIsAnEvent:
         sm = Order()
         sm.send("ready")
         assert sm.configuration_values == {"z"}
+
+    @pytest.mark.filterwarnings("error")
+    async def test_a_guard_declared_in_the_nested_body(self, sm_runner):
+        class Order(StateChart):
+            class review(State.Compound):
+                a = State(initial=True)
+                b = State(final=True)
+                go = a.to(b, cond="ready")
+
+                def ready(self):
+                    return False
+
+            z = State(final=True)
+            ready = review.to(z)
+
+        sm = await sm_runner.start(Order)
+        await sm_runner.send(sm, "go")
+        assert set(sm.configuration_values) == {"review", "a"}
+        await sm_runner.send(sm, "ready")
+        assert set(sm.configuration_values) == {"z"}
 
     def test_an_event_without_shortcut_does_not_answer_the_guard(self):
         with pytest.warns(NameClashWarning) as caught:

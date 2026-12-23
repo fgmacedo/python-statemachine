@@ -28,6 +28,7 @@ from .exceptions import InvalidStateValue
 from .exceptions import StateMachineError
 from .exceptions import TransitionNotAllowed
 from .factory import StateMachineMetaclass
+from .graph import iterate_states
 from .graph import iterate_states_and_transitions
 from .i18n import _
 from .library_names import LIBRARY_NAMES
@@ -35,6 +36,7 @@ from .model import Model
 from .signature import SignatureAdapter
 from .state import InstanceState
 from .states import States
+from .transition import Transition
 from .utils import run_async_from_sync
 
 if TYPE_CHECKING:
@@ -42,6 +44,40 @@ if TYPE_CHECKING:
     from .state import State
 
 TModel = TypeVar("TModel")
+
+
+def _body_scopes(
+    machine: "StateChart", chart: Listener, others: "tuple[Listener, ...]"
+) -> "dict[int, Listeners]":
+    """Map ``id(state)`` to the listeners for callbacks owned by that state.
+
+    A name declared in a nested body hides the same name in the bodies around it and in the
+    chart. Empty when no body has names of its own.
+    """
+    bodies = {
+        id(state): Listener.from_functions(state._scoped_callbacks, machine, str(id(state)))
+        for state in iterate_states(type(machine).states)
+        if state._scoped_callbacks
+    }
+    if not bodies:
+        return {}
+
+    # A function given by object can be referenced from outside the body that declares it.
+    by_identity = tuple(body.without(body.all_attrs) for body in bodies.values())
+    chains: dict[int, tuple[Listener, ...]] = {}
+    scopes: dict[int, Listeners] = {
+        id(None): Listeners.from_listeners((chart, *by_identity, *others))
+    }
+    for state in iterate_states(type(machine).states):
+        chain = chains.get(id(state.parent), (chart,))
+        body = bodies.get(id(state))
+        if body:
+            chain = (body, *(outer.without(body.all_attrs) for outer in chain))
+            scopes[id(state)] = Listeners.from_listeners((*chain, *by_identity, *others))
+        else:
+            scopes[id(state)] = scopes[id(state.parent)]
+        chains[id(state)] = chain
+    return scopes
 
 
 class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
@@ -314,11 +350,18 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
                     continue
                 setattr(target, event, trigger)
 
-    def _add_listener(self, listeners: "Listeners", allowed_references: SpecReference = SPECS_ALL):
+    def _add_listener(
+        self,
+        listeners: "Listeners",
+        allowed_references: SpecReference = SPECS_ALL,
+        scopes: "dict[int, Listeners] | None" = None,
+    ):
         registry = self._callbacks
         listeners.resolve(self._specs, registry=registry, allowed_references=allowed_references)
         for visited in iterate_states_and_transitions(type(self).states):
-            listeners.resolve(
+            owner = visited.source.parent if isinstance(visited, Transition) else visited
+            scope = scopes.get(id(owner), listeners) if scopes else listeners
+            scope.resolve(
                 visited._specs,
                 registry=registry,
                 allowed_references=allowed_references,
@@ -328,14 +371,14 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
     def _register_callbacks(self, listeners: list[object]):
         self._listeners.update({id(listener): listener for listener in listeners})
+        chart = Listener.from_obj(self, skip_attrs=self._protected_attrs)
+        others = (
+            Listener.from_obj(self.model, skip_attrs={self.state_field}),
+            *(Listener.from_obj(listener) for listener in listeners),
+        )
         self._add_listener(
-            Listeners.from_listeners(
-                (
-                    Listener.from_obj(self, skip_attrs=self._protected_attrs),
-                    Listener.from_obj(self.model, skip_attrs={self.state_field}),
-                    *(Listener.from_obj(listener) for listener in listeners),
-                )
-            )
+            Listeners.from_listeners((chart, *others)),
+            scopes=_body_scopes(self, chart, others),
         )
 
         check_callbacks = self._callbacks.check

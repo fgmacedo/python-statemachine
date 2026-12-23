@@ -11,7 +11,6 @@ from enum import Enum
 from enum import auto
 
 import pytest
-from statemachine.exceptions import InvalidDefinition
 from statemachine.states import States
 
 from statemachine import Event
@@ -492,8 +491,9 @@ class TestDecoratorEventInsideCompound:
 
 
 class TestCallbackNameCollision:
-    """A callback referenced by object runs in every nested body that declares it; a name
-    resolved by name in two bodies is an error instead of a silently discarded body (#653)."""
+    """A callback referenced by object runs in every nested body that declares it (#653).
+
+    Callbacks found by name are covered in ``test_nested_body_names.py``."""
 
     async def test_decorator_event_in_sibling_regions(self, sm_runner):
         log = []
@@ -573,30 +573,6 @@ class TestCallbackNameCollision:
         await sm_runner.send(sm, "go")
         assert "end" in sm.configuration_values
         assert "fighting" in sm.configuration_values
-
-    def test_decorated_callback_named_as_a_class_body_method(self):
-        with pytest.raises(InvalidDefinition) as exc_info:
-
-            class Journey(StateChart):
-                class shire(State.Compound):
-                    bag_end = State(initial=True)
-                    green_dragon = State(final=True)
-                    visit_pub = bag_end.to(green_dragon)
-
-                    @bag_end.exit
-                    def ready(self):
-                        return "shire"
-
-                road = State(final=True)
-                leave = shire.to(road)
-
-                def ready(self):
-                    return "class"
-
-        assert str(exc_info.value) == (
-            "Callback 'ready' is declared in both the 'shire' state body and the 'Journey' "
-            "class body. Nested state bodies share the class namespace. Rename one of them."
-        )
 
     @pytest.mark.parametrize("decorated", [False, True])
     async def test_nested_callback_overrides_an_inherited_method(self, sm_runner, decorated):
@@ -684,94 +660,6 @@ class TestCallbackNameCollision:
         await sm_runner.send(sm, "go")
         assert sorted(log) == ["battle", "quest"]
 
-    def test_plain_callback_named_as_a_class_body_event(self):
-        with pytest.raises(InvalidDefinition) as exc_info:
-
-            class Gate(StateChart):
-                class gate(State.Compound):
-                    closed = State(initial=True)
-                    opened = State(final=True)
-                    push = closed.to(opened)
-
-                    def kick(self):
-                        return True
-
-                broken = State(final=True)
-                kick = gate.to(broken)
-
-        assert str(exc_info.value) == (
-            "Callback 'kick' in the 'gate' state body clashes with the event 'kick'. "
-            "Nested state bodies share the class namespace. Rename one of them."
-        )
-
-    def test_decorated_callback_beside_a_plain_helper_of_the_same_name(self):
-        with pytest.raises(InvalidDefinition, match="Callback 'limit' is declared in both"):
-
-            class War(StateChart):
-                class war(State.Parallel):
-                    class quest(State.Compound):
-                        start = State(initial=True)
-                        end = State(final=True)
-
-                        def limit(self):
-                            return 10
-
-                        go = start.to(end, cond=limit)
-
-                    class battle(State.Compound):
-                        fighting = State(initial=True)
-                        won = State(final=True)
-                        victory = fighting.to(won)
-
-                        def limit(self):
-                            return 0
-
-    def test_decorated_callback_whose_name_is_used_by_a_string_reference(self):
-        with pytest.raises(InvalidDefinition, match="Callback 'ok' is declared in both"):
-
-            class War(StateChart):
-                class war(State.Parallel):
-                    class quest(State.Compound):
-                        start = State(initial=True)
-                        end = State(final=True)
-                        go = start.to(end, cond="ok")
-
-                        @start.enter
-                        def ok(self):
-                            return True
-
-                    class battle(State.Compound):
-                        fighting = State(initial=True)
-                        won = State(final=True)
-                        victory = fighting.to(won)
-
-                        @fighting.enter
-                        def ok(self):
-                            return False
-
-    def test_decorated_callbacks_named_by_a_naming_convention(self):
-        with pytest.raises(InvalidDefinition, match="Callback 'on_enter_end' is declared in both"):
-
-            class War(StateChart):
-                class war(State.Parallel):
-                    class battle(State.Compound):
-                        fighting = State(initial=True)
-                        won = State(final=True)
-                        go = fighting.to(won)
-
-                        @won.enter
-                        def on_enter_end(self):
-                            return "battle"
-
-                    class quest(State.Compound):
-                        start = State(initial=True)
-                        end = State(final=True)
-                        go = start.to(end)
-
-                        @end.enter
-                        def on_enter_end(self):
-                            return "quest"
-
     async def test_subclass_runs_callbacks_stored_apart(self, sm_runner):
         log = []
 
@@ -857,69 +745,6 @@ class TestCallbackNameCollision:
         assert "won" in sm.configuration_values
         await sm_runner.send(sm, "step")
         assert log == ["quest"]
-
-    def test_plain_callback_in_sibling_regions(self):
-        with pytest.raises(InvalidDefinition, match="Callback 'on_enter_end' is declared in both"):
-
-            class War(StateChart):
-                class war(State.Parallel):
-                    class quest(State.Compound):
-                        start = State(initial=True)
-                        end = State(final=True)
-                        go = start.to(end)
-
-                        def on_enter_end(self):
-                            return "quest"
-
-                    class battle(State.Compound):
-                        fighting = State(initial=True)
-                        won = State(final=True)
-                        victory = fighting.to(won)
-
-                        def on_enter_end(self):
-                            return "battle"
-
-    def test_callback_in_parent_and_child_bodies(self):
-        with pytest.raises(InvalidDefinition) as exc_info:
-
-            class Journey(StateChart):
-                class moria(State.Compound):
-                    class halls(State.Compound, initial=True):
-                        entrance = State(initial=True)
-                        bridge = State(final=True)
-                        cross = entrance.to(bridge)
-
-                        def on_enter_bridge(self):
-                            return "halls"
-
-                    daylight = State(final=True)
-                    escape = halls.to(daylight)
-
-                    def on_enter_bridge(self):
-                        return "moria"
-
-        assert "'moria' and the 'halls' state bodies" in str(exc_info.value)
-
-    def test_callback_in_state_body_and_class_body(self):
-        with pytest.raises(InvalidDefinition) as exc_info:
-
-            class Journey(StateChart):
-                class shire(State.Compound):
-                    bag_end = State(initial=True)
-                    green_dragon = State(final=True)
-                    visit_pub = bag_end.to(green_dragon)
-
-                    def on_enter_green_dragon(self):
-                        return "shire"
-
-                def on_enter_green_dragon(self):
-                    return "class"
-
-        assert str(exc_info.value) == (
-            "Callback 'on_enter_green_dragon' is declared in both the 'shire' state body and "
-            "the 'Journey' class body. Nested state bodies share the class namespace. "
-            "Rename one of them."
-        )
 
     async def test_decorator_event_in_state_body_and_class_body(self, sm_runner):
         log = []
@@ -1046,52 +871,6 @@ class TestCallbackNameCollision:
         sm = await sm_runner.start(War)
         await sm_runner.send(sm, "go")
         assert chronicle.log == ["arrived"]
-
-    def test_callback_named_as_an_event_of_a_sibling_region(self):
-        with pytest.raises(InvalidDefinition) as exc_info:
-
-            class War(StateChart):
-                class war(State.Parallel):
-                    class quest(State.Compound):
-                        start = State(initial=True)
-                        end = State(final=True)
-                        step = start.to(end, cond="go")
-
-                        def go(self):
-                            return True
-
-                    class battle(State.Compound):
-                        fighting = State(initial=True)
-                        won = State(final=True)
-                        go = fighting.to(won)
-
-        assert str(exc_info.value) == (
-            "Callback 'go' in the 'quest' state body clashes with the event 'go'. "
-            "Nested state bodies share the class namespace. Rename one of them."
-        )
-
-    @pytest.mark.parametrize("attribute", ["name", "states"])
-    def test_callback_named_as_a_class_attribute(self, attribute):
-        def callback(self):
-            return "Frodo"
-
-        callback.__name__ = attribute
-
-        with pytest.raises(InvalidDefinition) as exc_info:
-
-            class Journey(StateChart):
-                class shire(State.Compound):
-                    bag_end = State(initial=True)
-                    green_dragon = State(final=True)
-                    visit_pub = bag_end.to(green_dragon, on=attribute)
-
-                    locals()[attribute] = callback
-
-        assert str(exc_info.value) == (
-            f"Callback '{attribute}' in the 'shire' state body clashes with the "
-            f"'{attribute}' attribute of 'Journey'. Nested state bodies share the class "
-            "namespace. Rename one of them."
-        )
 
     async def test_distinct_names_in_sibling_regions_both_run(self, sm_runner):
         log = []
