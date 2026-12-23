@@ -208,6 +208,42 @@ These parameters are available for injection into any callback:
 | `machine` | {class}`~statemachine.statemachine.StateChart` | The state machine instance itself. |
 | `transition` | {class}`~statemachine.transition.Transition` | The transition being executed. |
 
+(reserved-parameter-names)=
+
+Do not use these names as keyword arguments when you trigger an event. `event_data`,
+`model`, `transition`, `state`, `source` and `target` are dropped: callbacks receive the
+injected object, and the value you sent is not in `event_data.trigger_data.kwargs` either.
+Use another key:
+
+```py
+>>> class Shipping(StateChart):
+...     packed = State(initial=True)
+...     shipped = State(final=True)
+...
+...     ship = packed.to(shipped)
+...
+...     def on_ship(self, source, event_data):
+...         return source.id, event_data.trigger_data.kwargs
+
+>>> sm = Shipping()
+>>> sm.send("ship", source="warehouse-7", warehouse="warehouse-7")
+('packed', {'warehouse': 'warehouse-7'})
+
+```
+
+`machine` raises a `TypeError`. So does `event` in `send()`, which has a parameter of that
+name; in a call such as `sm.ship(event=...)` it is dropped like the others. `error` is not
+reserved: outside `error.execution` events, it is an ordinary keyword argument.
+
+A few other names have a meaning of their own:
+
+- `key` and `on_error` raise a `TypeError`.
+- `send_id`, and in `send()` also `delay` and `internal`, are options of the event. Callbacks
+  do not receive them.
+- `previous_configuration` and `new_configuration` are replaced by the injected values in `on`
+  callbacks.
+- `ctx` makes the {ref}`invoke` methods of the state being entered fail.
+
 The following parameters are available **only in `on` callbacks** (transition
 content):
 
@@ -263,7 +299,8 @@ If you need the old 2.x behavior where `sm.configuration` updates atomically
 ```
 
 In addition, any positional or keyword arguments you pass when triggering the
-event are forwarded to all callbacks:
+event are forwarded to all callbacks, except under the
+{ref}`names listed above <reserved-parameter-names>`:
 
 ```py
 >>> class Greeter(StateChart):
