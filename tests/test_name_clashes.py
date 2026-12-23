@@ -146,7 +146,8 @@ class TestHelperOfANestedBodyNamedLikeTheLibrary:
     """It keeps to its body, and the library attribute stays."""
 
     @pytest.mark.parametrize(
-        "name", ["send", "raise_", "enabled_events", "add_listener", "is_terminated", "model"]
+        "name",
+        ["send", "raise_", "enabled_events", "add_listener", "is_terminated", "model", "__str__"],
     )
     def test_warns(self, name):
         with pytest.warns(NameClashWarning) as caught:

@@ -115,6 +115,41 @@ class TestReboundEvent:
                 @b.to(z)
                 def go(self): ...  # noqa: F811
 
+    def test_event_then_function_that_declares_another(self):
+        with pytest.raises(InvalidDefinition, match=r"then to an event.*'\|'"):
+
+            class Job(StateChart):
+                a = State(initial=True)
+                b = State()
+                z = State(final=True)
+                go = a.to(b)
+
+                @b.to(z)
+                def go(self): ...  # noqa: F811
+
+    def test_event_then_property(self):
+        with pytest.raises(InvalidDefinition, match="then to another value. Give each one"):
+
+            class Job(StateChart):
+                a = State(initial=True)
+                z = State(final=True)
+                go = a.to(z)
+
+                @property
+                def go(self): ...  # noqa: F811
+
+    @pytest.mark.parametrize("name", ["name", "id"])
+    def test_method_named_like_an_inherited_event_and_a_library_attribute(self, name):
+        a, z = State(initial=True), State(final=True)
+        with pytest.warns(NameClashWarning, match="replaces the library"):
+            base = type(StateChart)("Base", (StateChart,), {"a": a, "z": z, name: a.to(z)})
+        with pytest.warns(NameClashWarning) as caught:
+            type(StateChart)("Job", (base,), {name: lambda self: None})
+        assert [str(w.message) for w in caught] == [
+            f"The method {name!r} of Job is discarded because {name!r} is an event. "
+            f"To run it when the event fires, name it on_{name}."
+        ]
+
     @pytest.mark.parametrize("value", [None, 1])
     def test_event_then_plain_value(self, value):
         with pytest.raises(InvalidDefinition) as exc_info:

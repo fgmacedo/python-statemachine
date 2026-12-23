@@ -98,7 +98,6 @@ def _parse_history(
 
         state_definition = cast(HistoryKwargs, state_definition)
         states_instances[state_id] = HistoryState(**state_definition)
-        states_instances[state_id]._id_is_data = True
 
     return (states_instances, events_definitions)
 

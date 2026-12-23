@@ -52,21 +52,20 @@ def _warn_deprecated_attributes(bases: tuple[type], attrs: dict[str, Any]) -> No
         )
 
 
-def _collect_class_listeners(chart: "StateMachineMetaclass", bases: tuple[type]):
+def _collect_class_listeners(
+    chart: "StateMachineMetaclass", declarations: "Iterable[Declaration]", bases: tuple[type]
+):
     """Collect class-level listener declarations from the class body and MRO.
 
     Listeners declared on parent classes are prepended (MRO order),
     unless the child sets ``listeners_inherit = False``.
     """
-    body = vars(chart)
+    body = {d.name: d.value for d in declarations if not (d.states or d.events)}
     class_listeners: list[Any] = []
     if body.get("listeners_inherit", True):
         for base in reversed(bases):
             class_listeners.extend(getattr(base, "_class_listeners", []))
-    own_listeners = body.get("listeners", [])
-    if isinstance(own_listeners, Event):
-        own_listeners = []
-    for entry in own_listeners:
+    for entry in body.get("listeners", []):
         if entry is None or isinstance(entry, (str, int, float, bool)):
             raise InvalidDefinition(
                 _(
@@ -201,11 +200,10 @@ def _warn_event_names(
         subject = _("Event {!r} of {}").format(name, chart.__name__)
         if isinstance(getattr_static(chart, name, None), Event):
             warn_clash(replaced_message(subject, name))
-        elif send_is_an_event:
-            hint = _("Rename the event 'send' to reach it by id.")
-            warn_clash(kept_message(subject, name, hint, chart.__name__))
         else:
             hint = _("Use sm.send({!r}).").format(event_id)
+            if send_is_an_event:
+                hint = _("Rename the event 'send' to reach it by id.")
             warn_clash(kept_message(subject, name, hint, chart.__name__))
 
 
@@ -216,23 +214,20 @@ def _warn_discarded_attributes(
         name = declared.name
         if declared.states or declared.events:
             continue
-        if name in ("name", "id"):
+        if name in chart._events:
+            if callable(declared.value) and vars(chart)[name] is not declared.value:
+                warn_clash(
+                    _(
+                        "The method {name!r} of {chart} is discarded because {name!r} is an "
+                        "event. To run it when the event fires, name it on_{name}."
+                    ).format(name=name, chart=chart.__name__)
+                )
+        elif name in ("name", "id"):
             warn_clash(
                 _(
                     "The attribute {key!r} in the body of {chart} has no effect: the library sets "
                     "it from the class name. Rename it."
                 ).format(key=name, chart=chart.__name__)
-            )
-        elif (
-            name in chart._events
-            and callable(declared.value)
-            and vars(chart)[name] is not declared.value
-        ):
-            warn_clash(
-                _(
-                    "The method {name!r} of {chart} is discarded because {name!r} is an event. "
-                    "To run it when the event fires, name it on_{name}."
-                ).format(name=name, chart=chart.__name__)
             )
 
 
@@ -647,9 +642,9 @@ class StateMachineMetaclass(type):
         _add_inherited(cls, bases)
         _add_declarations(cls, declarations)
         _add_declarations(cls, data_declarations, are_data=True)
-        _collect_class_listeners(cls, bases)
+        _collect_class_listeners(cls, declarations, bases)
         _update_event_references(cls)
-        _check_reserved_name(cls, all_declarations, root.id)
+        _check_reserved_name(cls, declarations, root.id)
         cls.__statechart__ = root
         _check_rebound_names(cls, attrs)
         _warn_state_names(cls, declarations)

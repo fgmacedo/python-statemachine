@@ -239,6 +239,17 @@ class TestUnregisteredTarget:
         await sm_runner.send(sm, "leave")
         assert sm.configuration_values == {"q"}
 
+    async def test_target_with_the_value_of_a_state_of_the_chart(self, sm_runner):
+        class C(StateChart):
+            a = State(initial=True)
+            z = State(final=True)
+            go = a.to(z)
+            again = a.to(State("Other", value="z", final=True))
+
+        sm = await sm_runner.start(C)
+        await sm_runner.send(sm, "again")
+        assert set(sm.configuration_values) == {"z"}
+
     def test_history_state_of_another_chart(self):
         class P(State.Compound):
             idle = State(initial=True)

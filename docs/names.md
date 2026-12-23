@@ -58,7 +58,7 @@ what happens to the attribute:
 
 - For most names the library attribute stays, and the state or event gets no shortcut.
 - For names that already replaced the library attribute in earlier versions, such as `name`,
-  `id` or `is_terminated`, the state or event still replaces it. When the attribute is a
+  `id` or `raise_`, the state or event still replaces it. When the attribute is a
   setting, such as `catch_errors_as_events`, the setting is then read as enabled.
 
 ```py

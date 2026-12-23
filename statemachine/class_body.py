@@ -155,7 +155,7 @@ def check_rebound_names(body: ClassBody) -> None:
                     "To trigger all the transitions with one event, combine them with '|'. "
                     "To leave them without an event, do not assign them to a name."
                 )
-            elif new_kind == "another value":
+            elif new_kind == "another value" and not hasattr(type(new.value), "__get__"):
                 hint = _(
                     "To leave the transition without an event, do not assign it to a name: "
                     "write only source.to(target)."

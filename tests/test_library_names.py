@@ -162,6 +162,13 @@ class TestStates:
         with pytest.raises(StateMachineError, match="State overriding is not allowed"):
             chart().cancel_event = 1
 
+    def test_assigning_over_the_value_of_a_state_is_an_error(self):
+        class Order(StateChart):
+            a = State(initial=True, final=True, value="first")
+
+        with pytest.raises(StateMachineError, match="State overriding is not allowed"):
+            Order().first = 1
+
     def test_assigning_to_an_unbound_name_reaches_the_library(self):
         chart, _ = chart_with_state("model")
         sm = chart()
@@ -244,6 +251,23 @@ class TestEvents:
         assert sm.active_listeners == []
         sm.listeners()
         assert sm.configuration_values == {"zz"}
+
+    @pytest.mark.filterwarnings("ignore::statemachine.exceptions.NameClashWarning")
+    @pytest.mark.parametrize("inherited", [True, False])
+    def test_listeners_declared_next_to_an_event_of_that_name(self, inherited):
+        class Recorder: ...
+
+        a, b = State(initial=True), State(final=True)
+        a.to(b, event="listeners")
+        base, body = StateChart, {"a": a, "b": b}
+        if inherited:
+            base, body = type(StateChart)("Base", (StateChart,), body), {}
+        chart = type(StateChart)("Order", (base,), {**body, "listeners": (Recorder,)})
+        sm = chart()
+        (listener,) = sm.active_listeners
+        assert isinstance(listener, Recorder)
+        sm.listeners()
+        assert sm.configuration_values == {"b"}
 
     def test_event_named_listeners_keeps_the_inherited_listeners(self):
         class Recorder: ...
