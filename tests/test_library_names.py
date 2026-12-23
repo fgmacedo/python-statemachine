@@ -1,8 +1,12 @@
 import pickle
 import warnings
 from enum import Enum
+from inspect import getattr_static
+from inspect import isawaitable
 
 import pytest
+from statemachine.class_body import is_dunder
+from statemachine.contrib.diagram import DotGraphMachine
 from statemachine.exceptions import NameClashWarning
 from statemachine.exceptions import StateMachineError
 from statemachine.io import create_machine_class_from_definition
@@ -25,13 +29,18 @@ BUILD_DELEGATES = {"add_event", "add_from_attributes", "add_inherited", "add_sta
 """Only callable on the class, for compatibility: the library never looks them up there."""
 
 
+def _is_written_in_the_library(name, value):
+    code = getattr(getattr(value, "__wrapped__", value), "__code__", None)
+    return code is not None and code.co_name == name and "statemachine" in code.co_filename
+
+
 def _defined_by_the_library(owner):
     """Dunders are Python's, except the ones the library itself writes."""
     return {
         name
         for name, value in vars(owner).items()
-        if not name.startswith("__")
-        or getattr(value, "__module__", "").startswith("statemachine.")
+        if not is_dunder(name)
+        or _is_written_in_the_library(name, value)
         or name == "__statechart__"
     }
 
@@ -57,6 +66,41 @@ def chart_with_event(name, base=StateChart, **attrs):
     with pytest.warns(NameClashWarning) as caught:
         chart = type(base)("Order", (base,), {"aa": aa, "zz": zz, name: aa.to(zz), **attrs})
     return chart, [str(w.message) for w in caught if w.category is NameClashWarning]
+
+
+async def resolved(value):
+    return await value if isawaitable(value) else value
+
+
+async def assert_works(sm_runner, chart, path):
+    """Walk ``path``, pairs of event and state id, and use the whole public API at each step.
+
+    A replaced attribute is read from ``StateChart``, as the user of that name has to do.
+    """
+
+    def read(name):
+        value = getattr_static(StateChart, name)
+        return value.fget(sm) if isinstance(value, property) else value.__get__(sm)
+
+    sm = await sm_runner.start(chart)
+    for event, target in [*path, (None, None)]:
+        active = {state.id for state in sm.states if state.is_active}
+        assert (
+            active == {state.id for state in sm.configuration} == set(read("configuration_values"))
+        )
+        for state in chart.states:
+            assert sm.states[state.id].is_active is (state.id in active)
+            shortcut = vars(sm).get(state.id)
+            assert not isinstance(shortcut, State) or shortcut.is_active is (state.id in active)
+        assert DotGraphMachine(sm)().to_string()
+        assert format(sm, "mermaid")
+        if event is None:
+            break
+        assert event in [e.id for e in read("allowed_events")]
+        assert event in [e.id for e in await resolved(read("enabled_events")())]
+        await resolved(read("send")(event))
+        assert {state.id for state in sm.configuration} == {target}
+    assert read("is_terminated")
 
 
 def values(sm):
@@ -109,6 +153,12 @@ class TestStates:
         assert getattr(sm, name) == chart.states_map[name]
         assert len(messages) == 1
         assert f"State {name!r} of Order replaces the library" in messages[0]
+
+    @pytest.mark.parametrize("base", [StateChart, StateMachine])
+    @pytest.mark.parametrize("name", sorted(REPLACEABLE_BY_STATE))
+    async def test_replaceable_works(self, sm_runner, name, base):
+        chart, _ = chart_with_state(name, base=base)
+        await assert_works(sm_runner, chart, [("go", name), ("finish", "zz")])
 
     def test_replaced_attribute_message(self):
         _, messages = chart_with_state("name")
@@ -216,6 +266,12 @@ class TestEvents:
         assert values(sm) == {"zz"}
         assert len(messages) == 1
         assert f"Event {name!r} of Order replaces the library" in messages[0]
+
+    @pytest.mark.parametrize("base", [StateChart, StateMachine])
+    @pytest.mark.parametrize("name", sorted(REPLACEABLE_BY_EVENT))
+    async def test_replaceable_works(self, sm_runner, name, base):
+        chart, _ = chart_with_event(name, base=base)
+        await assert_works(sm_runner, chart, [(name, "zz")])
 
     def test_replaced_attribute_message(self):
         _, messages = chart_with_event("send")
@@ -478,6 +534,20 @@ class TestIdsThatArriveAsData:
         assert sm.configuration_values == {"go"}
         sm.send("go")
         assert sm.configuration_values == {"b"}
+
+    @pytest.mark.parametrize("value", [5, lambda self: None])
+    def test_an_id_replaces_any_other_value_of_the_definition(self, value):
+        chart = create_machine_class_from_definition(
+            "Order",
+            states={"a": {"initial": True, "on": {"go": [{"target": "b"}]}}, "b": {"final": True}},
+            b=value,
+            go=value,
+        )
+        assert chart.b is chart.states["b"]
+        assert isinstance(chart.go, Event)
+        sm = chart()
+        sm.go()
+        assert sm.b.is_active
 
     def test_an_id_does_not_replace_an_option_of_the_definition(self):
         chart = create_machine_class_from_definition(

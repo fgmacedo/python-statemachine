@@ -18,6 +18,7 @@ _KEPT = frozenset(
         "__format__",
         "__getstate__",
         "__init__",
+        "__new__",
         "__prepare__",
         "__repr__",
         "__setattr__",
@@ -40,7 +41,9 @@ _KEPT = frozenset(
         "_resolve_class_listeners",
         "_specs",
         "_state_shortcuts",
+        "activate_initial_state",
         "configuration",
+        "configuration_values",
         "current_state_value",
         "history_values",
         "initial_state",
@@ -67,7 +70,6 @@ _REPLACEABLE = frozenset(
         "bind_events_to",
         "cancel_event",
         "catch_errors_as_events",
-        "configuration_values",
         "current_state",
         "enable_self_transition_entries",
         "enabled_events",
@@ -83,7 +85,7 @@ _REPLACEABLE = frozenset(
 """Names that states and events already replaced before the library reserved any."""
 
 _REPLACEABLE_ONLY_BY_STATE = frozenset({"_events", "_events_to_update", "events", "final_states"})
-_REPLACEABLE_ONLY_BY_EVENT = frozenset({"activate_initial_state", "listeners", "send"})
+_REPLACEABLE_ONLY_BY_EVENT = frozenset({"listeners", "send"})
 
 REPLACEABLE_BY_STATE = _REPLACEABLE | _REPLACEABLE_ONLY_BY_STATE
 REPLACEABLE_BY_EVENT = _REPLACEABLE | _REPLACEABLE_ONLY_BY_EVENT

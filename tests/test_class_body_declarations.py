@@ -101,6 +101,17 @@ class TestDeclaredEvents:
         assert list(declaration.transitions) == []
 
 
+async def test_event_from_a_single_transition(sm_runner):
+    class Journey(StateChart):
+        shire = State(initial=True)
+        bree = State(final=True)
+        leave = shire.to(bree)[0]
+
+    sm = await sm_runner.start(Journey)
+    await sm_runner.send(sm, "leave")
+    assert sm.configuration_values == {"bree"}
+
+
 class Flagged:
     is_event = True
 

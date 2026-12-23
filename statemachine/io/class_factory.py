@@ -18,7 +18,9 @@ from typing import Protocol
 from typing import TypedDict
 from typing import cast
 
+from ..class_body import ClassBody
 from ..factory import StateMachineMetaclass
+from ..library_names import LIBRARY_NAMES
 from ..state import HistoryState
 from ..state import State
 from ..statemachine import StateChart
@@ -220,6 +222,10 @@ def create_machine_class_from_definition(
                 elif event_name is not None:
                     events[event_name] = transition
 
-    return StateMachineMetaclass(  # type: ignore[return-value]
-        name, (StateChart,), definition, data=(top_level_states, events)
+    body = ClassBody(name, data=(top_level_states, events))
+    body.update(
+        (key, value)
+        for key, value in definition.items()
+        if key in LIBRARY_NAMES or key not in {*top_level_states, *events}
     )
+    return StateMachineMetaclass(name, (StateChart,), body)  # type: ignore[return-value]

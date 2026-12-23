@@ -135,8 +135,9 @@ Any other name is free, private ones included:
 
 A method with the name of a `StateChart` attribute overrides it, as in any Python class.
 
-A method declared in a nested body is shared with the whole chart, unless another body or the
-library has the name. A helper named `send` is then found by name only from the states of its
+A method declared in a nested body is shared with the whole chart, unless another body, a state,
+an event or the library has the name. Python's own names, such as `__str__`, have no effect in a
+nested body. A helper named `send` is then found by name only from the states of its
 body, and `sm.send()` still sends events. See {ref}`nested-callback-names`.
 
 
@@ -212,4 +213,6 @@ State 'model' of Quote has the name of a library attribute, so Quote gets no 'mo
 ```
 
 The warning is reported at the class statement, so the `module` argument of
-`filterwarnings()` limits the filter to the charts of one module.
+`filterwarnings()` limits the filter to the charts of one module. The exception is a chart whose
+metaclass overrides `__init__`: the warning is then reported where that method calls
+`super().__init__()`.

@@ -10,6 +10,7 @@ from .callbacks import CallbackGroup
 from .callbacks import CallbackPriority
 from .callbacks import CallbackSpecList
 from .class_body import ClassBody
+from .class_body import is_dunder
 from .class_body import read_declarations
 from .exceptions import InvalidDefinition
 from .i18n import _
@@ -96,7 +97,7 @@ class NestedStateFactory(type):
 
             if declared.callback_name:
                 callbacks[declared.callback_name] = declared.value
-            elif callable(declared.value) and not declared.events:
+            elif callable(declared.value) and not declared.events and not is_dunder(declared.name):
                 callbacks[declared.name] = declared.value
 
         state = State(

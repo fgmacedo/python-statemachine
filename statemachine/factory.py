@@ -1,4 +1,5 @@
 import re
+import sys
 import warnings
 from collections.abc import Iterable
 from collections.abc import Sequence
@@ -136,10 +137,10 @@ def _add_event(
     event: Event,
     old_event: "Event | None" = None,
     id_is_data: bool = False,
-) -> "Event | None":
+) -> None:
     if not event._has_real_id:
         chart._events_to_update.setdefault(event, [])
-        return None
+        return
 
     transitions = event._transitions
     if transitions is not None:
@@ -156,8 +157,6 @@ def _add_event(
 
     if old_event is not None:
         chart._events_to_update.setdefault(old_event, []).append(event)
-
-    return chart._events[event]
 
 
 def _warn_state_names(
@@ -183,20 +182,19 @@ def _warn_state_names(
 
 
 def _warn_event_names(
-    chart: "StateMachineMetaclass", declarations: "Sequence[Declaration]"
+    chart: "StateMachineMetaclass", declarations: "Sequence[Declaration]", bases: tuple[type]
 ) -> None:
     ids = {
-        event.id: event.id
-        for transition in declared_transitions(declarations)
-        for event in transition.events
+        name: name
+        for name in chart._events
+        if name in LIBRARY_NAMES and not any(name in getattr(b, "_events", ()) for b in bases)
     }
     for declared in declarations:
         for event in declared.events:
-            ids[declared.name] = ids[event.id] = event.id
+            for name in {declared.name, event.id} & LIBRARY_NAMES:
+                ids[name] = event.id
     send_is_an_event = isinstance(getattr_static(chart, "send", None), Event)
     for name, event_id in ids.items():
-        if name not in LIBRARY_NAMES:
-            continue
         subject = _("Event {!r} of {}").format(name, chart.__name__)
         if isinstance(getattr_static(chart, name, None), Event):
             warn_clash(replaced_message(subject, name))
@@ -273,15 +271,16 @@ def _check_state_keys(
         return state.parent.id if state.parent else chart.__name__
 
     # A subclass may declare again a state it inherits, which leaves `chart.states`.
-    own_states = [
+    own_states = (
         state
         for declared in declarations
         for state in declared.states.values()
         if not state.parent
-    ]
+    )
+    top_level = {id(state): state for state in (*chart.states, *own_states)}
     by_value: dict[Any, State] = {}
     histories: dict[str, State] = {}
-    for state in iterate_states([*chart.states, *own_states]):
+    for state in iterate_states(top_level.values()):
         state._is_registered = True
         if state.is_history:
             other = histories.setdefault(state.id, state)
@@ -328,8 +327,9 @@ def _initials_by_document_order(parent: State, order: int = 1):
         if s.states:
             _initials_by_document_order(s, order)
 
-    first = [s for s in parent.states if not s.is_history][:1]
-    initials = [s for s in parent.states if s.initial] or first
+    initials = [s for s in parent.states if s.initial] or [
+        s for s in parent.states if not s.is_history
+    ][:1]
     for initial in initials:
         initial._initial = True
 
@@ -582,13 +582,7 @@ class StateMachineMetaclass(type):
     """If ``True`` and final states exist, non-final states without a path to any final
     state raise ``InvalidDefinition``."""
 
-    def __new__(
-        mcs,
-        name: str,
-        bases: tuple[type],
-        attrs: dict[str, Any],
-        data: "Sequence[dict[str, Any]]" = (),
-    ):
+    def __new__(mcs, name: str, bases: tuple[type], attrs: dict[str, Any], /, **kwargs: Any):
         clashes = read_declarations((k, v) for k, v in attrs.items() if k in LIBRARY_NAMES)
         kept = {
             declared.name
@@ -596,30 +590,25 @@ class StateMachineMetaclass(type):
             for item in (*declared.events[:1], declared.states.get(declared.name))
             if item is not None and not may_replace(declared.name, item)
         }
-        return super().__new__(mcs, name, bases, {k: v for k, v in attrs.items() if k not in kept})
+        body = {k: v for k, v in attrs.items() if k not in kept}
+        # `type.__new__` takes the module from the calling frame, which would be this one.
+        body.setdefault("__module__", sys._getframe(1).f_globals.get("__name__", "builtins"))
+        return super().__new__(mcs, name, bases, body, **kwargs)
 
-    def __init__(
-        cls,
-        name: str,
-        bases: tuple[type],
-        attrs: dict[str, Any],
-        data: "Sequence[dict[str, Any]]" = (),
-    ) -> None:
-        """
-        Args:
-            data: States and events whose ids come from a document, by id. They never warn
-                about an id, and never replace a library attribute.
-        """
+    def __init__(cls, name: str, bases: tuple[type], attrs: dict[str, Any]) -> None:
         super().__init__(name, bases, attrs)
+        if _is_chart_root(attrs.get("__statechart__")):
+            # `dataclass(slots=True)`, for one, builds the class again from its `__dict__`.
+            attrs = {key: value for key, value in attrs.items() if key != "__statechart__"}
+        declarations = read_declarations(attrs.items())
+        data = attrs.data if isinstance(attrs, ClassBody) else ()
+        data_declarations = [d for entries in data for d in read_declarations(entries.items())]
         registry.register(cls)
         cls.name = cls.__name__
         cls.id = cls.name.lower()
         cls.states: States = States()
         root = State(value=cls)._set_id("__statechart__")
         root.states = cls.states  # type: ignore[assignment]
-        if _is_chart_root(attrs.get(root.id)):
-            # `dataclass(slots=True)`, for one, builds the class again from its `__dict__`.
-            attrs = {key: value for key, value in attrs.items() if key != root.id}
         cls.states_map: dict[Any, State] = {}
         """Map of ``state.value`` to the corresponding :ref:`state`."""
 
@@ -634,10 +623,6 @@ class StateMachineMetaclass(type):
         cls._specs.grouper(CallbackGroup.PREPARE).add(
             "prepare_event", priority=CallbackPriority.GENERIC, is_convention=True
         )
-        declarations = read_declarations(attrs.items())
-        data_declarations = [d for entries in data for d in read_declarations(entries.items())]
-        all_declarations = [*declarations, *data_declarations]
-
         _warn_deprecated_attributes(bases, attrs)
         _add_inherited(cls, bases)
         _add_declarations(cls, declarations)
@@ -648,14 +633,14 @@ class StateMachineMetaclass(type):
         cls.__statechart__ = root
         _check_rebound_names(cls, attrs)
         _warn_state_names(cls, declarations)
-        _warn_event_names(cls, declarations)
         if not data:
+            _warn_event_names(cls, declarations, bases)
             _warn_discarded_attributes(cls, declarations)
 
         if not cls.states:
             return
 
-        _check_state_keys(cls, all_declarations)
+        _check_state_keys(cls, [*declarations, *data_declarations])
         cls._abstract = False
         _initials_by_document_order(root)
         cls.initial_state = _single_initial_state(cls)
@@ -678,7 +663,7 @@ class StateMachineMetaclass(type):
         _add_state(cls, id, state)
 
     def add_event(cls, event: Event, old_event: "Event | None" = None):
-        return _add_event(cls, event, old_event)
+        _add_event(cls, event, old_event)
 
     def __format__(cls, fmt: str) -> str:
         from .contrib.diagram.formatter import formatter

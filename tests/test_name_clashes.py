@@ -129,7 +129,7 @@ class TestStepsCalledOnTheClass:
         assert chart.states["extra"] is extra
         assert chart.extra is extra
         assert chart.back.id == "back"
-        assert chart.add_event(Event(id="more")).id == "more"
+        chart.add_event(Event(id="more"))
         assert isinstance(chart.more, Event)
 
     def test_add_inherited_and_add_from_attributes(self):
@@ -147,7 +147,7 @@ class TestHelperOfANestedBodyNamedLikeTheLibrary:
 
     @pytest.mark.parametrize(
         "name",
-        ["send", "raise_", "enabled_events", "add_listener", "is_terminated", "model", "__str__"],
+        ["send", "raise_", "enabled_events", "add_listener", "is_terminated", "model"],
     )
     def test_warns(self, name):
         with pytest.warns(NameClashWarning) as caught:
@@ -174,6 +174,24 @@ class TestHelperOfANestedBodyNamedLikeTheLibrary:
 
         assert getattr(Order(), name)() == "helper"
         assert Order().active_listeners == []
+
+
+@pytest.mark.filterwarnings("error::statemachine.exceptions.NameClashWarning")
+def test_dunders_of_a_nested_body_are_not_callbacks():
+    def dunder(self): ...
+
+    names = ["__annotate_func__", "__str__", "__repr__", "__init__", "__call__"]
+
+    class Order(StateChart):
+        class outer(State.Compound):
+            a: State = State(initial=True)
+            b: State = State(final=True)
+            go = a.to(b)
+            locals().update(dict.fromkeys(names, dunder))
+
+    assert not [name for name in names if vars(Order).get(name) is dunder]
+    assert Order.outer._scoped_callbacks == {}
+    assert Order().configuration_values == {"outer", "a"}
 
 
 def test_engine_hook_is_a_deliberate_override():

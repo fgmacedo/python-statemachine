@@ -1,6 +1,7 @@
 """Reading of class bodies, the same for a chart and for a compound state."""
 
 from collections.abc import Iterable
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import NamedTuple
@@ -17,15 +18,25 @@ if TYPE_CHECKING:
     from .state import State
 
 
+def is_dunder(name: str) -> bool:
+    """Whether Python reserves ``name``: what a class body holds under it is never a callback."""
+    return name.startswith("__") and name.endswith("__")
+
+
 class ClassBody(dict):
     """Class namespace that remembers each value replaced by a second binding of its name."""
 
-    def __init__(self, owner: str, nested: bool = False) -> None:
+    def __init__(
+        self, owner: str, nested: bool = False, data: "Sequence[dict[str, Any]]" = ()
+    ) -> None:
         super().__init__()
         self.owner = owner
         self.nested = nested
         self.replaced: list[tuple[str, Any, Any]] = []
         """``(name, old value, new value)`` in binding order."""
+        self.data = data
+        """States and events whose ids come from a document, by id. They never warn about an id,
+        and never replace a library attribute."""
 
     def __setitem__(self, key: str, value: Any) -> None:
         if key in self and self[key] is not value:

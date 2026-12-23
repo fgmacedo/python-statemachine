@@ -1,0 +1,101 @@
+"""Every way of creating a chart class gives the class that ``type`` would."""
+
+import pickle
+import types
+
+import pytest
+from statemachine.factory import StateMachineMetaclass
+from statemachine.io import create_machine_class_from_definition
+from statemachine.mixins import MachineMixin
+from statemachine.registry import get_machine_cls
+
+from statemachine import State
+from statemachine import StateChart
+
+
+class Base(StateChart):
+    a = State(initial=True)
+    b = State(final=True)
+    go = a.to(b)
+
+
+def _body():
+    a, b = State(initial=True), State(final=True)
+    return {"a": a, "b": b, "go": a.to(b), "model": a.to(b)}
+
+
+class Statement(Base): ...
+
+
+ByType = type("ByType", (Base,), {})
+ByNewClass = types.new_class("ByNewClass", (Base,))
+ByMetaclass = StateMachineMetaclass("ByMetaclass", (Base,), {})
+with pytest.warns(UserWarning, match="no 'model' shortcut"):
+    WithClash = StateMachineMetaclass("WithClash", (StateChart,), _body())
+
+CHARTS = [Statement, ByType, ByMetaclass, WithClash]
+
+
+@pytest.mark.parametrize("chart", CHARTS, ids=lambda chart: chart.__name__)
+class TestModule:
+    def test_module_is_the_caller(self, chart):
+        assert chart.__module__ == __name__
+
+    def test_registry(self, chart):
+        assert get_machine_cls(f"{__name__}.{chart.__name__}") is chart
+
+    def test_pickle(self, chart):
+        sm = chart()
+        sm.send("go")
+        assert pickle.loads(pickle.dumps(sm)).configuration_values == {"b"}
+
+    def test_machine_mixin(self, chart):
+        class Order(MachineMixin):
+            state_machine_name = f"{__name__}.{chart.__name__}"
+            state = None
+
+        order = Order()
+        assert type(order.statemachine) is chart
+
+
+def test_new_class_has_the_module_that_python_gives_it():
+    assert ByNewClass.__module__ == types.new_class("Plain", (object,)).__module__
+
+
+def test_definition_has_the_module_of_the_class_factory():
+    chart = create_machine_class_from_definition(
+        "Order", states={"a": {"initial": True, "final": True}}
+    )
+    assert chart.__module__ == "statemachine.io.class_factory"
+
+
+class TestClassKeywords:
+    @pytest.fixture()
+    def base(self):
+        class Meta(StateMachineMetaclass):
+            def __init__(cls, name, bases, attrs, **kwargs):
+                super().__init__(name, bases, attrs)
+
+        class Configurable(StateChart, metaclass=Meta):
+            def __init_subclass__(cls, foo=None, data=None, **kwargs):
+                super().__init_subclass__(**kwargs)
+                cls.received = (foo, data)
+
+        return Configurable
+
+    def test_reach_init_subclass(self, base):
+        class Order(base, foo=3, data=[1]):
+            a = State(initial=True, final=True)
+
+        assert Order.received == (3, [1])
+        assert Order().configuration_values == {"a"}
+
+    def test_unknown_keyword(self, base):
+        with pytest.raises(TypeError, match="__init_subclass__"):
+
+            class Order(base, bar=3): ...
+
+    @pytest.mark.parametrize("keyword", ["data", "foo"])
+    def test_not_accepted_by_the_library_metaclass(self, keyword):
+        with pytest.raises(TypeError):
+            StateMachineMetaclass("Order", (StateChart,), _body(), **{keyword: ()})
