@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import quote
 from urllib.request import urlopen
 
-from statemachine.event import _library_send
+from statemachine.library_names import library_send
 
 from .extract import extract
 from .formatter import formatter as formatter
@@ -201,7 +201,7 @@ def write_image(qualname, out, events=None, fmt=None):
     if events:
         machine = smclass()
         for event_name in events:
-            _library_send(machine)(event_name)
+            library_send(machine)(event_name)
     else:
         machine = smclass
 

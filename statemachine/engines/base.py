@@ -512,7 +512,10 @@ class BaseEngine:
     def _execute_default_history_content(
         self, parent: State, default_history_content: dict[str, Any], trigger_data, **kwargs
     ):
-        """Run the default transition of a history state of ``parent`` entered in its place."""
+        """Run the default transition of a history state of ``parent`` entered in its place.
+
+        The root is never entered, so its content runs before its children are entered.
+        """
         infos = default_history_content.get(parent.id)
         if infos:
             self._execute_transition_content(
@@ -646,7 +649,6 @@ class BaseEngine:
         if self.sm.atomic_configuration_update:
             self.sm.configuration = new_configuration
 
-        # The root is never entered, so its default history content runs before its children.
         self._execute_default_history_content(
             self._root,
             default_history_content,

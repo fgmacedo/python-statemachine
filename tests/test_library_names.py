@@ -6,6 +6,7 @@ import pytest
 from statemachine.exceptions import NameClashWarning
 from statemachine.exceptions import StateMachineError
 from statemachine.io import create_machine_class_from_definition
+from statemachine.library_names import CLASS_ONLY_NAMES
 from statemachine.library_names import LIBRARY_NAMES
 from statemachine.library_names import REPLACEABLE_BY_EVENT
 from statemachine.library_names import REPLACEABLE_BY_STATE
@@ -18,6 +19,10 @@ from statemachine import StateMachine
 
 AVAILABLE_BY_ID = LIBRARY_NAMES - {"__statechart__"}
 """``__statechart__`` is reserved: see ``TestReservedName`` in ``test_root_state.py``."""
+
+
+BUILD_DELEGATES = {"add_event", "add_from_attributes", "add_inherited", "add_state"}
+"""Only callable on the class, for compatibility: the library never looks them up there."""
 
 
 def _defined_by_the_library(owner):
@@ -68,8 +73,16 @@ def test_the_set_of_library_names_is_frozen():
     names |= _defined_by_the_library(Probe) | set(vars(Probe()))
     names.add("listeners")  # Only read from the class body.
 
-    assert names - {"only"} == LIBRARY_NAMES
+    assert names - {"only"} - BUILD_DELEGATES == LIBRARY_NAMES
     assert REPLACEABLE_BY_STATE | REPLACEABLE_BY_EVENT <= LIBRARY_NAMES
+
+
+def test_class_only_names_are_not_on_an_instance():
+    class Probe(StateChart):
+        only = State(initial=True, final=True)
+
+    sm = Probe()
+    assert CLASS_ONLY_NAMES == {name for name in LIBRARY_NAMES if not hasattr(sm, name)}
 
 
 class TestStates:
@@ -101,23 +114,7 @@ class TestStates:
         _, messages = chart_with_state("name")
         assert messages == [
             "State 'name' of Order replaces the library attribute 'name'. "
-            "Use sm.states['name'] and rename it if you need the attribute."
-        ]
-
-    @pytest.mark.parametrize(
-        "name",
-        [
-            "allow_event_without_transition",
-            "atomic_configuration_update",
-            "catch_errors_as_events",
-            "validate_trap_states",
-        ],
-    )
-    def test_replaced_setting_message(self, name):
-        _, messages = chart_with_state(name, base=StateMachine)
-        assert messages == [
-            f"State {name!r} of Order replaces the library setting {name!r}, which is now "
-            f"read as enabled. Use sm.states[{name!r}] and rename it if you need the setting."
+            "Rename it if you need the attribute."
         ]
 
     def test_replaced_setting_is_read_as_enabled(self):
@@ -213,11 +210,11 @@ class TestEvents:
         assert len(messages) == 1
         assert f"Event {name!r} of Order replaces the library" in messages[0]
 
-    def test_send_message_has_no_spelling_by_id(self):
+    def test_replaced_attribute_message(self):
         _, messages = chart_with_event("send")
         assert messages == [
-            "Event 'send' of Order replaces the library attribute 'send': sm.send(...) "
-            "triggers the event. Rename the event if you need the attribute."
+            "Event 'send' of Order replaces the library attribute 'send'. "
+            "Rename it if you need the attribute."
         ]
 
     def test_no_spelling_by_id_next_to_an_event_named_send(self):
@@ -233,14 +230,41 @@ class TestEvents:
         assert not [m for m in messages if "Use sm.send(" in m]
         assert "Rename the event 'send' to reach it by id." in messages[0]
 
-    def test_listeners(self):
-        chart, _ = chart_with_event("listeners")
-        assert chart().active_listeners == []
-
-    @pytest.mark.parametrize("name", ["configuration", "raise_"])
-    def test_attribute_name_of_an_event_with_its_own_id(self, name):
+    @pytest.mark.parametrize("as_event_object", [True, False])
+    def test_listeners_fires_and_registers_no_listener(self, as_event_object):
         aa, zz = State(initial=True), State(final=True)
-        with pytest.warns(NameClashWarning, match=rf"Event '{name}' .*sm\.send\('dispatch'\)"):
+        go = aa.to(zz)
+        with pytest.warns(NameClashWarning, match="Event 'listeners' of Order replaces"):
+            chart = type(StateChart)(
+                "Order",
+                (StateChart,),
+                {"aa": aa, "zz": zz, "listeners": Event(go) if as_event_object else go},
+            )
+        sm = chart()
+        assert sm.active_listeners == []
+        sm.listeners()
+        assert sm.configuration_values == {"zz"}
+
+    def test_event_named_listeners_keeps_the_inherited_listeners(self):
+        class Recorder: ...
+
+        class Base(StateChart):
+            listeners = [Recorder]
+
+        chart, _ = chart_with_event("listeners", base=Base)
+        (listener,) = chart().active_listeners
+        assert isinstance(listener, Recorder)
+
+    @pytest.mark.parametrize(
+        ("name", "hint"),
+        [
+            ("configuration", r"no 'configuration' shortcut\. Use sm\.send\('dispatch'\)"),
+            ("raise_", "Event 'raise_' of Order replaces"),
+        ],
+    )
+    def test_attribute_name_of_an_event_with_its_own_id(self, name, hint):
+        aa, zz = State(initial=True), State(final=True)
+        with pytest.warns(NameClashWarning, match=hint):
             chart = type(StateChart)(
                 "Order", (StateChart,), {"aa": aa, "zz": zz, name: Event(aa.to(zz), id="dispatch")}
             )

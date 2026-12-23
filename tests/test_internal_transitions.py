@@ -254,6 +254,7 @@ class TestInternalTransitions:
         assert recorder.log == [f"exit {exited}", "effect resume", "enter first"]
         assert sm.configuration_values == {"steps", "first"}
 
+    @pytest.mark.filterwarnings("ignore::statemachine.exceptions.NameClashWarning")
     async def test_local_transition_to_empty_history_of_a_nested_state(self, sm_runner, base):
         class Wizard(base):
             class steps(State.Compound):

@@ -389,8 +389,8 @@ True
 An event named `send` is the one case without a spelling by id: `sm.send(...)` triggers that
 event, so rename it to send any other event by id.
 
-The name `__statechart__` is reserved: a state or event declared with it raises
-`InvalidDefinition`.
+The name `__statechart__` is reserved: a state or event at any level, or an attribute of the
+chart, with this name raises `InvalidDefinition`.
 
 Ids that arrive as data never warn and never replace a library attribute. This covers SCXML,
 JSON and YAML documents, `create_machine_class_from_definition()` and `States.from_enum()`.
@@ -406,6 +406,8 @@ The same category covers other clashes in a class body:
   {ref}`rebound-names`.
 - A child state named like an attribute that every state has, such as `exit`, gets no shortcut
   on its compound state. See {ref}`compound-states`.
+- A function in a nested body named like an attribute of the machine, such as `send`, is only
+  found by name from the states of that body. See {ref}`nested-callback-names`.
 
 ```py
 >>> with warnings.catch_warnings(record=True) as caught:

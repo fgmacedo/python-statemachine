@@ -292,6 +292,7 @@ class TestEachBodyHasItsOwnNames:
 
 class TestLibraryNames:
     @pytest.mark.parametrize("name", ["send", "name", "states", "is_terminated"])
+    @pytest.mark.filterwarnings("ignore::statemachine.exceptions.NameClashWarning")
     async def test_never_replaced_by_a_nested_body(self, sm_runner, name):
         def callback(self):
             return "body"
@@ -307,10 +308,9 @@ class TestLibraryNames:
         sm = await sm_runner.start(Journey)
         assert await sm_runner.send(sm, "visit_pub") == "body"
 
-    @pytest.mark.parametrize(
-        "name", ["model", "state_field", "history_values", "add_state", "_check"]
-    )
-    async def test_attributes_of_the_instance_and_the_metaclass(self, sm_runner, name):
+    @pytest.mark.filterwarnings("ignore::statemachine.exceptions.NameClashWarning")
+    @pytest.mark.parametrize("name", ["model", "state_field", "history_values"])
+    async def test_attributes_of_the_instance(self, sm_runner, name):
         class Quest(StateChart):
             class quest(State.Compound):
                 start = State(initial=True)

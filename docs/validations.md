@@ -210,9 +210,9 @@ Children of sibling compounds may share an id when each one has its own `value`.
 `HistoryState` must always be unique, because what it remembers is stored by id.
 
 
-### Transitions to a state outside the chart
+### Transitions to an undeclared state
 
-The target of a transition must be a state that the chart declares:
+The target of a transition must be a state declared in a chart:
 
 ```py
 >>> try:
@@ -324,29 +324,6 @@ Callback 'prepare_event' is declared in more than one body: quest, battle. It ru
 
 ```
 
-### Methods named like the ones that build the chart
-
-The library calls some methods on the class while it builds the chart, such as `add_state`,
-`_setup` and `_check`. A regular method with one of these names would be called in their
-place, without an instance:
-
-```py
->>> try:
-...     class Bad(StateChart):
-...         a = State(initial=True)
-...         b = State(final=True)
-...         go = a.to(b)
-...
-...         def _setup(self):
-...             print("my setup")
-... except InvalidDefinition as e:
-...     print(e)
-The method '_setup' of Bad has the name of a method the library calls on the class to build the chart. Rename it.
-
-```
-
-A `classmethod` with one of these names is taken as a deliberate override.
-
 ### Invalid listener entries
 
 Entries in the `listeners` class attribute must be classes, callables, or
@@ -448,7 +425,6 @@ Expressions support `and`, `or`, `not`, and parentheses. See
 | Transitions to unknown states     | Class definition| No                         |
 | A name bound twice                | Class definition| No                         |
 | `prepare_event` in several bodies | Class definition| No                         |
-| Methods that build the chart      | Class definition| No                         |
 | Callback resolution               | Instance creation | No                       |
 | Boolean expression parsing        | Instance creation | No                       |
 

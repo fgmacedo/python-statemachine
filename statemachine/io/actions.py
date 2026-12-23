@@ -17,8 +17,8 @@ from uuid import uuid4
 
 from ..event import BoundEvent
 from ..event import Event
-from ..event import _library_send
 from ..event import raise_delayed_internal
+from ..library_names import library_send
 from ..statemachine import StateChart
 from .evaluators import Evaluator
 from .evaluators import protected_attrs
@@ -305,7 +305,7 @@ def create_if_action_callable(action: IfAction, evaluator: Evaluator) -> Callabl
             except Exception as e:
                 # SCXML spec: condition error → treat as false, queue error.execution.
                 if machine.catch_errors_as_events:
-                    _library_send(machine)("error.execution", error=e, internal=True)
+                    library_send(machine)("error.execution", error=e, internal=True)
                     cond_result = False
                 else:
                     raise

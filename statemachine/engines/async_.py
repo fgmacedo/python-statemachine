@@ -267,7 +267,6 @@ class AsyncEngine(BaseEngine):
         if self.sm.atomic_configuration_update:
             self.sm.configuration = new_configuration
 
-        # The root is never entered, so its default history content runs before its children.
         await self._execute_default_history_content(
             self._root,
             default_history_content,

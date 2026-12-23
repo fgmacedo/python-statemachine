@@ -36,6 +36,7 @@ def build_chart(event_id):
     )
 
 
+@pytest.mark.filterwarnings("ignore::statemachine.exceptions.NameClashWarning")
 @pytest.mark.parametrize("event_id", SHADOWED_BY_THE_LIBRARY)
 class TestEventNamedLikeLibraryAttribute:
     async def test_send(self, sm_runner, event_id):
@@ -73,6 +74,7 @@ class TestEventNamedLikeLibraryAttribute:
         assert sm.configuration_values == {"end"}
 
 
+@pytest.mark.filterwarnings("ignore::statemachine.exceptions.NameClashWarning")
 async def test_event_named_send(sm_runner):
     """The attribute is the event, so only the calls that do not go through it are checked."""
     sm = await sm_runner.start(build_chart("send"))

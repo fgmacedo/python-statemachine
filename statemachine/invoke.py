@@ -24,7 +24,7 @@ try:
 except ImportError:  # pragma: no cover
     from typing_extensions import Protocol  # type: ignore[assignment]
 
-from .event import _library_send
+from .library_names import library_send
 
 if TYPE_CHECKING:
     from .callbacks import CallbackWrapper
@@ -411,10 +411,10 @@ class InvokeManager:
                 # unrelated macrostep in progress, or stall if no macrostep is
                 # active (the internal queue is only drained within a macrostep).
                 # This matches done.invoke, which also uses the external queue.
-                _library_send(self.sm)("error.execution", error=e)
+                library_send(self.sm)("error.execution", error=e)
         else:
             if not ctx.cancelled.is_set():
-                _library_send(self.sm)(f"done.invoke.{ctx.invokeid}", data=result)
+                library_send(self.sm)(f"done.invoke.{ctx.invokeid}", data=result)
         finally:
             invocation.terminated = True
             self._debug(
@@ -491,7 +491,7 @@ class InvokeManager:
         except Exception as e:
             if not ctx.cancelled.is_set():
                 # External queue — see comment in _run_sync_handler.
-                await _library_send(self.sm)("error.execution", error=e)
+                await library_send(self.sm)("error.execution", error=e)
         else:
             if not ctx.cancelled.is_set():
                 await self._send_done_async(ctx.invokeid, result)
@@ -511,7 +511,7 @@ class InvokeManager:
         awaits that task, so the error goes to the event loop's exception handler.
         """
         try:
-            await _library_send(self.sm)(f"done.invoke.{invokeid}", data=result)
+            await library_send(self.sm)(f"done.invoke.{invokeid}", data=result)
         except Exception as e:
             asyncio.get_running_loop().call_exception_handler(
                 {"message": f"Error while processing done.invoke.{invokeid}", "exception": e}
@@ -629,7 +629,7 @@ class InvokeManager:
         return InvokeContext(
             invokeid=invokeid,
             state_id=state.id,
-            send=_library_send(self.sm),
+            send=library_send(self.sm),
             machine=self.sm,
             kwargs=event_kwargs or {},
         )

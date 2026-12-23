@@ -1,14 +1,13 @@
 import warnings
+from inspect import isawaitable
 
 import pytest
-from statemachine.exceptions import InvalidDefinition
 from statemachine.exceptions import NameClashWarning
-from statemachine.factory import _BUILD_CALLS
-from statemachine.factory import _REGISTERS_STATES
 from statemachine.factory import StateMachineMetaclass
 from statemachine.io import create_machine_class_from_definition
 from statemachine.states import States
 
+from statemachine import Event
 from statemachine import State
 from statemachine import StateChart
 
@@ -21,102 +20,170 @@ def build(name=None, value=None, bases=(StateChart,)):
     return StateMachineMetaclass("Order", bases, attrs)
 
 
-class TestMethodNamedLikeABuildMethod:
-    """The metaclass calls these on the class, where a method of the user hides them."""
+BUILD_STEPS = [
+    "_STATECHART_RE",
+    "_check",
+    "_check_disconnected_state",
+    "_check_final_states",
+    "_check_reachable_final_states",
+    "_check_trap_states",
+    "_collect_class_listeners",
+    "_expand_docstring",
+    "_initials_by_document_order",
+    "_setup",
+    "_single_initial_state",
+    "_update_event_references",
+    "_warn_deprecated_attributes",
+    "add_event",
+    "add_from_attributes",
+    "add_inherited",
+    "add_state",
+]
 
-    @pytest.mark.parametrize("name", sorted({*_BUILD_CALLS, *_REGISTERS_STATES}))
-    def test_method_that_takes_an_argument_is_an_error(self, name):
-        def method(self, one, two, three): ...
 
-        with pytest.raises(InvalidDefinition, match=rf"The method '{name}' of Order .*Rename it"):
-            build(name, method)
+@pytest.mark.filterwarnings("error::statemachine.exceptions.NameClashWarning")
+@pytest.mark.parametrize("name", BUILD_STEPS)
+class TestNamesOfTheStepsThatBuildAChart:
+    """The steps are not looked up on the chart, so every one of these names is free."""
 
-    @pytest.mark.parametrize(
-        "name",
-        sorted(
-            {name for name, call in _BUILD_CALLS.items() if call != (1, ())} | _REGISTERS_STATES
-        ),
-    )
-    def test_method_without_arguments_is_an_error(self, name):
-        with pytest.raises(InvalidDefinition, match=f"The method '{name}' of Order"):
-            build(name, lambda self: None)
+    async def test_state(self, sm_runner, name):
+        a, target, z = State(initial=True), State(), State(final=True)
+        attrs = {"a": a, name: target, "z": z, "go": a.to(target), "end": target.to(z)}
+        sm = await sm_runner.start(StateMachineMetaclass("Order", (StateChart,), attrs))
+        await sm_runner.send(sm, "go")
+        assert set(sm.configuration_values) == {name}
+        assert getattr(sm, name).is_active
 
-    @pytest.mark.parametrize(
-        "name",
-        [
-            "_initials_by_document_order",
-            "add_inherited",
-            "events",
-            "_get_initial_configuration",
-        ],
-    )
-    def test_method_that_builds_today_still_builds(self, name):
-        build(name, lambda self: None)
-
-    def test_the_metaclass_has_every_method(self):
-        functions = {k for k, v in vars(StateMachineMetaclass).items() if callable(v)}
-        assert {*_BUILD_CALLS, *_REGISTERS_STATES} <= functions
-
-    def test_classmethod_is_a_deliberate_override(self):
-        calls = []
-        build("_check", classmethod(lambda cls: calls.append(cls.__name__)))
-        assert calls == ["Order"]
-
-    def test_engine_hook_is_a_deliberate_override(self):
+    async def test_nested_state(self, sm_runner, name):
         class Order(StateChart):
-            a = State(initial=True, final=True)
+            class outer(State.Compound):
+                a = State(initial=True)
+                target = locals()[name] = State()
+                go = a.to(target)
+                del target
 
-            def _get_engine(self):
-                self.asked = True
-                return super()._get_engine()
+        sm = await sm_runner.start(Order)
+        await sm_runner.send(sm, "go")
+        assert set(sm.configuration_values) == {"outer", name}
+        assert getattr(sm, name).is_active
+        assert getattr(sm.outer, name).is_active
 
-        assert Order().asked
-
-    def test_add_event_on_a_chart_without_events(self):
-        class Calendar(StateChart):
-            a = State(initial=True)
-            b = State(final=True)
-            a.to(b)
-
-            def add_event(self, title):
-                return title
-
-        sm = Calendar()
-        assert sm.add_event("standup") == "standup"
-        assert sm.configuration_values == {"b"}
-
-    @pytest.mark.parametrize("inherited", [True, False])
-    def test_add_event_with_events_that_no_attribute_names(self, inherited):
-        def add_event(self, title): ...
-
+    async def test_event(self, sm_runner, name):
         a, z = State(initial=True), State(final=True)
-        a.to(z, event="go")
-        states = {"a": a, "z": z}
-        bases = (StateChart,)
-        if inherited:
-            bases, states = (StateMachineMetaclass("Base", bases, states),), {}
-        with pytest.raises(InvalidDefinition, match="The method 'add_event' of Order"):
-            StateMachineMetaclass("Order", bases, {**states, "add_event": add_event})
+        chart = StateMachineMetaclass("Order", (StateChart,), {"a": a, "z": z, name: a.to(z)})
+        sm = await sm_runner.start(chart)
+        result = getattr(sm, name)()
+        if isawaitable(result):
+            await result
+        assert set(sm.configuration_values) == {"z"}
 
-    def test_add_from_attributes_where_the_states_are_inherited(self):
-        base = build()
-        sm = StateMachineMetaclass("Order", (base,), {"add_from_attributes": lambda self: None})()
-        sm.send("go")
-        assert sm.configuration_values == {"z"}
+    async def test_nested_event(self, sm_runner, name):
+        class Order(StateChart):
+            class outer(State.Compound):
+                a = State(initial=True)
+                z = State(final=True)
+                locals()[name] = a.to(z)
 
-    def test_inherited_from_a_mixin(self):
-        class Mixin:
-            def _setup(self): ...
+        sm = await sm_runner.start(Order)
+        await sm_runner.send(sm, name)
+        assert set(sm.configuration_values) == {"outer", "z"}
 
-        with pytest.raises(InvalidDefinition, match="'_setup' of Order"):
-            build(bases=(Mixin, StateChart))
+    async def test_method(self, sm_runner, name):
+        def method(self, one, two="b"):
+            return one + two
 
-    def test_abstract_chart_fails_only_where_it_gets_states(self):
-        class Base(StateChart):
-            def _check(self): ...
+        class Base(StateChart): ...
 
-        with pytest.raises(InvalidDefinition, match="'_check' of Order"):
-            build(bases=(Base,))
+        setattr(Base, name, method)
+        for chart in (build(name, method), build(bases=(Base,))):
+            sm = await sm_runner.start(chart)
+            assert getattr(sm, name)("a") == "ab"
+
+    async def test_helper_of_a_nested_body(self, sm_runner, name):
+        class Order(StateChart):
+            catch_errors_as_events = False
+
+            class outer(State.Compound):
+                a = State(initial=True)
+                b = State(final=True)
+                go = a.to(b, on="call_helper")
+                locals()[name] = lambda self: "helper"
+
+                def call_helper(self):
+                    return getattr(self, name)()
+
+            z = State(final=True)
+            end = outer.to(z, on=name)
+
+        sm = await sm_runner.start(Order)
+        assert await sm_runner.send(sm, "go") == "helper"
+        assert await sm_runner.send(sm, "end") == "helper"
+
+
+class TestStepsCalledOnTheClass:
+    def test_add_state_and_add_event(self):
+        chart = build()
+        extra = State()
+        extra.to(chart.a, event="back")
+        chart.add_state("extra", extra)
+        assert chart.states["extra"] is extra
+        assert chart.extra is extra
+        assert chart.back.id == "back"
+        assert chart.add_event(Event(id="more")).id == "more"
+        assert isinstance(chart.more, Event)
+
+    def test_add_inherited_and_add_from_attributes(self):
+        class Empty(StateChart): ...
+
+        b, c = State(), State()
+        Empty.add_inherited((build(),))
+        Empty.add_from_attributes({"b": b, "c": c, "walk": b.to(c)})
+        assert [state.id for state in Empty.states] == ["a", "z", "b", "c"]
+        assert [event.id for event in Empty.events] == ["go", "walk"]
+
+
+class TestHelperOfANestedBodyNamedLikeTheLibrary:
+    """It keeps to its body, and the library attribute stays."""
+
+    @pytest.mark.parametrize(
+        "name", ["send", "raise_", "enabled_events", "add_listener", "is_terminated", "model"]
+    )
+    def test_warns(self, name):
+        with pytest.warns(NameClashWarning) as caught:
+
+            class Order(StateChart):
+                class outer(State.Compound):
+                    a = State(initial=True)
+                    locals()[name] = lambda self: "helper"
+
+        assert [str(w.message) for w in caught] == [
+            f"The function {name!r} in the body of 'outer' has the name of a library attribute, "
+            f"so Order gets no {name!r} shortcut. Only the states inside 'outer' find it by name."
+        ]
+        assert caught[0].filename == __file__
+        assert name not in vars(Order)
+
+    @pytest.mark.filterwarnings("error::statemachine.exceptions.NameClashWarning")
+    @pytest.mark.parametrize("name", ["listeners", "validate_trap_states"])
+    def test_name_that_no_machine_has_is_shared(self, name):
+        class Order(StateChart):
+            class outer(State.Compound):
+                a = State(initial=True)
+                locals()[name] = lambda self: "helper"
+
+        assert getattr(Order(), name)() == "helper"
+        assert Order().active_listeners == []
+
+
+def test_engine_hook_is_a_deliberate_override():
+    class Order(StateChart):
+        a = State(initial=True, final=True)
+
+        def _get_engine(self):
+            self.asked = True
+            return super()._get_engine()
+
+    assert Order().asked
 
 
 class TestOverwrittenAttribute:

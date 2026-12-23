@@ -162,6 +162,19 @@ class TestReservedName:
                 hall = State(final=True)
                 storm = __statechart__.to(hall)
 
+    @pytest.mark.filterwarnings("error")
+    @pytest.mark.parametrize("name", ["storm", "__statechart__"])
+    def test_no_warning_comes_first(self, name):
+        gate, hall = State(initial=True), State(final=True)
+        body = {
+            "gate": gate,
+            "hall": hall,
+            "model": gate.to(hall),
+            name: Event(gate.to(hall), id="__statechart__"),
+        }
+        with self.reserved:
+            type(StateChart)("Siege", (StateChart,), body)
+
     @pytest.mark.parametrize(
         ("event", "state"), [("__statechart__", "hall"), ("storm", "__statechart__")]
     )

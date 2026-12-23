@@ -35,11 +35,7 @@ def _determine_state_type(state: "State") -> StateType:
 
 
 def _may_be_callback(cls: type, name: str, owner: "State | None") -> bool:
-    """Whether a convention name can be bound to a callable for the callbacks of ``owner``.
-
-    A descriptor, such as a property, only has a value on an instance, so it is reported as
-    a possible callback.
-    """
+    """Whether a convention name can be bound to a callable for the callbacks of ``owner``."""
     if owner and owner._keeps_callback(name):
         return True
     attr = getattr_static(cls, name, None)
@@ -258,7 +254,6 @@ def extract(machine_or_class: "MachineRef") -> DiagramGraph:
     Returns:
         A DiagramGraph representing the machine's structure.
     """
-    from statemachine.factory import chart_root
     from statemachine.statemachine import StateChart
 
     if isinstance(machine_or_class, StateChart):
@@ -274,7 +269,7 @@ def extract(machine_or_class: "MachineRef") -> DiagramGraph:
     if isinstance(machine, StateChart) and hasattr(machine, "configuration_values"):
         active_values = set(machine.configuration_values)
 
-    declared_states = chart_root(machine if isinstance(machine, type) else type(machine)).states
+    declared_states = (machine if isinstance(machine, type) else type(machine)).states
     states: list[DiagramState] = []
     for state in declared_states:
         states.append(_extract_state(state, machine, getter, active_values))

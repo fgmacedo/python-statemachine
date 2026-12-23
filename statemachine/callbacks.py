@@ -166,11 +166,9 @@ class CallbackSpecList:
         ``self`` not defined.
 
         The implemented solution is to resolve the collision giving the func a reference method.
-        To update It's callback when the name is resolved on the
-        :func:`StateMachineMetaclass.add_from_attributes`.
+        To update It's callback when the name is resolved while the chart class is created.
         If the ``func`` is bounded It will be used directly, if not, it's ref will be replaced
-        by the given attr name and on `statemachine._setup()` the dynamic name will be resolved
-        properly.
+        by the given attr name, and the dynamic name is resolved when the machine is created.
 
         Args:
             func (callable): The decorated method to add on the transitions occurs.

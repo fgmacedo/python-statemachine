@@ -9,13 +9,11 @@ from weakref import ref
 from .callbacks import CallbackGroup
 from .callbacks import CallbackPriority
 from .callbacks import CallbackSpecList
-from .event import Event
-from .event import _expand_event_id
+from .class_body import ClassBody
+from .class_body import read_declarations
 from .exceptions import InvalidDefinition
-from .graph import iterate_states
 from .i18n import _
 from .invoke import normalize_invoke_callbacks
-from .library_names import LIBRARY_NAMES
 from .transition import Transition
 from .transition_list import TransitionList
 from .utils import humanize_id
@@ -59,133 +57,6 @@ class _FromState(_TransitionBuilder):
         return transitions
 
 
-def declared_states(key: str, value: Any) -> "Generator[State, None, None]":
-    """Yield the states a class body entry declares, setting each id as it is reached."""
-    # Lazy import to avoid circular dependency (states.py imports state.py)
-    from .states import States
-
-    if isinstance(value, States):
-        for state_id, state in value.items():
-            yield state._set_id(state_id)
-    elif isinstance(value, State):
-        yield value._set_id(key)
-
-
-def decorated_name(value: Any) -> "str | None":
-    """Return the unique name of a function added as a callback by decoration."""
-    attr_name = getattr(value, "attr_name", None)
-    return attr_name if isinstance(attr_name, str) else None
-
-
-def declared_events(
-    key: str, value: Any
-) -> "tuple[list[Event], Transition | TransitionList | None]":
-    """Return the events a class body entry declares and the transitions they trigger."""
-    if isinstance(value, Event):
-        event_ids = [value.id] if value._has_real_id else _expand_event_id(key)
-        events = [
-            Event(id=event_id, name=value.name, delay=value.delay, internal=value.internal)
-            for event_id in event_ids
-        ]
-        return events, value._transitions
-    if decorated_name(value) and value.is_event:
-        value = value._transitions
-    if isinstance(value, (Transition, TransitionList)):
-        return [Event(id=event_id) for event_id in _expand_event_id(key)], value
-    return [], None
-
-
-class ClassBody(dict):
-    """Class namespace that remembers each value replaced by a second binding of its name."""
-
-    def __init__(self, owner: str, nested: bool = False) -> None:
-        super().__init__()
-        self.owner = owner
-        self.nested = nested
-        self.replaced: list[tuple[str, Any, Any]] = []
-        """``(name, old value, new value)`` in binding order."""
-
-    def __setitem__(self, key: str, value: Any) -> None:
-        if key in self and self[key] is not value:
-            self.replaced.append((key, self[key], value))
-        super().__setitem__(key, value)
-
-
-def _states_in(value: Any) -> "list[State]":
-    from .states import States
-
-    if isinstance(value, States):
-        return list(value)
-    return [value] if isinstance(value, State) else []
-
-
-def _kind_of(key: str, value: Any) -> str:
-    if _states_in(value):
-        return "a state"
-    if declared_events(key, value)[0]:
-        return "an event"
-    if callable(value):
-        return "a function"
-    return "another value"
-
-
-def _needs_event(transition: Transition) -> bool:
-    return transition.is_eventless and not transition.initial and not transition.source.is_history
-
-
-def declared_transitions(body: "dict[str, Any]") -> "list[Transition]":
-    """Return the transitions of a class body: from its states, or assigned to its names."""
-    found = TransitionList()
-    states = [state for value in body.values() for state in _states_in(value)]
-    for state in iterate_states(states):
-        found.add_transitions(state.transitions)
-    for key, value in list(body.items()):
-        found.add_transitions(declared_events(key, value)[1] or ())
-    return found.transitions
-
-
-def check_rebound_names(body: ClassBody) -> None:
-    """Reject a state or event replaced in its class body while its transitions still need it.
-
-    Must run when the whole chart is read: a replaced value may have another name in this body
-    or in an outer one.
-    """
-    used_as_target = {
-        id(target) for transition in declared_transitions(body) for target in transition.targets
-    }
-    for key, old, new in body.replaced:
-        # A nested body never gives an event to a single transition taken out of its list.
-        if body.nested and isinstance(old, Transition):
-            continue
-        transitions = TransitionList().add_transitions(declared_events(key, old)[1] or ())
-        # A state that some class body kept has an id.
-        lost_state = any(
-            state.transitions or id(state) in used_as_target
-            for state in iterate_states(s for s in _states_in(old) if not s.id)
-        )
-        if not lost_state and not any(_needs_event(transition) for transition in transitions):
-            continue
-
-        old_kind, new_kind = _kind_of(key, old), _kind_of(key, new)
-        if (old_kind, new_kind) == ("an event", "a function"):
-            hint = _(
-                "To run the function when the event fires, decorate it with the transition "
-                "(@source.to(target)) or name it on_{}."
-            ).format(key)
-        elif old_kind == new_kind == "an event":
-            hint = _(
-                "To trigger all the transitions with one event, combine them with '|'. "
-                "To leave them without an event, do not assign them to a name."
-            )
-        else:
-            hint = _("Give each one its own name.")
-        raise InvalidDefinition(
-            _("'{}' is bound twice in the body of {}: first to {}, then to {}. {}").format(
-                key, body.owner, old_kind, new_kind, hint
-            )
-        )
-
-
 class NestedStateFactory(type):
     @classmethod
     def __prepare__(  # type: ignore[override]
@@ -210,33 +81,29 @@ class NestedStateFactory(type):
         states: list[State] = []
         history: list[HistoryState] = []
         callbacks = {}
-        for key, value in attrs.items():
-            for state in declared_states(key, value):
+        for declared in read_declarations(attrs.items()):
+            for state_id, state in declared.states.items():
+                state._set_id(state_id)
                 if isinstance(state, HistoryState):
                     history.append(state)
                 else:
                     states.append(state)
 
-            events, transitions = declared_events(key, value)
             # A single transition, taken out of its list, stays eventless in a nested body.
-            if transitions is not None and not isinstance(value, Transition):
-                for event in events:
-                    transitions.add_event(event)
+            if not isinstance(declared.value, Transition):
+                for event in declared.events:
+                    declared.transitions.add_event(event)
 
-            attr_name = decorated_name(value)
-            if attr_name:
-                callbacks[attr_name] = value
-            elif callable(value) and not events:
-                callbacks[key] = value
+            if declared.callback_name:
+                callbacks[declared.callback_name] = declared.value
+            elif callable(declared.value) and not declared.events:
+                callbacks[declared.name] = declared.value
 
-        return State(
-            name=name,
-            states=states,
-            history=history,
-            _callbacks=callbacks,
-            _body=attrs,
-            **inherited_kwargs,
+        state = State(
+            name=name, states=states, history=history, _callbacks=callbacks, **inherited_kwargs
         )
+        state._unchecked_body = attrs if isinstance(attrs, ClassBody) else None
+        return state
 
     @classmethod
     def to(cls, *args: "State | NestedStateFactory", **kwargs) -> "_ToState":  # pragma: no cover
@@ -348,8 +215,11 @@ class State:
     class Parallel(metaclass=NestedStateFactory, parallel=True):
         "Uses the class namespace to build a :ref:`State` instance of a parallel state"
 
-    _may_replace_library = True
-    """False when the id came as data, or names a library attribute that a state cannot replace."""
+    _id_is_data = False
+    """Whether the id came as data instead of being written in a class body."""
+
+    _is_registered = False
+    """Whether some chart has the state."""
 
     def __init__(
         self,
@@ -365,7 +235,6 @@ class State:
         invoke: Any = None,
         donedata: Any = None,
         _callbacks: Any = None,
-        _body: "dict[str, Any] | None" = None,
     ):
         self.name = name
         self.value = value
@@ -381,8 +250,8 @@ class State:
         """Callables declared in the state's body, until the chart class takes them."""
         self._scoped_callbacks: dict[str, Any] = {}
         """Callables of the state's body that only the states inside it find by name."""
-        self._unchecked_body = _body if isinstance(_body, ClassBody) and _body.replaced else None
-        """Class body with rebound names, until the chart that has the state checks them."""
+        self._unchecked_body: ClassBody | None = None
+        """Class body of the state, until the chart that has the state checks its names."""
         self.parent: "State | None" = None
         self.transitions = TransitionList()
         self._specs = CallbackSpecList()
@@ -427,7 +296,7 @@ class State:
     def __hash__(self):
         return self._hash
 
-    def _setup(self):
+    def _add_convention_callbacks(self):
         self.enter.add("on_enter_state", priority=CallbackPriority.GENERIC, is_convention=True)
         self.enter.add(f"on_enter_{self.id}", priority=CallbackPriority.NAMING, is_convention=True)
         self.exit.add("on_exit_state", priority=CallbackPriority.GENERIC, is_convention=True)
@@ -465,11 +334,6 @@ class State:
         self._hash = hash((str(self.name), self._id))
 
         return self
-
-    @property
-    def _has_shortcut(self) -> bool:
-        """Whether the machine exposes the state as the attribute named by its id."""
-        return self._may_replace_library or self._id not in LIBRARY_NAMES
 
     @property
     def to(self) -> _ToState:

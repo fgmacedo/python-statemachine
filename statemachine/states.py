@@ -172,5 +172,5 @@ class States:
             }
         )
         for state in states:
-            state._may_replace_library = False
+            state._id_is_data = True
         return states

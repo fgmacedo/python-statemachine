@@ -98,7 +98,7 @@ def _parse_history(
 
         state_definition = cast(HistoryKwargs, state_definition)
         states_instances[state_id] = HistoryState(**state_definition)
-        states_instances[state_id]._may_replace_library = False
+        states_instances[state_id]._id_is_data = True
 
     return (states_instances, events_definitions)
 
@@ -141,7 +141,7 @@ def _parse_states(
             )
 
         state = State(**cast(BaseStateKwargs, state_definition))._set_id(state_id)
-        state._may_replace_library = False
+        state._id_is_data = True
         level[state_id] = states_instances[state_id] = state
         events_definitions.append((state, transition_defs))
 

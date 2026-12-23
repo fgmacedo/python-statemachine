@@ -1,0 +1,167 @@
+"""Reading of class bodies, the same for a chart and for a compound state."""
+
+from collections.abc import Iterable
+from typing import TYPE_CHECKING
+from typing import Any
+from typing import NamedTuple
+
+from .event import Event
+from .event import _expand_event_id
+from .exceptions import InvalidDefinition
+from .graph import iterate_states
+from .i18n import _
+from .transition import Transition
+from .transition_list import TransitionList
+
+if TYPE_CHECKING:
+    from .state import State
+
+
+class ClassBody(dict):
+    """Class namespace that remembers each value replaced by a second binding of its name."""
+
+    def __init__(self, owner: str, nested: bool = False) -> None:
+        super().__init__()
+        self.owner = owner
+        self.nested = nested
+        self.replaced: list[tuple[str, Any, Any]] = []
+        """``(name, old value, new value)`` in binding order."""
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        if key in self and self[key] is not value:
+            self.replaced.append((key, self[key], value))
+        super().__setitem__(key, value)
+
+
+class Declaration(NamedTuple):
+    """What one entry of a class body declares."""
+
+    name: str
+    value: Any
+    states: "dict[str, State]"
+    """By the id each one takes, which is set when the state is added to its owner."""
+    events: list[Event]
+    transitions: TransitionList
+    """The transitions that the events trigger."""
+    callback_name: "str | None"
+    """Unique name of a function that was added as a callback by decoration."""
+
+
+def read_declarations(entries: "Iterable[tuple[str, Any]]") -> list[Declaration]:
+    # Lazy imports to avoid circular dependency (state.py and states.py import this module)
+    from .state import State
+    from .states import States
+
+    declarations = []
+    for name, value in entries:
+        states: dict[str, State] = {}
+        if isinstance(value, States):
+            states = dict(value.items())
+        elif isinstance(value, State):
+            states = {name: value}
+
+        callback_name = getattr(value, "attr_name", None)
+        if not isinstance(callback_name, str):
+            callback_name = None
+        events, transitions = _read_events(name, value, bool(callback_name))
+        declarations.append(
+            Declaration(name, value, states, events, transitions, callback_name or None)
+        )
+    return declarations
+
+
+def _read_events(name: str, value: Any, is_callback: bool) -> "tuple[list[Event], TransitionList]":
+    events: list[Event] = []
+    transitions: Any = None
+    if isinstance(value, Event):
+        transitions = value._transitions
+        events = [
+            Event(id=event_id, name=value.name, delay=value.delay, internal=value.internal)
+            for event_id in ([value.id] if value._has_real_id else _expand_event_id(name))
+        ]
+    else:
+        if is_callback and value.is_event:
+            value = value._transitions
+        if isinstance(value, (Transition, TransitionList)):
+            transitions = value
+            events = [Event(id=event_id) for event_id in _expand_event_id(name)]
+    if not isinstance(transitions, TransitionList):
+        transitions = TransitionList([transitions] if transitions else None)
+    return events, transitions
+
+
+def declared_transitions(declarations: "Iterable[Declaration]") -> "list[Transition]":
+    """Return the transitions of a class body: from its states, or assigned to its names."""
+    found: list[Transition] = []
+    for declaration in declarations:
+        for state in iterate_states(declaration.states.values()):
+            found.extend(state.transitions)
+        found.extend(declaration.transitions)
+    return found
+
+
+def _kind_of(declaration: Declaration) -> str:
+    if declaration.states:
+        return "a state"
+    if declaration.events:
+        return "an event"
+    if callable(declaration.value):
+        return "a function"
+    return "another value"
+
+
+def _needs_event(transition: Transition) -> bool:
+    return transition.is_eventless and not transition.initial and not transition.source.is_history
+
+
+def check_rebound_names(body: ClassBody) -> None:
+    """Reject a state or event replaced in its class body while its transitions still need it.
+
+    Must run when the whole chart is read: a replaced value may have another name in this body
+    or in an outer one.
+    """
+    if not body.replaced:
+        return
+    used_as_target = {
+        id(target)
+        for transition in declared_transitions(read_declarations(body.items()))
+        for target in transition.targets
+    }
+    for key, *values in body.replaced:
+        old, new = read_declarations((key, value) for value in values)
+        # A nested body never gives an event to a single transition taken out of its list.
+        if body.nested and isinstance(old.value, Transition):
+            continue
+        # A state that some class body kept has an id.
+        lost_state = any(
+            state.transitions or id(state) in used_as_target
+            for state in iterate_states(s for s in old.states.values() if not s.id)
+        )
+        if not lost_state and not any(map(_needs_event, old.transitions)):
+            continue
+
+        old_kind, new_kind = _kind_of(old), _kind_of(new)
+        hint = _("Give each one its own name.")
+        if old_kind == "an event":
+            if new.callback_name and not new.events:
+                hint = _("The decorator already adds the function to the transition: rename it.")
+            elif new_kind == "a function":
+                hint = _(
+                    "To run the function when the event fires, decorate it with the transition "
+                    "(@source.to(target)) or name it on_{}."
+                ).format(key)
+            elif new_kind == "an event":
+                hint = _(
+                    "To trigger all the transitions with one event, combine them with '|'. "
+                    "To leave them without an event, do not assign them to a name."
+                )
+            elif new_kind == "another value":
+                hint = _(
+                    "To leave the transition without an event, do not assign it to a name: "
+                    "write only source.to(target)."
+                )
+        raise InvalidDefinition(
+            _("'{}' is bound twice in the body of {}: first to {}, then to {}. {}").format(
+                key, body.owner, old_kind, new_kind, hint
+            )
+        )

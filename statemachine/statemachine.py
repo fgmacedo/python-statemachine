@@ -21,7 +21,6 @@ from .engines.async_ import AsyncEngine
 from .engines.sync import SyncEngine
 from .event import BoundEvent
 from .event import _declared_event
-from .event import _library_send
 from .event_data import TriggerData
 from .exceptions import InvalidDefinition
 from .exceptions import InvalidStateValue
@@ -32,6 +31,7 @@ from .graph import iterate_states
 from .graph import iterate_states_and_transitions
 from .i18n import _
 from .library_names import LIBRARY_NAMES
+from .library_names import library_send
 from .model import Model
 from .signature import SignatureAdapter
 from .state import InstanceState
@@ -175,6 +175,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     _abstract: bool
     _events: "dict[str, Event]"
     _protected_attrs: set
+    _state_shortcuts: set[str]
     _specs: CallbackSpecList
     _class_listeners: list[Any]
 
@@ -246,10 +247,11 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         """Create InstanceState entries and return a new Configuration."""
         instance_states: dict[Any, Any] = {}
         events = type(self)._events
+        shortcuts = type(self)._state_shortcuts
         for state in self.states_map.values():
             ist = InstanceState(state, self, instance_states)
             instance_states[state.value] = ist
-            if state.id not in events and state._has_shortcut:
+            if state.id not in events and state.id in shortcuts:
                 vars(self)[state.id] = ist
         vars(self)["states"] = States(
             {id: instance_states[state.value] for id, state in type(self).states.items()}
@@ -282,7 +284,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         if (
             not name.startswith("_")
             and name in self.__class__.states_map
-            and (name not in LIBRARY_NAMES or isinstance(vars(self).get(name), InstanceState))
+            and (name in type(self)._state_shortcuts or name not in LIBRARY_NAMES)
         ):
             raise StateMachineError(
                 _("State overriding is not allowed. Trying to add '{}' to {}").format(value, name)
@@ -579,7 +581,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
             See: :ref:`triggering-events`.
         """
-        return _library_send(self)(
+        return library_send(self)(
             event, *args, delay=delay, send_id=send_id, internal=True, **kwargs
         )
 

@@ -217,6 +217,59 @@ class TestUnregisteredTarget:
 
         assert "back" in [event.id for event in Trip.events]
 
+    async def test_compound_shared_by_two_charts(self, sm_runner):
+        class P(State.Compound):
+            idle = State(initial=True)
+
+        class D(StateChart):
+            p = P
+            q = State(final=True)
+            leave = P.to(q)
+
+        class C(StateChart):
+            p = P
+            r = State(final=True)
+            finish = P.to(r)
+
+        sm = await sm_runner.start(C)
+        await sm_runner.send(sm, "finish")
+        assert sm.configuration_values == {"r"}
+
+        sm = await sm_runner.start(D)
+        await sm_runner.send(sm, "leave")
+        assert sm.configuration_values == {"q"}
+
+    def test_history_state_of_another_chart(self):
+        class P(State.Compound):
+            idle = State(initial=True)
+
+        class D(StateChart):
+            p = P
+
+            class other(State.Compound):
+                home = State(initial=True)
+                last = HistoryState()
+
+            leave = P.to(other.last)
+            back = other.to(P)
+
+        class C(StateChart):
+            p = P
+            r = State(final=True)
+            finish = P.to(r)
+
+        assert [state.id for state in C.states] == ["p", "r"]
+
+    def test_shared_compound_does_not_hide_a_target_that_no_chart_has(self):
+        class P(State.Compound):
+            idle = State(initial=True)
+
+        P.to(State("Nowhere"), event="lost")
+        with pytest.raises(InvalidDefinition, match="to Nowhere is not a state of 'C'"):
+
+            class C(StateChart):
+                p = P
+
     def test_sibling_subclass_adds_transitions_to_a_shared_state(self):
         class Base(StateChart):
             a = State(initial=True)
@@ -258,7 +311,29 @@ STATE_ATTRIBUTES = [
 
 
 @pytest.mark.timeout(5)
+@pytest.mark.filterwarnings("error::statemachine.exceptions.NameClashWarning")
+class TestChildWithoutShortcutForAnotherReason:
+    def test_children_named_before_their_compound_takes_them(self):
+        class Trip(StateChart):
+            x = State(initial=True)
+            y = State(final=True)
+            go = x.to(y)
+            p = State(states=[x, y], initial=True)
+
+        assert Trip.states["x"].parent is Trip.p
+
+    def test_child_with_a_second_name(self):
+        class Trip(StateChart):
+            class shire(State.Compound):
+                bag_end = State(initial=True)
+
+            home = shire.bag_end
+
+        assert Trip.shire.bag_end is Trip.home
+
+
 class TestChildNamedLikeAStateAttribute:
+    @pytest.mark.filterwarnings("ignore::statemachine.exceptions.NameClashWarning")
     @pytest.mark.parametrize("child_id", STATE_ATTRIBUTES)
     async def test_works_by_id_without_a_shortcut(self, sm_runner, child_id):
         with pytest.warns(

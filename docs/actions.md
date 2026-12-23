@@ -728,7 +728,8 @@ overridden, and it applies to the states of the base chart too.
 
 A nested body never replaces an attribute of `StateChart`, or a state or event of the chart. A
 helper named `send` in a nested body can be used by name in that body, and `sm.send()` still
-sends events.
+sends events. The class definition warns about a helper named like an attribute of `StateChart`,
+see {ref}`library-names`.
 
 
 (preparing-events)=

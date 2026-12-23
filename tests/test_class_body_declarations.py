@@ -3,9 +3,8 @@
 from unittest.mock import Mock
 
 import pytest
+from statemachine.class_body import read_declarations
 from statemachine.exceptions import InvalidDefinition
-from statemachine.state import declared_events
-from statemachine.state import declared_states
 from statemachine.states import States
 from statemachine.transition_list import TransitionList
 
@@ -16,24 +15,28 @@ from statemachine import StateChart
 from statemachine import StateMachine
 
 
+def declared(name, value):
+    (declaration,) = read_declarations([(name, value)])
+    return declaration
+
+
 class TestDeclaredStates:
     def test_state_takes_the_attribute_name(self):
         shire = State()
-        assert list(declared_states("shire", shire)) == [shire]
-        assert shire.id == "shire"
+        assert declared("shire", shire).states == {"shire": shire}
+        assert shire.id == ""
 
     def test_history_state(self):
         last = HistoryState()
-        assert list(declared_states("last", last)) == [last]
-        assert last.id == "last"
+        assert declared("last", last).states == {"last": last}
 
     def test_states_collection_keeps_its_own_names(self):
         places = States({"shire": State(), "bree": State()})
-        assert [state.id for state in declared_states("places", places)] == ["shire", "bree"]
+        assert list(declared("places", places).states) == ["shire", "bree"]
 
     @pytest.mark.parametrize("value", [None, 42, "shire", len])
     def test_other_values_declare_no_state(self, value):
-        assert list(declared_states("key", value)) == []
+        assert declared("key", value).states == {}
 
 
 class TestDeclaredEvents:
@@ -42,50 +45,60 @@ class TestDeclaredEvents:
         return State("Shire").to(State("Bree"))
 
     def test_transition_list(self, transitions):
-        assert declared_events("leave", transitions) == (["leave"], transitions)
+        leave = declared("leave", transitions)
+        assert leave.events == ["leave"]
+        assert leave.transitions is transitions
 
     def test_single_transition(self, transitions):
-        assert declared_events("leave", transitions[0]) == (["leave"], transitions[0])
+        leave = declared("leave", transitions[0])
+        assert leave.events == ["leave"]
+        assert list(leave.transitions) == [transitions[0]]
 
     def test_prefixed_name_also_declares_the_dotted_id(self, transitions):
-        events, _ = declared_events("done_state_quest", transitions)
+        events = declared("done_state_quest", transitions).events
         assert events == ["done_state_quest", "done.state.quest"]
 
     def test_event_keeps_its_metadata(self, transitions):
-        value = Event(transitions, name="Leave home", delay=10)
-        (event,), declared = declared_events("leave", value)
+        leave = declared("leave", Event(transitions, name="Leave home", delay=10))
+        (event,) = leave.events
         assert (event.id, event.name, event.delay, event.internal) == (
             "leave",
             "Leave home",
             10,
             False,
         )
-        assert declared is transitions
+        assert leave.transitions is transitions
 
     def test_explicit_event_id_wins_over_the_attribute_name(self, transitions):
-        events, _ = declared_events("leave", Event(transitions, id="home.leave"))
-        assert events == ["home.leave"]
+        assert declared("leave", Event(transitions, id="home.leave")).events == ["home.leave"]
 
     def test_event_without_transitions(self):
-        assert declared_events("knock", Event()) == (["knock"], None)
+        knock = declared("knock", Event())
+        assert knock.events == ["knock"]
+        assert list(knock.transitions) == []
 
     def test_decorated_function(self, transitions):
         @transitions
         def leave(self): ...
 
-        events, declared = declared_events("leave", leave)
-        assert events == ["leave"]
-        assert list(declared) == list(transitions)
+        declaration = declared("leave", leave)
+        assert declaration.events == ["leave"]
+        assert list(declaration.transitions) == list(transitions)
+        assert declaration.callback_name == "_leave_"
 
     def test_callback_added_to_a_group_declares_no_event(self, transitions):
         @transitions.on
         def pack(self): ...
 
-        assert declared_events("pack", pack) == ([], None)
+        declaration = declared("pack", pack)
+        assert declaration.events == []
+        assert list(declaration.transitions) == []
 
     @pytest.mark.parametrize("value", [None, 42, "leave", len, State()])
     def test_other_values_declare_no_event(self, value):
-        assert declared_events("key", value) == ([], None)
+        declaration = declared("key", value)
+        assert declaration.events == []
+        assert list(declaration.transitions) == []
 
 
 class Flagged:

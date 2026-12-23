@@ -21,13 +21,6 @@ def _then_function(ns, a, z):
     ns["go"] = go
 
 
-def _then_callback(ns, a, z):
-    def go(self): ...
-
-    ns["go"] = a.to(z)
-    ns["go"] = ns["go"].on(go)
-
-
 def _event_object_then_function(ns, a, z):
     def go(self): ...
 
@@ -53,7 +46,6 @@ class TestReboundEvent:
         "bind",
         [
             _then_function,
-            _then_callback,
             _event_object_then_function,
             _single_transition_then_function,
         ],
@@ -67,6 +59,23 @@ class TestReboundEvent:
                 bind(locals(), a, z)
 
         assert str(exc_info.value) == f"'go' is bound twice in the body of Job: {FUNCTION_HINT}"
+
+    @pytest.mark.parametrize("group", ["cond", "unless", "validators", "before", "on", "after"])
+    def test_event_then_function_added_to_it_as_a_callback(self, group):
+        with pytest.raises(InvalidDefinition) as exc_info:
+
+            class Job(StateChart):
+                a = State(initial=True)
+                z = State(final=True)
+                go = a.to(z)
+
+                @getattr(go, group)
+                def go(self): ...
+
+        assert str(exc_info.value) == (
+            "'go' is bound twice in the body of Job: first to an event, then to a function. "
+            "The decorator already adds the function to the transition: rename it."
+        )
 
     @pytest.mark.parametrize("body", [State.Compound, State.Parallel])
     def test_in_a_nested_body(self, body):
@@ -106,14 +115,31 @@ class TestReboundEvent:
                 @b.to(z)
                 def go(self): ...  # noqa: F811
 
-    def test_event_then_plain_value(self):
-        with pytest.raises(InvalidDefinition, match="then to another value. Give each one"):
+    @pytest.mark.parametrize("value", [None, 1])
+    def test_event_then_plain_value(self, value):
+        with pytest.raises(InvalidDefinition) as exc_info:
+
+            class Job(StateChart):
+                ok = True
+                a = State(initial=True)
+                z = State(final=True)
+                auto = a.to(z, cond="ok")
+                auto = value
+
+        assert str(exc_info.value) == (
+            "'auto' is bound twice in the body of Job: first to an event, then to another value. "
+            "To leave the transition without an event, do not assign it to a name: write only "
+            "source.to(target)."
+        )
+
+    def test_event_then_state(self):
+        with pytest.raises(InvalidDefinition, match="to an event, then to a state. Give each one"):
 
             class Job(StateChart):
                 a = State(initial=True)
                 z = State(final=True)
                 go = a.to(z)
-                go = 1
+                go = State()
 
 
 class TestReboundState:
