@@ -136,8 +136,8 @@ Any other name is free, private ones included:
 A method with the name of a `StateChart` attribute overrides it, as in any Python class.
 
 A method declared in a nested body is shared with the whole chart, unless another body, a state,
-an event or the library has the name. Python's own names, such as `__str__`, have no effect in a
-nested body. A helper named `send` is then found by name only from the states of its
+an event or the library has the name. A method with a `__dunder__` name, the
+form that Python reserves, has no effect in a nested body. A helper named `send` is then found by name only from the states of its
 body, and `sm.send()` still sends events. See {ref}`nested-callback-names`.
 
 

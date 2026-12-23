@@ -19,8 +19,8 @@ if TYPE_CHECKING:
 
 
 def is_dunder(name: str) -> bool:
-    """Whether Python reserves ``name``: what a class body holds under it is never a callback."""
-    return name.startswith("__") and name.endswith("__")
+    """Whether Python reserves ``name``: a nested body never shares a function under it."""
+    return len(name) > 4 and name.startswith("__") and name.endswith("__")
 
 
 class ClassBody(dict):

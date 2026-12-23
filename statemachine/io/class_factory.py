@@ -226,6 +226,6 @@ def create_machine_class_from_definition(
     body.update(
         (key, value)
         for key, value in definition.items()
-        if key in LIBRARY_NAMES or key not in {*top_level_states, *events}
+        if key in LIBRARY_NAMES or not (key in top_level_states or key in events)
     )
     return StateMachineMetaclass(name, (StateChart,), body)  # type: ignore[return-value]

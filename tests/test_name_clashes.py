@@ -194,6 +194,19 @@ def test_dunders_of_a_nested_body_are_not_callbacks():
     assert Order().configuration_values == {"outer", "a"}
 
 
+def test_underscores_alone_are_not_a_dunder():
+    class Order(StateChart):
+        class outer(State.Compound):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b, on="___")
+
+            def ___(self):
+                return "called"
+
+    assert Order().send("go") == "called"
+
+
 def test_engine_hook_is_a_deliberate_override():
     class Order(StateChart):
         a = State(initial=True, final=True)

@@ -182,19 +182,19 @@ def _warn_state_names(
 
 
 def _warn_event_names(
-    chart: "StateMachineMetaclass", declarations: "Sequence[Declaration]", bases: tuple[type]
+    chart: "StateMachineMetaclass", declarations: "Sequence[Declaration]"
 ) -> None:
-    ids = {
-        name: name
-        for name in chart._events
-        if name in LIBRARY_NAMES and not any(name in getattr(b, "_events", ()) for b in bases)
-    }
+    ids: dict[str, str] = {}
+    if not LIBRARY_NAMES.isdisjoint(chart._events):
+        for transition in declared_transitions(declarations):
+            ids.update((event.id, event.id) for event in transition.events)
     for declared in declarations:
         for event in declared.events:
-            for name in {declared.name, event.id} & LIBRARY_NAMES:
-                ids[name] = event.id
+            ids[declared.name] = ids[event.id] = event.id
     send_is_an_event = isinstance(getattr_static(chart, "send", None), Event)
     for name, event_id in ids.items():
+        if name not in LIBRARY_NAMES:
+            continue
         subject = _("Event {!r} of {}").format(name, chart.__name__)
         if isinstance(getattr_static(chart, name, None), Event):
             warn_clash(replaced_message(subject, name))
@@ -592,7 +592,8 @@ class StateMachineMetaclass(type):
         }
         body = {k: v for k, v in attrs.items() if k not in kept}
         # `type.__new__` takes the module from the calling frame, which would be this one.
-        body.setdefault("__module__", sys._getframe(1).f_globals.get("__name__", "builtins"))
+        caller = sys._getframe(1).f_globals.get("__name__")
+        body.setdefault("__module__", caller or bases[0].__module__)
         return super().__new__(mcs, name, bases, body, **kwargs)
 
     def __init__(cls, name: str, bases: tuple[type], attrs: dict[str, Any]) -> None:
@@ -633,8 +634,8 @@ class StateMachineMetaclass(type):
         cls.__statechart__ = root
         _check_rebound_names(cls, attrs)
         _warn_state_names(cls, declarations)
+        _warn_event_names(cls, declarations)
         if not data:
-            _warn_event_names(cls, declarations, bases)
             _warn_discarded_attributes(cls, declarations)
 
         if not cls.states:

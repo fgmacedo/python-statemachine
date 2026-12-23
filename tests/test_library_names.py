@@ -428,6 +428,22 @@ class TestInheritance:
         sm.send("name")
         assert sm.configuration_values == {"id"}
 
+    @pytest.mark.parametrize(
+        ("name", "outcome"),
+        [("name", "replaces the library"), ("model", "gets no 'model' shortcut")],
+    )
+    def test_transition_of_the_body_names_an_event_of_a_document_chart(self, name, outcome):
+        document = create_machine_class_from_definition(
+            "Document",
+            states={"a": {"initial": True, "on": {name: [{"target": "b"}]}}, "b": {}},
+            validate_trap_states=False,
+        )
+        c = State(final=True)
+        document.states_map["b"].to(d := State())
+        d.to(c, event=name)
+        with pytest.warns(NameClashWarning, match=f"Event '{name}' of Order .*{outcome}"):
+            type(document)("Order", (document,), {"c": c, "d": d})
+
     @pytest.mark.parametrize("name", ["raise_", "send", "is_terminated", "name"])
     def test_body_redeclares_an_event_of_a_document_chart(self, name):
         document = create_machine_class_from_definition(

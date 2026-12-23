@@ -58,6 +58,23 @@ class TestModule:
         assert type(order.statemachine) is chart
 
 
+def test_module_of_a_sub_metaclass_with_its_own_new():
+    scope = {"StateMachineMetaclass": StateMachineMetaclass, "__name__": "metaclasses"}
+    exec(
+        "class Meta(StateMachineMetaclass):\n"
+        "    def __new__(mcs, name, bases, attrs):\n"
+        "        return super().__new__(mcs, name, bases, attrs)\n",
+        scope,
+    )
+    assert scope["Meta"]("Order", (Base,), {}).__module__ == "metaclasses"
+
+
+def test_module_is_inherited_when_the_caller_has_no_name():
+    scope = {"Base": Base}
+    exec("Order = type('Order', (Base,), {})", scope)
+    assert scope["Order"].__module__ == __name__
+
+
 def test_new_class_has_the_module_that_python_gives_it():
     assert ByNewClass.__module__ == types.new_class("Plain", (object,)).__module__
 
