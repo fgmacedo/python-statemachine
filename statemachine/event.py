@@ -163,8 +163,11 @@ class Event(AddCallbacksMixin, str):
         """
         if instance is None:
             return self
+        return self._bind(instance)
+
+    def _bind(self, sm: "StateChart") -> "BoundEvent":
         return BoundEvent(
-            id=self.id, name=self.name, delay=self.delay, internal=self.internal, _sm=instance
+            id=self.id, name=self.name, delay=self.delay, internal=self.internal, _sm=sm
         )
 
     def put(self, *args, send_id: "str | None" = None, **kwargs):
@@ -243,3 +246,13 @@ class Event(AddCallbacksMixin, str):
 
 class BoundEvent(Event):
     pass
+
+
+def _declared_event(sm: "StateChart", event_id: str) -> Any:
+    """Return the event registered under this id on the class of ``sm``, bound to ``sm``.
+
+    A state shared with a subclass can have an event that only the subclass declares. The
+    attribute lookup answers for it, so its ``AttributeError`` is the one callers get.
+    """
+    event = type(sm)._events.get(event_id)
+    return event._bind(sm) if event is not None else getattr(sm, event_id)

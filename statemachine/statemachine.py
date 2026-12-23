@@ -20,6 +20,7 @@ from .dispatcher import Listeners
 from .engines.async_ import AsyncEngine
 from .engines.sync import SyncEngine
 from .event import BoundEvent
+from .event import _declared_event
 from .event_data import TriggerData
 from .exceptions import InvalidDefinition
 from .exceptions import InvalidStateValue
@@ -132,7 +133,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     """List of top-level :ref:`State` objects marked as ``final``."""
 
     _abstract: bool
-    _events: "dict[Event, None]"
+    _events: "dict[str, Event]"
     _protected_attrs: set
     _specs: CallbackSpecList
     _class_listeners: list[Any]
@@ -204,7 +205,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     def _build_configuration(self) -> Configuration:
         """Create InstanceState entries and return a new Configuration."""
         instance_states: dict[Any, Any] = {}
-        events = self.__class__._events
+        events = type(self)._events
         for state in self.states_map.values():
             ist = InstanceState(state, self, instance_states)
             instance_states[state.value] = ist
@@ -289,8 +290,8 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     def bind_events_to(self, *targets):
         """Bind the state machine events to the target objects."""
 
-        for event in self.events:
-            trigger = getattr(self, event)
+        for event in type(self)._events.values():
+            trigger = event._bind(self)
             for target in targets:
                 if hasattr(target, event):
                     warnings.warn(
@@ -426,13 +427,13 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     @property
     def events(self) -> "list[Event]":
         """List of all :ref:`Event` instances declared on this state machine."""
-        return [getattr(self, event) for event in self.__class__._events]
+        return [event._bind(self) for event in type(self)._events.values()]
 
     @property
     def allowed_events(self) -> "list[Event]":
         """List of the current allowed events."""
         return [
-            getattr(self, event)
+            _declared_event(self, event)
             for state in self.configuration
             for event in state.transitions.unique_events
         ]
@@ -486,7 +487,8 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
             See: :ref:`triggering events`.
         """
-        know_event = getattr(self, event, None)
+        # The hash of a string enum member is not the hash of its value.
+        know_event = type(self)._events.get(str.__str__(event))
         event_name = know_event.name if know_event else event
         if delay is None:
             delay = cast(float, know_event.delay if know_event else 0)

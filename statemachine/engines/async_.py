@@ -4,6 +4,7 @@ from itertools import chain
 from time import monotonic
 from typing import TYPE_CHECKING
 
+from ..event import _declared_event
 from ..event_data import EventData
 from ..event_data import TriggerData
 from ..exceptions import InvalidDefinition
@@ -562,12 +563,13 @@ class AsyncEngine(BaseEngine):
                 for event in transition.events:
                     if event in enabled:
                         continue
+                    bound_event = _declared_event(sm, event)
                     extended_kwargs = kwargs.copy()
                     extended_kwargs.update(
                         {
                             "machine": sm,
                             "model": sm.model,
-                            "event": getattr(sm, event),
+                            "event": bound_event,
                             "source": transition.source,
                             "target": transition.target,
                             "state": state,
@@ -578,7 +580,7 @@ class AsyncEngine(BaseEngine):
                         if await sm._callbacks.async_all(
                             transition.cond.key, *args, **extended_kwargs
                         ):
-                            enabled[event] = getattr(sm, event)
+                            enabled[event] = bound_event
                     except Exception:
-                        enabled[event] = getattr(sm, event)
+                        enabled[event] = bound_event
         return list(enabled.values())

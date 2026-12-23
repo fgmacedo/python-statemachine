@@ -4,6 +4,7 @@ from time import monotonic
 from time import sleep
 
 from statemachine.event import BoundEvent
+from statemachine.event import _declared_event
 from statemachine.orderedset import OrderedSet
 
 from ..event_data import TriggerData
@@ -299,12 +300,13 @@ class SyncEngine(BaseEngine):
                 for event in transition.events:
                     if event in enabled:
                         continue
+                    bound_event = _declared_event(sm, event)
                     extended_kwargs = kwargs.copy()
                     extended_kwargs.update(
                         {
                             "machine": sm,
                             "model": sm.model,
-                            "event": getattr(sm, event),
+                            "event": bound_event,
                             "source": transition.source,
                             "target": transition.target,
                             "state": state,
@@ -313,7 +315,7 @@ class SyncEngine(BaseEngine):
                     )
                     try:
                         if sm._callbacks.all(transition.cond.key, *args, **extended_kwargs):
-                            enabled[event] = getattr(sm, event)
+                            enabled[event] = bound_event
                     except Exception:
-                        enabled[event] = getattr(sm, event)
+                        enabled[event] = bound_event
         return list(enabled.values())

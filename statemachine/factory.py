@@ -81,7 +81,7 @@ class StateMachineMetaclass(type):
         """Map of ``state.value`` to the corresponding :ref:`state`."""
 
         cls._abstract = True
-        cls._events: dict[Event, None] = {}  # used Dict to preserve order and avoid duplicates
+        cls._events: dict[str, Event] = {}
         cls._protected_attrs: set = set()
         cls._events_to_update: dict[Event, list[Event]] = {}
         cls._specs = CallbackSpecList()
@@ -400,7 +400,7 @@ class StateMachineMetaclass(type):
                 cls.add_state(state.id, state)
 
             events = getattr(base, "_events", {})
-            for event in events:
+            for event in events.values():
                 cls.add_event(event=Event(id=event.id, name=event.name))
 
     def add_from_attributes(cls, attrs):
@@ -453,7 +453,7 @@ class StateMachineMetaclass(type):
             transitions._on_event_defined(event=event, states=list(cls.states))
 
         if event not in cls._events:
-            cls._events[event] = None
+            cls._events[event.id] = event
             setattr(cls, event.id, event)
 
         if old_event is not None:
@@ -476,4 +476,4 @@ class StateMachineMetaclass(type):
 
     @property
     def events(self):
-        return list(self._events)
+        return list(self._events.values())
