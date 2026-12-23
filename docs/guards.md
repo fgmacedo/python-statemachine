@@ -79,6 +79,10 @@ True
 
 ```
 
+The name in `cond` or `unless` can be a method, an attribute, as `is_manager` above, or a
+property. Attributes and properties that hold plain data are read again each time the
+condition is checked.
+
 ### Multiple conditional transitions
 
 When multiple transitions share the same event, guards let the engine pick the

@@ -47,7 +47,8 @@ so each listener receives only the parameters it declares:
 ```
 
 No base class or interface is required — any object with matching method
-names works.
+names works. A naming convention ignores
+attributes that hold plain data (see {ref}`the rule <convention-callables>`).
 
 
 ## Class-level declarations

@@ -134,7 +134,7 @@ class Listeners:
 
     def search(self, spec: "CallbackSpec"):
         if spec.reference is SpecReference.NAME:
-            yield from self.search_name(spec.attr_name)
+            yield from self.search_name(spec.attr_name, callables_only=spec.is_convention)
         elif spec.reference is SpecReference.CALLABLE:
             yield from self._search_callable(spec)
         elif spec.reference is SpecReference.PROPERTY:
@@ -174,7 +174,7 @@ class Listeners:
 
         yield f"{spec.attr_name}-{id(spec.func)}@None", partial(callable_method, spec.func)
 
-    def search_name(self, name):
+    def search_name(self, name, callables_only: bool = False):
         for listener in self.items:
             if name not in listener.all_attrs:
                 continue
@@ -182,7 +182,8 @@ class Listeners:
             key = listener.build_key(name)
             func = getattr(listener.obj, name)
             if not callable(func):
-                yield key, partial(attr_method, name, listener.obj)
+                if not callables_only:
+                    yield key, partial(attr_method, name, listener.obj)
                 continue
 
             if isinstance(func, Event):

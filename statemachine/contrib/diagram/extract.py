@@ -1,3 +1,4 @@
+from inspect import getattr_static
 from typing import TYPE_CHECKING
 
 from .model import ActionType
@@ -33,6 +34,16 @@ def _determine_state_type(state: "State") -> StateType:
     return StateType.REGULAR
 
 
+def _may_be_callback(cls: type, name: str) -> bool:
+    """Whether a convention name of a class can be bound to a callable.
+
+    A descriptor, such as a property, only has a value on an instance, so it is reported as
+    a possible callback.
+    """
+    attr = getattr_static(cls, name, None)
+    return callable(attr) or hasattr(type(attr), "__get__")
+
+
 def _actions_getter(machine: "MachineRef"):
     from statemachine.statemachine import StateChart
 
@@ -43,8 +54,9 @@ def _actions_getter(machine: "MachineRef"):
     else:
 
         def getter(grouper):
-            all_names = set(dir(machine))
-            return ", ".join(str(c) for c in grouper if not c.is_convention or c.func in all_names)
+            return ", ".join(
+                str(c) for c in grouper if not c.is_convention or _may_be_callback(machine, c.func)
+            )
 
     return getter
 

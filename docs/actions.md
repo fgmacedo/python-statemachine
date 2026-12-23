@@ -296,6 +296,34 @@ There are three ways to attach an action to a state or transition: **naming
 conventions**, **inline parameters**, and **decorators**. All three can be
 combined — the priority rules above determine execution order.
 
+(convention-callables)=
+
+A naming convention binds only methods and other callables. An attribute or a property that
+happens to have such a name and holds plain data, on the machine, on the
+{ref}`model <models>` or on a {ref}`listener <listeners>`, is not an action:
+
+```py
+>>> from statemachine import State, StateChart
+
+>>> class Ticket:
+...     state = None
+...     on_hold = False  # a field, not the action of the `hold` event
+
+>>> class Desk(StateChart):
+...     open = State(initial=True)
+...     held = State(final=True)
+...     hold = open.to(held)
+
+>>> sm = Desk(model=Ticket())
+>>> sm.send("hold") is None
+True
+
+```
+
+A name you pass yourself, such as `cond="on_hold"` or `on="on_hold"`, can also be an
+attribute or a property. If it holds plain data, its value is read each time the callback
+runs.
+
 
 (state-actions)=
 
