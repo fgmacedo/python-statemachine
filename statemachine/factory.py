@@ -35,6 +35,14 @@ def _can_store_apart(existing: Any, owners: list[tuple[State, Any]]) -> bool:
     )
 
 
+def chart_root(chart: "StateMachineMetaclass") -> State:
+    """The compound state whose body is the chart's class body.
+
+    Its id is reserved, so it never equals a user state, and it is not part of the configuration.
+    """
+    return chart.__statechart__
+
+
 class StateMachineMetaclass(type):
     "Metaclass for constructing StateMachine classes"
 
@@ -58,9 +66,9 @@ class StateMachineMetaclass(type):
         registry.register(cls)
         cls.name = cls.__name__
         cls.id = cls.name.lower()
-        # TODO: Experiment with the IDEA of a root state
-        # cls.root = State(id=cls.id, name=cls.name)
         cls.states: States = States()
+        root = State(value=cls)._set_id("__statechart__")
+        root.states = cls.states  # type: ignore[assignment]
         cls.states_map: dict[Any, State] = {}
         """Map of ``state.value`` to the corresponding :ref:`state`."""
 
@@ -77,29 +85,18 @@ class StateMachineMetaclass(type):
         cls.add_from_attributes(attrs)
         cls._collect_class_listeners(attrs, bases)
         cls._update_event_references()
+        if root.id in cls.__dict__ or any(s.id == root.id for s in iterate_states(cls.states)):
+            raise InvalidDefinition(
+                _("The name '{}' is reserved. Rename it in '{}'.").format(root.id, name)
+            )
+        cls.__statechart__ = root
 
         if not cls.states:
             return
 
-        cls._initials_by_document_order(list(cls.states), parent=None)
-
-        initials = [s for s in cls.states if s.initial]
-        parallels = [s.id for s in cls.states if s.parallel]
-        root_only_has_parallels = len(cls.states) == len(parallels)
-
-        if len(initials) != 1 and not root_only_has_parallels:
-            raise InvalidDefinition(
-                _(
-                    "There should be one and only one initial state. "
-                    "Your currently have these: {0}"
-                ).format(", ".join(s.id for s in initials))
-            )
-
-        if initials:
-            cls.initial_state = initials[0]
-        else:  # pragma: no cover
-            cls.initial_state = None
-
+        cls._abstract = False
+        cls._initials_by_document_order(root)
+        cls.initial_state = cls._single_initial_state()
         cls.final_states: list[State] = [state for state in cls.states if state.final]
 
         cls._check()
@@ -153,26 +150,16 @@ class StateMachineMetaclass(type):
 
         return formatter.render(cls, fmt)  # type: ignore[arg-type]
 
-    def _initials_by_document_order(  # noqa: C901
-        cls, states: list[State], parent: "State | None" = None, order: int = 1
-    ):
+    def _initials_by_document_order(cls, parent: State, order: int = 1):
         """Set initial state by document order if no explicit initial state is set"""
-        initials: list[State] = []
-        for s in states:
+        for s in parent.states:
             s.document_order = order
             order += 1
             if s.states:
-                cls._initials_by_document_order(s.states, s, order)
-            if s.initial:
-                initials.append(s)
+                cls._initials_by_document_order(s, order)
 
-        if not initials and states:
-            initial = states[0]
-            initial._initial = True
-            initials.append(initial)
-
-        if not parent:
-            return
+        initials = [s for s in parent.states if s.initial] or [parent.states[0]]
+        initials[0]._initial = True
 
         # If parent already has a multi-target initial transition (e.g., from SCXML initial
         # attribute targeting multiple parallel regions), don't create default initial transitions.
@@ -186,7 +173,7 @@ class StateMachineMetaclass(type):
         if not parent.parallel:
             return
 
-        for state in states:
+        for state in parent.states:
             state._initial = True
             if not any(t for t in parent.transitions if t.initial and t.target == state):
                 parent.to(state, initial=True)  # pragma: no cover
@@ -283,31 +270,28 @@ class StateMachineMetaclass(type):
         )
 
     def _check(cls):
-        has_states = bool(cls.states)
-        cls._abstract = not has_states
-
-        # do not validate the base abstract classes
-        if cls._abstract:  # pragma: no cover
-            return
-
-        cls._check_initial_state()
         cls._check_final_states()
         cls._check_disconnected_state()
         cls._check_trap_states()
         cls._check_reachable_final_states()
 
-    def _check_initial_state(cls):
-        initials = [s for s in cls.states if s.initial]
-        if len(initials) != 1:  # pragma: no cover
+    def _single_initial_state(cls) -> State:
+        initials: list[State] = [s for s in cls.states if s.initial]
+        if len(initials) != 1 and all(s.parallel for s in cls.states):
             raise InvalidDefinition(
                 _(
                     "There should be one and only one initial state. "
                     "You currently have these: {!r}"
                 ).format([s.id for s in initials])
             )
-        # TODO: Check if this is still needed
-        # if not initials[0].transitions.transitions:
-        #     raise InvalidDefinition(_("There are no transitions."))
+        if len(initials) != 1:
+            raise InvalidDefinition(
+                _(
+                    "There should be one and only one initial state. "
+                    "Your currently have these: {0}"
+                ).format(", ".join(s.id for s in initials))
+            )
+        return initials[0]
 
     def _check_final_states(cls):
         final_state_with_invalid_transitions = [
@@ -366,6 +350,7 @@ class StateMachineMetaclass(type):
             visited._setup()
 
         cls._protected_attrs = {
+            "__statechart__",
             "_abstract",
             "model",
             "state_field",

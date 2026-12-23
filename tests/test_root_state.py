@@ -1,0 +1,266 @@
+"""The chart's class body is the body of a root compound state, which stays internal."""
+
+import pickle
+
+import pytest
+from statemachine.contrib.diagram.extract import extract
+from statemachine.exceptions import InvalidDefinition
+from statemachine.factory import chart_root
+from statemachine.io import load
+from statemachine.states import States
+
+from statemachine import Event
+from statemachine import HistoryState
+from statemachine import State
+from statemachine import StateChart
+
+
+class War(StateChart):
+    class war(State.Compound):
+        siege = State(initial=True)
+        battle = State()
+
+        charge = siege.to(battle)
+
+    peace = State(final=True)
+    treaty = war.to(peace)
+
+
+class Beacons(StateChart):
+    class north(State.Parallel):
+        class amon_din(State.Compound):
+            unlit = State(initial=True)
+            lit = State(final=True)
+            light = unlit.to(lit)
+
+    class south(State.Parallel):
+        class halifirien(State.Compound):
+            dark = State(initial=True)
+            bright = State(final=True)
+            kindle = dark.to(bright)
+
+    move = north.to(south)
+
+
+class TestRootStructure:
+    def test_owns_the_top_level_states(self):
+        root = chart_root(War)
+        assert root.states is War.states
+        assert root.is_compound
+        assert [t.target for t in root.transitions if t.initial] == [War.initial_state]
+
+    def test_is_compound_when_every_top_level_state_is_parallel(self):
+        assert chart_root(Beacons).is_compound
+
+    def test_each_class_has_its_own(self):
+        class LongWar(War):
+            pass
+
+        assert chart_root(LongWar) is not chart_root(War)
+        assert chart_root(LongWar).states is LongWar.states
+
+    def test_differs_from_a_state_named_after_the_class(self):
+        assert War.name == War.war.name
+        assert War.id == War.war.id
+        assert chart_root(War) != War.war
+
+    def test_nested_state_named_again_in_the_class_body_is_not_its_child(self):
+        class Shire(StateChart):
+            class shire(State.Compound):
+                bag_end = State(initial=True)
+                pub = State()
+                walk = bag_end.to(pub)
+
+            home = shire.bag_end
+
+        assert [state.id for state in chart_root(Shire).states] == ["shire"]
+
+
+class TestInitialStateMessage:
+    def test_several_parallel_states_marked_as_initial(self):
+        message = r"only one initial state. You currently have these: \['north', 'south'\]$"
+        with pytest.raises(InvalidDefinition, match=message):
+
+            class Signals(StateChart):
+                class north(State.Parallel, initial=True):
+                    lit = State()
+
+                class south(State.Parallel, initial=True):
+                    bright = State()
+
+    def test_several_states_marked_as_initial(self):
+        message = "only one initial state. Your currently have these: siege, truce$"
+        with pytest.raises(InvalidDefinition, match=message):
+
+            class Conflict(StateChart):
+                class siege(State.Parallel, initial=True):
+                    gate = State()
+
+                truce = State(initial=True)
+
+
+class TestReservedName:
+    """Nothing the user declares can take the id of the root, which is also its attribute."""
+
+    reserved = pytest.raises(InvalidDefinition, match="'__statechart__' is reserved.*'Siege'")
+
+    def test_event_id(self):
+        with self.reserved:
+
+            class Siege(StateChart):
+                gate = State(initial=True)
+                hall = State(final=True)
+                storm = Event(gate.to(hall), id="__statechart__")
+
+    def test_event_id_in_a_nested_body(self):
+        with self.reserved:
+
+            class Siege(StateChart):
+                class gate(State.Compound):
+                    shut = State(initial=True)
+                    broken = State()
+                    storm = Event(shut.to(broken), id="__statechart__")
+
+    def test_attribute(self):
+        with self.reserved:
+
+            class Siege(StateChart):
+                __statechart__ = State(initial=True)
+                hall = State(final=True)
+                storm = __statechart__.to(hall)
+
+    @pytest.mark.parametrize(
+        ("event", "state"), [("__statechart__", "hall"), ("storm", "__statechart__")]
+    )
+    def test_document(self, event, state):
+        with pytest.raises(InvalidDefinition, match="'__statechart__' is reserved"):
+            load(
+                f"""<scxml xmlns="http://www.w3.org/2005/07/scxml" version="1.0">
+                  <state id="gate"><transition event="{event}" target="{state}"/></state>
+                  <final id="{state}"/>
+                </scxml>""",
+                format="scxml",
+            )
+
+    def test_state_in_a_states_collection(self):
+        with self.reserved:
+
+            class Siege(StateChart):
+                _ = States({"__statechart__": State(initial=True), "hall": State(final=True)})
+                storm = _.__statechart__.to(_.hall)
+
+    @pytest.mark.parametrize("kind", [State, HistoryState])
+    def test_nested_state(self, kind):
+        with self.reserved:
+
+            class Siege(StateChart):
+                class city(State.Compound):
+                    class gate(State.Compound):
+                        shut = State(initial=True)
+                        __statechart__ = kind()
+
+    def test_is_not_offered_to_callbacks(self):
+        class Siege(StateChart):
+            gate = State(initial=True)
+            hall = State(final=True)
+            storm = gate.to(hall, cond="__statechart__")
+
+        with pytest.raises(InvalidDefinition, match="Did not found name '__statechart__'"):
+            Siege()
+
+
+class TestRootEquality:
+    @pytest.fixture()
+    def blank(self):
+        class Blank(StateChart):
+            _ = States({"": State(initial=True), "b": State()})
+            go = _[0].to(_.b)
+            back = _.b.to(_[0])
+
+        return Blank
+
+    def test_differs_from_everything_but_itself(self, blank):
+        root = chart_root(blank)
+        others = [
+            None,
+            "",
+            "__statechart__",
+            State(),
+            HistoryState(),
+            State(root.name, value=root.id),
+            State(value=root.id),
+            *blank.states,
+        ]
+        for other in others:
+            assert root != other
+            assert other != root
+        assert root == chart_root(blank)
+
+    async def test_state_with_an_empty_id_is_entered(self, sm_runner, blank):
+        sm = await sm_runner.start(blank)
+        assert list(sm.configuration_values) == [""]
+        await sm_runner.send(sm, "go")
+        assert list(sm.configuration_values) == ["b"]
+        await sm_runner.send(sm, "back")
+        assert list(sm.configuration_values) == [""]
+
+    async def test_state_with_an_empty_id_in_a_document(self, sm_runner):
+        chart = load(
+            """
+            name: Blank
+            states:
+              "":
+                transitions: [{event: go, target: b}]
+              b: {}
+            """,
+            format="yaml",
+        )
+        sm = await sm_runner.start(chart)
+        assert list(sm.configuration_values) == [""]
+        await sm_runner.send(sm, "go")
+        assert list(sm.configuration_values) == ["b"]
+
+
+class TestRootIsInternal:
+    def test_not_reachable_from_the_public_attributes(self):
+        root = chart_root(War)
+        assert list(War.states_map) == ["war", "siege", "battle", "peace"]
+        assert not [
+            name for name, value in vars(War).items() if value is root and name[:2] != "__"
+        ]
+
+    def test_not_in_the_diagram(self):
+        assert [state.id for state in extract(War).states] == ["war", "peace"]
+        assert "statechart__" not in f"{War:mermaid}{War:md}".lower()
+        assert "statechart__" not in str(extract(War))
+
+    def test_not_pickled(self):
+        sm = War()
+        assert chart_root(War) not in sm.__getstate__().values()
+        assert b"__statechart__" not in pickle.dumps(sm)
+        assert pickle.loads(pickle.dumps(sm)).configuration_values == sm.configuration_values
+
+    @pytest.mark.parametrize(
+        ("chart", "steps"),
+        [
+            (
+                War,
+                [(None, {"war", "siege"}), ("charge", {"war", "battle"}), ("treaty", {"peace"})],
+            ),
+            (
+                Beacons,
+                [
+                    (None, {"north", "amon_din", "unlit"}),
+                    ("move", {"south", "halifirien", "dark"}),
+                ],
+            ),
+        ],
+    )
+    async def test_not_in_the_configuration(self, sm_runner, chart, steps):
+        sm = await sm_runner.start(chart)
+        for event, expected in steps:
+            if event:
+                await sm_runner.send(sm, event)
+            assert set(sm.configuration_values) == expected
+            assert chart_root(chart) not in sm.configuration
+            assert "__statechart__" not in {event.id for event in sm.allowed_events}
