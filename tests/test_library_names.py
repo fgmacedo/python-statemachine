@@ -1,0 +1,541 @@
+import pickle
+import warnings
+from enum import Enum
+
+import pytest
+from statemachine.exceptions import NameClashWarning
+from statemachine.exceptions import StateMachineError
+from statemachine.io import create_machine_class_from_definition
+from statemachine.library_names import LIBRARY_NAMES
+from statemachine.library_names import REPLACEABLE_BY_EVENT
+from statemachine.library_names import REPLACEABLE_BY_STATE
+from statemachine.states import States
+
+from statemachine import Event
+from statemachine import State
+from statemachine import StateChart
+from statemachine import StateMachine
+
+AVAILABLE_BY_ID = LIBRARY_NAMES - {"__statechart__"}
+"""``__statechart__`` is reserved: see ``TestReservedName`` in ``test_root_state.py``."""
+
+
+def _defined_by_the_library(owner):
+    """Dunders are Python's, except the ones the library itself writes."""
+    return {
+        name
+        for name, value in vars(owner).items()
+        if not name.startswith("__")
+        or getattr(value, "__module__", "").startswith("statemachine.")
+        or name == "__statechart__"
+    }
+
+
+def chart_with_state(name, base=StateChart):
+    with pytest.warns(NameClashWarning) as caught:
+        chart = type(base)(
+            "Order",
+            (base,),
+            {
+                "aa": (aa := State(initial=True)),
+                name: (state := State()),
+                "zz": (zz := State(final=True)),
+                "go": aa.to(state),
+                "finish": state.to(zz),
+            },
+        )
+    return chart, [str(w.message) for w in caught if w.category is NameClashWarning]
+
+
+def chart_with_event(name, base=StateChart, **attrs):
+    aa, zz = State(initial=True), State(final=True)
+    with pytest.warns(NameClashWarning) as caught:
+        chart = type(base)("Order", (base,), {"aa": aa, "zz": zz, name: aa.to(zz), **attrs})
+    return chart, [str(w.message) for w in caught if w.category is NameClashWarning]
+
+
+def values(sm):
+    return set(StateChart.configuration_values.fget(sm))
+
+
+def test_the_set_of_library_names_is_frozen():
+    """A name in this diff is taken from every user: add it to ``LIBRARY_NAMES`` on purpose."""
+
+    class Probe(StateChart):
+        only = State(initial=True, final=True)
+
+    names = _defined_by_the_library(StateChart) | _defined_by_the_library(type(StateChart))
+    names |= _defined_by_the_library(Probe) | set(vars(Probe()))
+    names.add("listeners")  # Only read from the class body.
+
+    assert names - {"only"} == LIBRARY_NAMES
+    assert REPLACEABLE_BY_STATE | REPLACEABLE_BY_EVENT <= LIBRARY_NAMES
+
+
+class TestStates:
+    @pytest.mark.parametrize("name", sorted(AVAILABLE_BY_ID - REPLACEABLE_BY_STATE))
+    async def test_without_shortcut_works_by_id(self, name, sm_runner):
+        chart, messages = chart_with_state(name)
+        sm = await sm_runner.start(chart)
+        await sm_runner.send(sm, "go")
+
+        assert values(sm) == {name}
+        assert not isinstance(vars(sm).get(name), State)
+        assert messages == [
+            f"State {name!r} of Order has the name of a library attribute, so Order gets no "
+            f"{name!r} shortcut. Use sm.states[{name!r}]."
+        ]
+
+    @pytest.mark.parametrize("name", sorted(REPLACEABLE_BY_STATE))
+    def test_replaceable_keeps_its_shortcut(self, name):
+        chart, messages = chart_with_state(name)
+        sm = chart()
+        StateChart.send(sm, "go")
+
+        assert values(sm) == {name}
+        assert getattr(sm, name) == chart.states_map[name]
+        assert len(messages) == 1
+        assert f"State {name!r} of Order replaces the library" in messages[0]
+
+    def test_replaced_attribute_message(self):
+        _, messages = chart_with_state("name")
+        assert messages == [
+            "State 'name' of Order replaces the library attribute 'name'. "
+            "Use sm.states['name'] and rename it if you need the attribute."
+        ]
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "allow_event_without_transition",
+            "atomic_configuration_update",
+            "catch_errors_as_events",
+            "validate_trap_states",
+        ],
+    )
+    def test_replaced_setting_message(self, name):
+        _, messages = chart_with_state(name, base=StateMachine)
+        assert messages == [
+            f"State {name!r} of Order replaces the library setting {name!r}, which is now "
+            f"read as enabled. Use sm.states[{name!r}] and rename it if you need the setting."
+        ]
+
+    def test_replaced_setting_is_read_as_enabled(self):
+        chart, _ = chart_with_state("allow_event_without_transition", base=StateMachine)
+        assert chart().send("unknown") is None
+
+    def test_nested(self):
+        with pytest.warns(NameClashWarning) as caught:
+
+            class Order(StateChart):
+                class outer(State.Compound):
+                    model = State(initial=True)
+                    is_terminated = State()
+                    validate_trap_states = State()
+                    raise_ = State(final=True)
+                    a = model.to(is_terminated)
+                    b = is_terminated.to(validate_trap_states)
+                    c = validate_trap_states.to(raise_)
+
+        sm = Order(model=(model := type("Model", (), {"state": None})()))
+        messages = {str(w.message).split("'")[1]: str(w.message) for w in caught}
+
+        assert sm.model is model
+        assert sm.is_terminated is False
+        assert "no 'model' shortcut" in messages["model"]
+        assert "no 'is_terminated' shortcut" in messages["is_terminated"]
+        assert "library attribute 'validate_trap_states'" in messages["validate_trap_states"]
+        assert "library attribute 'raise_'" in messages["raise_"]
+        assert sm.raise_ == Order.states_map["raise_"]
+
+    def test_unbound_name_still_answers_a_guard(self):
+        with pytest.warns(NameClashWarning):
+
+            class Order(StateChart):
+                aa = State(initial=True)
+                configuration = State(final=True)
+                go = aa.to(configuration, cond="configuration")
+
+        sm = Order()
+        sm.send("go")
+        assert sm.configuration_values == {"configuration"}
+
+    def test_assigning_over_a_replaced_name_is_an_error(self):
+        chart, _ = chart_with_state("cancel_event")
+        with pytest.raises(StateMachineError, match="State overriding is not allowed"):
+            chart().cancel_event = 1
+
+    def test_assigning_to_an_unbound_name_reaches_the_library(self):
+        chart, _ = chart_with_state("model")
+        sm = chart()
+        sm.model = model = object()
+        assert sm.model is model
+
+    def test_pickle(self):
+        sm = PickledOrder()
+        sm.send("go")
+        restored = pickle.loads(pickle.dumps(sm))
+        assert restored.configuration_values == {"model"}
+        assert restored.model.state == "model"
+
+
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", NameClashWarning)
+
+    class PickledOrder(StateChart):
+        aa = State(initial=True)
+        model = State(final=True)
+        go = aa.to(model)
+
+
+class TestEvents:
+    @pytest.mark.parametrize("name", sorted(AVAILABLE_BY_ID - REPLACEABLE_BY_EVENT))
+    async def test_without_shortcut_works_by_id(self, name, sm_runner):
+        chart, messages = chart_with_event(name)
+
+        sm = await sm_runner.start(chart)
+        await sm_runner.send(sm, name)
+
+        assert values(sm) == {"zz"}
+        assert not isinstance(vars(chart).get(name), Event)
+        assert messages == [
+            f"Event {name!r} of Order has the name of a library attribute, so Order gets no "
+            f"{name!r} shortcut. Use sm.send({name!r})."
+        ]
+
+    @pytest.mark.parametrize("name", sorted(REPLACEABLE_BY_EVENT))
+    def test_replaceable_keeps_its_shortcut(self, name):
+        chart, messages = chart_with_event(name)
+        sm = chart()
+        getattr(sm, name)()
+
+        assert values(sm) == {"zz"}
+        assert len(messages) == 1
+        assert f"Event {name!r} of Order replaces the library" in messages[0]
+
+    def test_send_message_has_no_spelling_by_id(self):
+        _, messages = chart_with_event("send")
+        assert messages == [
+            "Event 'send' of Order replaces the library attribute 'send': sm.send(...) "
+            "triggers the event. Rename the event if you need the attribute."
+        ]
+
+    def test_no_spelling_by_id_next_to_an_event_named_send(self):
+        a, z = State(initial=True), State(final=True)
+        with pytest.warns(NameClashWarning) as caught:
+            type(StateChart)(
+                "Order",
+                (StateChart,),
+                {"a": a, "z": z, "model": a.to(z), "name": a.to(z), "send": a.to(z)},
+            )
+        messages = [str(w.message) for w in caught]
+        assert len(messages) == 3
+        assert not [m for m in messages if "Use sm.send(" in m]
+        assert "Rename the event 'send' to reach it by id." in messages[0]
+
+    def test_listeners(self):
+        chart, _ = chart_with_event("listeners")
+        assert chart().active_listeners == []
+
+    @pytest.mark.parametrize("name", ["configuration", "raise_"])
+    def test_attribute_name_of_an_event_with_its_own_id(self, name):
+        aa, zz = State(initial=True), State(final=True)
+        with pytest.warns(NameClashWarning, match=rf"Event '{name}' .*sm\.send\('dispatch'\)"):
+            chart = type(StateChart)(
+                "Order", (StateChart,), {"aa": aa, "zz": zz, name: Event(aa.to(zz), id="dispatch")}
+            )
+        assert isinstance(vars(chart).get(name), Event) is (name == "raise_")
+        sm = chart()
+        sm.dispatch()
+        assert sm.configuration_values == {"zz"}
+
+    def test_decorated_function(self):
+        with pytest.warns(NameClashWarning, match="no 'configuration' shortcut"):
+
+            class Order(StateChart):
+                aa = State(initial=True)
+                zz = State(final=True)
+                ran = False
+
+                @aa.to(zz)
+                def configuration(self):
+                    self.ran = True
+
+        sm = Order()
+        sm.send("configuration")
+        assert sm.ran
+        assert sm.configuration_values == {"zz"}
+
+    def test_event_named_on_the_transition(self):
+        with pytest.warns(NameClashWarning, match="Event 'model' of Order"):
+
+            class Order(StateChart):
+                aa = State(initial=True)
+                zz = State(final=True)
+                aa.to(zz, event="model")
+
+        assert Order().model.state == "aa"
+
+
+class TestInheritance:
+    @pytest.fixture()
+    def base(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", NameClashWarning)
+
+            class Base(StateChart):
+                aa = State(initial=True)
+                model = State()
+                zz = State(final=True)
+                name = aa.to(model)
+                configuration = model.to(zz)
+
+        return Base
+
+    def test_subclass_keeps_the_bindings_and_does_not_warn_again(self, base):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+
+            class Derived(base):
+                pass
+
+            class Again(Derived):
+                pass
+
+        for chart in (Derived, Again):
+            sm = chart()
+            sm.name()
+            assert sm.configuration_values == {"model"}
+            sm.send("configuration")
+            assert sm.configuration_values == {"zz"}
+
+    def test_subclass_of_a_document_chart_gets_no_shortcut(self):
+        document = create_machine_class_from_definition(
+            "Document",
+            states={"a": {"initial": True, "on": {"name": [{"target": "id"}]}}, "id": {}},
+            validate_trap_states=False,
+        )
+
+        class Derived(document):
+            pass
+
+        sm = Derived()
+        assert (Derived.name, sm.name, sm.id) == ("Derived", "Derived", "derived")
+        sm.send("name")
+        assert sm.configuration_values == {"id"}
+
+    @pytest.mark.parametrize("name", ["raise_", "send", "is_terminated", "name"])
+    def test_body_redeclares_an_event_of_a_document_chart(self, name):
+        document = create_machine_class_from_definition(
+            "Document",
+            states={"a": {"initial": True, "on": {name: [{"target": "b"}]}}, "b": {}},
+            validate_trap_states=False,
+        )
+        c = State(final=True)
+        with pytest.warns(NameClashWarning, match=f"Event '{name}' of Order replaces"):
+            chart = type(document)(
+                "Order", (document,), {"c": c, name: document.states_map["b"].to(c)}
+            )
+        sm = chart()
+        getattr(sm, name)()
+        assert values(sm) == {"b"}
+        getattr(sm, name)()
+        assert values(sm) == {"c"}
+
+
+@pytest.mark.filterwarnings("error")
+class TestIdsThatArriveAsData:
+    @pytest.mark.parametrize("name", sorted(AVAILABLE_BY_ID))
+    async def test_state(self, name, sm_runner):
+        chart = create_machine_class_from_definition(
+            "Order",
+            states={"aa": {"initial": True, "on": {"go": [{"target": name}]}}, name: {}},
+            validate_trap_states=False,
+        )
+        sm = await sm_runner.start(chart)
+        await sm_runner.send(sm, "go")
+        assert sm.configuration_values == {name}
+        assert not isinstance(vars(sm).get(name), State)
+        assert vars(chart).get(name) is not chart.states_map[name]
+
+    @pytest.mark.parametrize("name", sorted(AVAILABLE_BY_ID))
+    async def test_event(self, name, sm_runner):
+        chart = create_machine_class_from_definition(
+            "Order",
+            states={
+                "aa": {"initial": True, "on": {name: [{"target": "zz"}]}},
+                "zz": {"final": True},
+            },
+        )
+        sm = await sm_runner.start(chart)
+        await sm_runner.send(sm, name)
+        assert sm.configuration_values == {"zz"}
+        assert not isinstance(vars(chart).get(name), Event)
+
+    def test_nested_state_and_history(self):
+        chart = create_machine_class_from_definition(
+            "Order",
+            states={
+                "outer": {
+                    "initial": True,
+                    "states": {"name": {"initial": True}},
+                    "history": {"raise_": {}},
+                    "on": {"again": [{"target": "raise_"}]},
+                }
+            },
+            validate_trap_states=False,
+        )
+        sm = chart()
+        assert sm.name == "Order"
+        assert callable(sm.raise_)
+        sm.send("again")
+        assert sm.configuration_values == {"outer", "name"}
+
+    def test_enum(self):
+        class Status(Enum):
+            aa = 1
+            name = 2
+            model = 3
+
+        # ``name`` cannot be read as a member attribute of the enum class on every Python.
+        aa, _, model = Status
+
+        class Order(StateChart):
+            _ = States.from_enum(Status, initial=aa, final=model)
+            go = _.aa.to(_._states["name"])
+            finish = _._states["name"].to(_.model)
+
+        sm = Order()
+        sm.send("go")
+        assert sm.name == "Order"
+        sm.send("finish")
+        assert sm.current_state_value is model
+
+    def test_states_written_by_hand_are_a_class_body(self):
+        with pytest.warns(NameClashWarning, match="no 'model' shortcut"):
+
+            class Order(StateChart):
+                states = States({"aa": State(initial=True), "model": State(final=True)})
+                go = states.aa.to(states.model)
+
+        assert Order().send("go") is None
+
+    def test_a_state_and_an_event_may_share_an_id(self):
+        chart = create_machine_class_from_definition(
+            "Order",
+            states={"go": {"initial": True, "on": {"go": [{"target": "b"}]}}, "b": {}},
+            validate_trap_states=False,
+        )
+        sm = chart()
+        assert sm.configuration_values == {"go"}
+        sm.send("go")
+        assert sm.configuration_values == {"b"}
+
+    def test_an_id_does_not_replace_an_option_of_the_definition(self):
+        chart = create_machine_class_from_definition(
+            "Order",
+            states={
+                "aa": {"initial": True, "on": {"go": [{"target": "validate_trap_states"}]}},
+                "validate_trap_states": {},
+            },
+            validate_trap_states=False,
+        )
+        assert chart.validate_trap_states is False
+
+
+class TestInternalCallersOfSend:
+    """An event named ``send`` replaces ``sm.send``, and the library must not trigger it."""
+
+    @pytest.fixture()
+    def chart(self):
+        class Recorder(StateChart):
+            def __init__(self):
+                self.sent = []
+                super().__init__()
+
+            def send(self, event, *args, **kwargs):
+                self.sent.append(event)
+                return super().send(event, *args, **kwargs)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", NameClashWarning)
+
+            class Order(Recorder):
+                aa = State(initial=True)
+                bb = State()
+                zz = State(final=True)
+                send = aa.to(zz)
+                other = aa.to(bb)
+                finish = bb.to(zz)
+
+        return Order
+
+    def test_shortcut_is_the_event(self, chart):
+        sm = chart()
+        sm.send()
+        assert sm.configuration_values == {"zz"}
+
+    def test_raise_uses_the_overridden_method(self, chart):
+        sm = chart()
+        sm.raise_("other")
+        assert sm.sent == ["other"]
+        assert sm.configuration_values == {"bb"}
+
+    @pytest.mark.parametrize("handler", ["ok", "fails"])
+    async def test_invoke(self, handler, sm_runner):
+        def run():
+            if handler == "fails":
+                raise ValueError("boom")
+            return "result"
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", NameClashWarning)
+
+            class Order(StateChart):
+                aa = State(initial=True, invoke=run)
+                ok = State(final=True)
+                fails = State(final=True)
+                wrong = State(final=True)
+                send = aa.to(wrong)
+                aa.to(ok, event="done.invoke.*")
+                aa.to(fails, event="error.execution")
+
+        sm = await sm_runner.start(Order)
+        for _ in range(100):
+            if not sm.is_terminated:
+                await sm_runner.sleep(0.01)
+        assert sm.configuration_values == {handler}
+
+    def test_instance_override_is_honored(self):
+        class Order(StateChart):
+            aa = State(initial=True)
+            zz = State(final=True)
+            go = aa.to(zz)
+
+        sm = Order()
+        seen = []
+        sm.send = lambda event, **kwargs: seen.append(event)
+        sm.raise_("go")
+        assert seen == ["go"]
+
+
+def test_the_warning_points_at_the_class_statement():
+    with pytest.warns(NameClashWarning) as caught:
+
+        class Order(StateChart):
+            aa = State(initial=True)
+            model = State(final=True)
+            name = aa.to(model)
+
+    assert {w.filename for w in caught} == {__file__}
+
+
+def test_a_module_filter_silences_the_warning():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        warnings.filterwarnings("ignore", category=NameClashWarning, module=__name__)
+
+        class Order(StateChart):
+            aa = State(initial=True)
+            model = State(final=True)
+            go = aa.to(model)

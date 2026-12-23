@@ -150,7 +150,7 @@ class States:
             A new instance of the :ref:`States (class)`.
         """
         final_set = set(ensure_iterable(final))
-        return cls(
+        states = cls(
             {
                 e.name: State(
                     value=(e if use_enum_instance else e.value),
@@ -160,3 +160,6 @@ class States:
                 for e in enum_type
             }
         )
+        for state in states:
+            state._may_replace_library = False
+        return states

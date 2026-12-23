@@ -256,3 +256,19 @@ def _declared_event(sm: "StateChart", event_id: str) -> Any:
     """
     event = type(sm)._events.get(event_id)
     return event._bind(sm) if event is not None else getattr(sm, event_id)
+
+
+def _library_send(sm: Any) -> Any:
+    """Return ``sm.send``, or the method behind it when an event took its name.
+
+    A ``send()`` the user overrides still sees the events the library sends.
+    """
+    send = sm.send
+    if not isinstance(send, Event):
+        return send
+    owner = next(
+        cls
+        for cls in type(sm).__mro__
+        if "send" in vars(cls) and not isinstance(vars(cls)["send"], Event)
+    )
+    return vars(owner)["send"].__get__(sm, type(sm))

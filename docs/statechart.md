@@ -315,3 +315,77 @@ the class and its instances:
 | `events` | `list[Event]` | All events declared on the class |
 | `initial_state` | `State` | The top-level initial state |
 | `states_map` | `dict` | Mapping from state values to `State` objects (all nesting levels) |
+
+
+(library-names)=
+
+## Names the library already uses
+
+A machine exposes each state and each event as an attribute named by its id. Some names are
+already taken by the library: `model`, `send`, `name`, `configuration` and every other
+attribute of `StateChart`. A state or an event can still have one of these names. It works
+by id, and the class definition emits a `NameClashWarning` that says what happens to the
+attribute:
+
+- For most names the library attribute stays, and the state or event gets no shortcut.
+- For names that already replaced the library attribute in earlier versions, such as `name`,
+  `id` or `is_terminated`, the state or event still replaces it. When the attribute is a
+  setting, such as `catch_errors_as_events`, the setting is then read as enabled.
+
+```py
+>>> import warnings
+>>> from statemachine import State, StateChart
+>>> from statemachine.exceptions import NameClashWarning
+
+>>> with warnings.catch_warnings(record=True) as caught:
+...     warnings.simplefilter("always")
+...     class Order(StateChart):
+...         draft = State(initial=True)
+...         model = State(final=True)
+...         configuration = draft.to(model)
+
+>>> for warning in caught:
+...     print(warning.message)
+State 'model' of Order has the name of a library attribute, so Order gets no 'model' shortcut. Use sm.states['model'].
+Event 'configuration' of Order has the name of a library attribute, so Order gets no 'configuration' shortcut. Use sm.send('configuration').
+
+>>> sm = Order()
+>>> sm.send("configuration")
+>>> sm.configuration_values
+OrderedSet(['model'])
+
+```
+
+An event named `send` is the one case without a spelling by id: `sm.send(...)` triggers that
+event, so rename it to send any other event by id.
+
+The name `__statechart__` is reserved: a state or event declared with it raises
+`InvalidDefinition`.
+
+Ids that arrive as data never warn and never replace a library attribute. This covers SCXML,
+JSON and YAML documents, `create_machine_class_from_definition()` and `States.from_enum()`.
+
+### Silencing the warning
+
+`NameClashWarning` is a `UserWarning`, so the standard filters apply. For one chart, wrap its
+class statement:
+
+```py
+>>> with warnings.catch_warnings():
+...     warnings.simplefilter("ignore", NameClashWarning)
+...     class Invoice(StateChart):
+...         draft = State(initial=True)
+...         model = State(final=True)
+...         finish = draft.to(model)
+
+```
+
+For the whole program, filter the category once, before the charts are imported:
+
+```py
+>>> warnings.filterwarnings("ignore", category=NameClashWarning)
+
+```
+
+The warning is reported at the class statement, so the `module` argument of
+`filterwarnings()` limits the filter to the charts of one module.

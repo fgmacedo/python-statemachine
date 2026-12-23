@@ -17,6 +17,7 @@ from inspect import isawaitable
 from pathlib import Path
 from typing import Any
 
+from ..event import _library_send
 from ..invoke import IInvoke
 from ..invoke import InvokeContext
 from .actions import ExecuteBlock
@@ -137,7 +138,7 @@ class Invoker:
         """Forward an event to the child machine (autoforward)."""
         if self._child is not None and not self._child.is_terminated:
             try:
-                self._child.send(event_name, **data)
+                _library_send(self._child)(event_name, **data)
             except Exception:
                 logger.debug("Error forwarding event %s to child", event_name, exc_info=True)
 
@@ -262,7 +263,7 @@ class _InvokeSession:
 
     def send_to_parent(self, event: str, **data):
         """Send an event to the parent machine's external queue."""
-        result = self.parent.send(event, _invokeid=self.invokeid, **data)
+        result = _library_send(self.parent)(event, _invokeid=self.invokeid, **data)
         if isawaitable(result):
             task = asyncio.ensure_future(result)
             self._pending_tasks.add(task)

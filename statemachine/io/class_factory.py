@@ -98,6 +98,7 @@ def _parse_history(
 
         state_definition = cast(HistoryKwargs, state_definition)
         states_instances[state_id] = HistoryState(**state_definition)
+        states_instances[state_id]._may_replace_library = False
 
     return (states_instances, events_definitions)
 
@@ -149,6 +150,7 @@ def _parse_states(
 
         state_definition = cast(BaseStateKwargs, state_definition)
         states_instances[state_id] = State(**state_definition)
+        states_instances[state_id]._may_replace_library = False
 
     return (states_instances, events_definitions)
 
@@ -232,5 +234,6 @@ def create_machine_class_from_definition(
         state_id: state for state_id, state in states_instances.items() if not state.parent
     }
 
-    attrs_mapper = {**definition, **top_level_states, **events}
-    return StateMachineMetaclass(name, (StateChart,), attrs_mapper)  # type: ignore[return-value]
+    return StateMachineMetaclass(  # type: ignore[return-value]
+        name, (StateChart,), definition, data=(top_level_states, events)
+    )

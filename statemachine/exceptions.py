@@ -30,6 +30,10 @@ class AttrNotFound(InvalidDefinition):
     "There's no method or property with the given name"
 
 
+class NameClashWarning(UserWarning):
+    """A name in a chart's class body clashes with another meaning of the same name."""
+
+
 class TransitionNotAllowed(StateMachineError):
     "Raised when there's no transition that can run from the current :ref:`configuration`."
 

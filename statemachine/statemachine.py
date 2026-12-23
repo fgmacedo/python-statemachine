@@ -21,6 +21,7 @@ from .engines.async_ import AsyncEngine
 from .engines.sync import SyncEngine
 from .event import BoundEvent
 from .event import _declared_event
+from .event import _library_send
 from .event_data import TriggerData
 from .exceptions import InvalidDefinition
 from .exceptions import InvalidStateValue
@@ -29,6 +30,7 @@ from .exceptions import TransitionNotAllowed
 from .factory import StateMachineMetaclass
 from .graph import iterate_states_and_transitions
 from .i18n import _
+from .library_names import LIBRARY_NAMES
 from .model import Model
 from .signature import SignatureAdapter
 from .state import InstanceState
@@ -209,7 +211,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         for state in self.states_map.values():
             ist = InstanceState(state, self, instance_states)
             instance_states[state.value] = ist
-            if state.id not in events:
+            if state.id not in events and state._has_shortcut:
                 vars(self)[state.id] = ist
         return Configuration(
             instance_states=instance_states,
@@ -236,7 +238,11 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
     def __setattr__(self, name, value):
         # Fast path: internal/private attributes are never state IDs.
-        if not name.startswith("_") and name in self.__class__.states_map:
+        if (
+            not name.startswith("_")
+            and name in self.__class__.states_map
+            and (name not in LIBRARY_NAMES or isinstance(vars(self).get(name), InstanceState))
+        ):
             raise StateMachineError(
                 _("State overriding is not allowed. Trying to add '{}' to {}").format(value, name)
             )
@@ -524,7 +530,9 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
             See: :ref:`triggering-events`.
         """
-        return self.send(event, *args, delay=delay, send_id=send_id, internal=True, **kwargs)
+        return _library_send(self)(
+            event, *args, delay=delay, send_id=send_id, internal=True, **kwargs
+        )
 
     def cancel_event(self, send_id: str):
         """Cancel all the delayed events with the given ``send_id``.

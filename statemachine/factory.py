@@ -1,5 +1,6 @@
 import re
 import warnings
+from collections.abc import Sequence
 from typing import Any
 
 from . import registry
@@ -15,6 +16,10 @@ from .graph import iterate_states
 from .graph import iterate_states_and_transitions
 from .graph import states_without_path_to_final_states
 from .i18n import _
+from .library_names import LIBRARY_NAMES
+from .library_names import REPLACEABLE_BY_EVENT
+from .library_names import REPLACEABLE_BY_STATE
+from .library_names import apply_name_policy
 from .spec_parser import names_in_boolean_expr
 from .state import State
 from .state import declared_events
@@ -39,6 +44,29 @@ def _is_chart_root(value: Any) -> bool:
     return isinstance(value, State) and isinstance(value.value, StateMachineMetaclass)
 
 
+def _without_yielded_names(attrs: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in attrs.items() if not _yields_to_library(k, v)}
+
+
+def _names_of_events(
+    chart: "StateMachineMetaclass", attrs: dict[str, Any], inherited: set[str]
+) -> dict[str, Event]:
+    """The events a class body declares, by id and by the attribute they are assigned to."""
+    names = {id: event for id, event in chart._events.items() if id not in inherited}
+    for key, value in attrs.items():
+        for event in declared_events(key, value)[0]:
+            names[key] = names[event.id] = chart._events[event.id]
+    return names
+
+
+def _yields_to_library(key: str, value: Any) -> bool:
+    if key not in LIBRARY_NAMES:
+        return False
+    if isinstance(value, State):
+        return key not in REPLACEABLE_BY_STATE
+    return key not in REPLACEABLE_BY_EVENT and bool(declared_events(key, value)[0])
+
+
 def chart_root(chart: "StateMachineMetaclass") -> State:
     """The compound state whose body is the chart's class body.
 
@@ -60,12 +88,28 @@ class StateMachineMetaclass(type):
     """If ``True`` and final states exist, non-final states without a path to any final
     state raise ``InvalidDefinition``."""
 
+    def __new__(
+        mcs,
+        name: str,
+        bases: tuple[type],
+        attrs: dict[str, Any],
+        data: "Sequence[dict[str, Any]]" = (),
+    ):
+        # On the class, these would answer for the methods that build it.
+        return super().__new__(mcs, name, bases, _without_yielded_names(attrs))
+
     def __init__(
         cls,
         name: str,
         bases: tuple[type],
         attrs: dict[str, Any],
+        data: "Sequence[dict[str, Any]]" = (),
     ) -> None:
+        """
+        Args:
+            data: States and events whose ids come from a document, by id. They never warn
+                about an id, and never replace a library attribute.
+        """
         super().__init__(name, bases, attrs)
         registry.register(cls)
         cls.name = cls.__name__
@@ -76,7 +120,6 @@ class StateMachineMetaclass(type):
         if _is_chart_root(attrs.get(root.id)):
             # `dataclass(slots=True)`, for one, builds the class again from its `__dict__`.
             attrs = {key: value for key, value in attrs.items() if key != root.id}
-            delattr(cls, root.id)
         cls.states_map: dict[Any, State] = {}
         """Map of ``state.value`` to the corresponding :ref:`state`."""
 
@@ -90,10 +133,19 @@ class StateMachineMetaclass(type):
         )
         cls._warn_deprecated_attributes(bases, attrs)
         cls.add_inherited(bases)
+        inherited_states, inherited_events = dict(cls.states_map), set(cls._events)
         cls.add_from_attributes(attrs)
-        cls._collect_class_listeners(attrs, bases)
+        apply_name_policy(
+            cls,
+            states=[s for v, s in cls.states_map.items() if inherited_states.get(v) is not s],
+            events=_names_of_events(cls, attrs, inherited_events),
+        )
+        for declarations in data:
+            cls.add_from_attributes(declarations)
+        cls._collect_class_listeners(_without_yielded_names(attrs), bases)
         cls._update_event_references()
-        if root.id in cls.__dict__ or any(s.id == root.id for s in iterate_states(cls.states)):
+        declared = {*attrs, *cls._events, *(s.id for s in iterate_states(cls.states))}
+        if root.id in declared:
             raise InvalidDefinition(
                 _("The name '{}' is reserved. Rename it in '{}'.").format(root.id, name)
             )
@@ -371,7 +423,7 @@ class StateMachineMetaclass(type):
             "_events",
             "states_map",
             "send",
-        } | {s.id for s in cls.states}
+        } | {s.id for s in cls.states if s._has_shortcut}
 
     def _collect_class_listeners(cls, attrs: dict[str, Any], bases: tuple[type]):
         """Collect class-level listener declarations from attrs and MRO.
@@ -402,6 +454,8 @@ class StateMachineMetaclass(type):
             events = getattr(base, "_events", {})
             for event in events.values():
                 cls.add_event(event=Event(id=event.id, name=event.name))
+                if event.id in LIBRARY_NAMES and isinstance(getattr(base, event.id, None), Event):
+                    setattr(cls, event.id, cls._events[event.id])
 
     def add_from_attributes(cls, attrs):
         for key, value in attrs.items():
@@ -421,7 +475,7 @@ class StateMachineMetaclass(type):
                     event._transitions = transitions  # pyright: ignore[reportAttributeAccessIssue]
                 cls.add_event(event, old_event=old_event)
             # Ensure the event is accessible by the Python attribute name
-            if old_event is not None and key not in events:
+            if old_event is not None and key not in events and key not in LIBRARY_NAMES:
                 setattr(cls, key, events[-1])
 
     def add_state(cls, id, state: State):
@@ -429,7 +483,7 @@ class StateMachineMetaclass(type):
         cls.states_map[state.value] = state
         if not state.parent:
             cls.states.append(state)
-            if not hasattr(cls, id):
+            if id not in LIBRARY_NAMES and not hasattr(cls, id):
                 setattr(cls, id, state)
 
         # also register all events associated directly with transitions
@@ -454,7 +508,8 @@ class StateMachineMetaclass(type):
 
         if event not in cls._events:
             cls._events[event.id] = event
-            setattr(cls, event.id, event)
+            if event.id not in LIBRARY_NAMES:
+                setattr(cls, event.id, event)
 
         if old_event is not None:
             cls._events_to_update.setdefault(old_event, []).append(event)

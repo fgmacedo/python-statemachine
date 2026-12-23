@@ -14,6 +14,7 @@ from .event import _expand_event_id
 from .exceptions import InvalidDefinition
 from .i18n import _
 from .invoke import normalize_invoke_callbacks
+from .library_names import LIBRARY_NAMES
 from .transition import Transition
 from .transition_list import TransitionList
 from .utils import humanize_id
@@ -244,6 +245,9 @@ class State:
     class Parallel(metaclass=NestedStateFactory, parallel=True):
         "Uses the class namespace to build a :ref:`State` instance of a parallel state"
 
+    _may_replace_library = True
+    """False when the id came as data, or names a library attribute that a state cannot replace."""
+
     def __init__(
         self,
         name: str = "",
@@ -349,6 +353,11 @@ class State:
         self._hash = hash((str(self.name), self._id))
 
         return self
+
+    @property
+    def _has_shortcut(self) -> bool:
+        """Whether the machine exposes the state as the attribute named by its id."""
+        return self._may_replace_library or self._id not in LIBRARY_NAMES
 
     @property
     def to(self) -> _ToState:
