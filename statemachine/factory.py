@@ -158,8 +158,10 @@ class StateMachineMetaclass(type):
             if s.states:
                 cls._initials_by_document_order(s, order)
 
-        initials = [s for s in parent.states if s.initial] or [parent.states[0]]
-        initials[0]._initial = True
+        first = [s for s in parent.states if not s.is_history][:1]
+        initials = [s for s in parent.states if s.initial] or first
+        for initial in initials:
+            initial._initial = True
 
         # If parent already has a multi-target initial transition (e.g., from SCXML initial
         # attribute targeting multiple parallel regions), don't create default initial transitions.

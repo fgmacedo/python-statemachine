@@ -8,10 +8,13 @@ Theme: Gollum's dual personality — remembers which was active.
 """
 
 import pytest
+from statemachine.exceptions import InvalidDefinition
+from statemachine.orderedset import OrderedSet
 
 from statemachine import HistoryState
 from statemachine import State
 from statemachine import StateChart
+from statemachine import StateMachine
 from tests.machines.history.deep_memory_of_moria import DeepMemoryOfMoria
 from tests.machines.history.gollum_personality import GollumPersonality
 from tests.machines.history.gollum_personality_default_gollum import GollumPersonalityDefaultGollum
@@ -262,3 +265,168 @@ class TestHistoryDefaultEntry:
         await sm_runner.send(sm, "back")
 
         assert {"top", "region", "r1"} == set(sm.configuration_values)
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize("base", [StateChart, StateMachine])
+@pytest.mark.parametrize("kind", ["shallow", "deep"])
+class TestTopLevelHistory:
+    """The chart is never exited, so a history of its own always stands for its default."""
+
+    async def test_without_default_enters_the_initial_state(self, sm_runner, base, kind):
+        class Road(base):
+            validate_trap_states = False
+
+            class shire(State.Compound, initial=True):
+                bag_end = State(initial=True)
+                pub = State()
+                walk = bag_end.to(pub)
+
+            bree = State()
+            last = HistoryState(type=kind)
+            leave = shire.to(bree)
+            back = bree.to(last)
+
+        sm = await sm_runner.start(Road)
+        await sm_runner.send(sm, "walk")
+        await sm_runner.send(sm, "leave")
+        await sm_runner.send(sm, "back")
+        assert set(sm.configuration_values) == {"shire", "bag_end"}
+
+        await sm_runner.send(sm, "leave")
+        assert set(sm.configuration_values) == {"bree"}
+
+    async def test_declared_first_is_not_the_initial_state(self, sm_runner, base, kind):
+        class Road(base):
+            validate_trap_states = False
+            last = HistoryState(type=kind)
+            shire = State()
+            bree = State()
+            leave = shire.to(bree)
+            back = bree.to(last)
+
+        assert Road.initial_state is Road.shire
+        sm = await sm_runner.start(Road)
+        assert set(sm.configuration_values) == {"shire"}
+        await sm_runner.send(sm, "leave")
+        await sm_runner.send(sm, "back")
+        assert set(sm.configuration_values) == {"shire"}
+
+    async def test_final_state_requires_turning_off_both_validations(self, sm_runner, base, kind):
+        def road(**validations):
+            shire, bree, end = State(initial=True), State(), State(final=True)
+            last = HistoryState(type=kind)
+            attrs = {
+                "shire": shire,
+                "bree": bree,
+                "end": end,
+                "last": last,
+                "leave": shire.to(bree),
+                "back": bree.to(last),
+                "stop": bree.to(end),
+            }
+            return type(base)("Road", (base,), {**attrs, **validations})
+
+        with pytest.raises(InvalidDefinition, match="no path to a final state: .'last'."):
+            road(validate_trap_states=False)
+
+        chart = road(validate_trap_states=False, validate_final_reachability=False)
+        sm = await sm_runner.start(chart)
+        await sm_runner.send(sm, "leave")
+        await sm_runner.send(sm, "back")
+        assert set(sm.configuration_values) == {"shire"}
+
+    async def test_default_transition_wins_over_the_initial_state(self, sm_runner, base, kind):
+        class Road(base):
+            shire = State(initial=True)
+            bree = State()
+            rivendell = State()
+            last = HistoryState(type=kind)
+            default = last.to(rivendell)
+            leave = shire.to(bree) | rivendell.to(bree)
+            back = bree.to(last)
+
+        sm = await sm_runner.start(Road)
+        await sm_runner.send(sm, "leave")
+        await sm_runner.send(sm, "back")
+        assert set(sm.configuration_values) == {"rivendell"}
+
+    async def test_default_transition_actions_run_before_its_target_is_entered(
+        self, sm_runner, base, kind
+    ):
+        log = []
+
+        class Road(base):
+            shire = State(initial=True)
+            bree = State()
+
+            class rivendell(State.Compound):
+                hall = State(initial=True)
+                council = State()
+                gather = hall.to(council)
+
+            last = HistoryState(type=kind)
+            default = last.to(rivendell.council, on="remember")
+            leave = shire.to(bree) | rivendell.to(bree)
+            back = bree.to(last, on="turn_around")
+
+            def turn_around(self):
+                log.append("turn_around")
+
+            def remember(self, previous_configuration, new_configuration):
+                log.append("remember")
+                assert {s.id for s in previous_configuration} == {"bree"}
+                assert {s.id for s in new_configuration} == {"rivendell", "council"}
+
+            def on_exit_state(self, state):
+                log.append(f"exit {state.id}")
+
+            def on_enter_state(self, state):
+                log.append(f"enter {state.id}")
+
+        sm = await sm_runner.start(Road)
+        await sm_runner.send(sm, "leave")
+        for _ in range(2):
+            log.clear()
+            await sm_runner.send(sm, "back")
+            assert log == [
+                "exit bree",
+                "turn_around",
+                "remember",
+                "enter rivendell",
+                "enter council",
+            ]
+            await sm_runner.send(sm, "leave")
+
+
+def test_chart_with_only_a_history_state_has_no_initial_state():
+    with pytest.raises(InvalidDefinition, match="one and only one initial state"):
+
+        class Road(StateChart):
+            last = HistoryState()
+
+
+async def test_history_that_recorded_no_state_still_exits_the_source(sm_runner):
+    """A region restored without any active child records nothing on exit."""
+
+    class War(StateChart):
+        class war(State.Parallel, initial=True):
+            class gondor(State.Compound):
+                siege = State(initial=True)
+                last = HistoryState()
+
+            class rohan(State.Compound):
+                muster = State(initial=True)
+
+        peace = State()
+        treaty = war.to(peace)
+        betrayal = peace.to(war.gondor.last)
+
+    class Model:
+        state = OrderedSet(["war", "gondor", "rohan", "muster"])
+
+    sm = await sm_runner.start(War, model=Model())
+    await sm_runner.send(sm, "treaty")
+    assert sm.history_values["last"] == []
+    await sm_runner.send(sm, "betrayal")
+    assert set(sm.configuration_values) == set()
