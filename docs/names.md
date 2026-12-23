@@ -137,8 +137,10 @@ A method with the name of a `StateChart` attribute overrides it, as in any Pytho
 
 A method declared in a nested body is shared with the whole chart, unless another body, a state,
 an event or the library has the name. A helper named `send` is then found by name only from the
-states of its body, and `sm.send()` still sends events. The same goes for a `__str__` or another
-special method that `StateChart` has: declare it in the chart's class body to change the chart. See {ref}`nested-callback-names`.
+states of its body, and `sm.send()` still sends events. See {ref}`nested-callback-names`.
+
+A nested `__str__`, or another special method that `StateChart` has, does not change the chart, and
+emits the warning. Declare it in the chart's class body.
 
 
 ## Other clashes that warn

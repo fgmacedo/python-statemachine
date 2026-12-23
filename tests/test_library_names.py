@@ -21,6 +21,7 @@ from statemachine.mixins import MachineMixin
 from statemachine.states import States
 
 from statemachine import Event
+from statemachine import HistoryState
 from statemachine import State
 from statemachine import StateChart
 from statemachine import StateMachine
@@ -554,6 +555,46 @@ class TestEvents:
         sm = Order()
         sm.raise_()
         assert sm.configuration_values == {"b"}
+
+    @pytest.mark.parametrize("event", ["helper", "report", "raise_"])
+    def test_transition_from_an_inherited_history_state_declares_no_event(self, event):
+        class Base(StateChart):
+            class outer(State.Compound):
+                a = State(initial=True)
+                b = State()
+                go = a.to(b)
+                h = HistoryState()
+
+            c = State(final=True)
+            leave = outer.to(c)
+
+            def helper(self):
+                return "helper"
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+
+            class Order(Base):
+                Base.outer.h.to(Base.outer.b, event=event)
+
+        assert {e.id for e in Order.events} == {e.id for e in Base.events}
+        assert getattr(Order, event, None) is getattr(Base, event, None)
+        assert Order().helper() == "helper"
+
+    def test_event_of_a_history_state_does_not_warn_next_to_another_clash(self):
+        with pytest.warns(NameClashWarning) as caught:
+
+            class Order(StateChart):
+                class outer(State.Compound):
+                    a = State(initial=True)
+                    h = HistoryState()
+                    h.to(a, event="raise_")
+
+                b = State(final=True)
+                name = outer.to(b)
+
+        assert [str(w.message).split("'")[1] for w in caught] == ["name"]
+        assert [e.id for e in Order.events] == ["name"]
 
     def test_class_created_inside_the_body_that_adds_the_event(self, base):
         with pytest.warns(NameClashWarning) as caught:

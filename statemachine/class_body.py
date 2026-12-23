@@ -1,6 +1,7 @@
 """Reading of class bodies, the same for a chart and for a compound state."""
 
 from collections.abc import Iterable
+from collections.abc import Iterator
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 from typing import Any
@@ -22,14 +23,15 @@ WRITTEN_BY_PYTHON = "__annotate_func__"
 """The only callable that the interpreter puts in a class body, since Python 3.14."""
 
 
-def events_by_transition(bases: "Iterable[type]") -> "dict[Transition, list[Event]]":
-    """Return the events of each transition that leaves a state of the charts in ``bases``."""
-    return {
-        transition: list(transition.events)
-        for base in bases
-        for state in iterate_states(getattr(base, "states", ()))
-        for transition in state.transitions
-    }
+def _events_on_transitions(bases: "Iterable[type]") -> "Iterator[tuple[Transition, Event]]":
+    """Pair each event of the charts in ``bases`` with each transition it triggers.
+
+    The transitions of a history state are left out: they declare no event of the chart.
+    """
+    for base in bases:
+        for state in iterate_states(getattr(base, "states", ())):
+            if not state.is_history:
+                yield from ((t, event) for t in state.transitions for event in t.events)
 
 
 class ClassBody(dict):
@@ -51,7 +53,7 @@ class ClassBody(dict):
         """States and events whose ids come from a document, by id. They never warn about an id,
         and never replace a library attribute."""
         self._bases = bases
-        self._inherited = events_by_transition(bases)
+        self._inherited = set(_events_on_transitions(bases))
 
     def __setitem__(self, key: str, value: Any) -> None:
         if key in self and self[key] is not value:
@@ -62,10 +64,7 @@ class ClassBody(dict):
         """The events on transitions of the inherited states that were not there when the body
         opened."""
         return [
-            event
-            for transition, events in events_by_transition(self._bases).items()
-            for event in events
-            if event not in self._inherited.get(transition, ())
+            pair[1] for pair in _events_on_transitions(self._bases) if pair not in self._inherited
         ]
 
 
@@ -136,15 +135,22 @@ def declared_transitions(declarations: "Iterable[Declaration]") -> "list[Transit
     return found
 
 
+_KIND_LABELS = {
+    "state": _("a state"),
+    "event": _("an event"),
+    "function": _("a function"),
+    "other": _("another value"),
+}
+
+
 def _kind_of(declaration: Declaration) -> str:
-    kind: str = _("another value")
     if declaration.states:
-        kind = _("a state")
-    elif declaration.events:
-        kind = _("an event")
-    elif callable(declaration.value):
-        kind = _("a function")
-    return kind
+        return "state"
+    if declaration.events:
+        return "event"
+    if callable(declaration.value):
+        return "function"
+    return "other"
 
 
 def _needs_event(transition: Transition) -> bool:
@@ -179,26 +185,26 @@ def check_rebound_names(body: ClassBody) -> None:
 
         old_kind, new_kind = _kind_of(old), _kind_of(new)
         hint = _("Give each one its own name.")
-        if old_kind == _("an event"):
+        if old_kind == "event":
             if new.callback_name and not new.events:
                 hint = _("The decorator already adds the function to the transition: rename it.")
-            elif new_kind == _("a function"):
+            elif new_kind == "function":
                 hint = _(
                     "To run the function when the event fires, decorate it with the transition "
                     "(@source.to(target)) or name it on_{}."
                 ).format(key)
-            elif new_kind == _("an event"):
+            elif new_kind == "event":
                 hint = _(
                     "To trigger all the transitions with one event, combine them with '|'. "
                     "To leave them without an event, do not assign them to a name."
                 )
-            elif new_kind == _("another value") and not hasattr(type(new.value), "__get__"):
+            elif new_kind == "other" and not hasattr(type(new.value), "__get__"):
                 hint = _(
                     "To leave the transition without an event, do not assign it to a name: "
                     "write only source.to(target)."
                 )
         raise InvalidDefinition(
             _("'{}' is bound twice in the body of {}: first to {}, then to {}. {}").format(
-                key, body.owner, old_kind, new_kind, hint
+                key, body.owner, _KIND_LABELS[old_kind], _KIND_LABELS[new_kind], hint
             )
         )

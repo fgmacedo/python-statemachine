@@ -190,7 +190,8 @@ def _warn_event_names(
     if not LIBRARY_NAMES.isdisjoint(chart._events):
         ids.update((event.id, event.id) for event in added_to_inherited)
         for transition in declared_transitions(declarations):
-            ids.update((event.id, event.id) for event in transition.events)
+            # An event only on the transition of a history state is not one of the chart.
+            ids.update((e.id, e.id) for e in transition.events if e.id in chart._events)
     for declared in declarations:
         for event in declared.events:
             ids[declared.name] = ids[event.id] = event.id

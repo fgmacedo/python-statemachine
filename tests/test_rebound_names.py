@@ -12,6 +12,7 @@ from statemachine import Event
 from statemachine import HistoryState
 from statemachine import State
 from statemachine import StateChart
+from statemachine import class_body
 
 
 def _then_function(ns, a, z):
@@ -90,6 +91,17 @@ class TestReboundEvent:
                     def go(self): ...  # noqa: F811
 
         assert str(exc_info.value) == f"'go' is bound twice in the body of step: {FUNCTION_HINT}"
+
+    def test_hint_does_not_depend_on_the_translated_words(self, monkeypatch):
+        labels = dict.fromkeys(class_body._KIND_LABELS, "algo")
+        monkeypatch.setattr(class_body, "_KIND_LABELS", labels)
+        with pytest.raises(InvalidDefinition, match="first to algo, then to algo.*combine them"):
+
+            class Job(StateChart):
+                a = State(initial=True)
+                z = State(final=True)
+                go = a.to(z)
+                go = a.to(z)
 
     def test_event_then_another_event(self):
         with pytest.raises(InvalidDefinition, match="first to an event, then to an event.*'|'"):
