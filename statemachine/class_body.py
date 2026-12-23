@@ -22,11 +22,25 @@ WRITTEN_BY_PYTHON = "__annotate_func__"
 """The only callable that the interpreter puts in a class body, since Python 3.14."""
 
 
+def events_by_transition(bases: "Iterable[type]") -> "dict[Transition, list[Event]]":
+    """Return the events of each transition that leaves a state of the charts in ``bases``."""
+    return {
+        transition: list(transition.events)
+        for base in bases
+        for state in iterate_states(getattr(base, "states", ()))
+        for transition in state.transitions
+    }
+
+
 class ClassBody(dict):
     """Class namespace that remembers each value replaced by a second binding of its name."""
 
     def __init__(
-        self, owner: str, nested: bool = False, data: "Sequence[dict[str, Any]]" = ()
+        self,
+        owner: str,
+        bases: "Sequence[type]" = (),
+        nested: bool = False,
+        data: "Sequence[dict[str, Any]]" = (),
     ) -> None:
         super().__init__()
         self.owner = owner
@@ -36,11 +50,23 @@ class ClassBody(dict):
         self.data = data
         """States and events whose ids come from a document, by id. They never warn about an id,
         and never replace a library attribute."""
+        self._bases = bases
+        self._inherited = events_by_transition(bases)
 
     def __setitem__(self, key: str, value: Any) -> None:
         if key in self and self[key] is not value:
             self.replaced.append((key, self[key], value))
         super().__setitem__(key, value)
+
+    def events_added_to_inherited(self) -> list[Event]:
+        """The events on transitions of the inherited states that were not there when the body
+        opened."""
+        return [
+            event
+            for transition, events in events_by_transition(self._bases).items()
+            for event in events
+            if event not in self._inherited.get(transition, ())
+        ]
 
 
 class Declaration(NamedTuple):
@@ -111,13 +137,14 @@ def declared_transitions(declarations: "Iterable[Declaration]") -> "list[Transit
 
 
 def _kind_of(declaration: Declaration) -> str:
+    kind: str = _("another value")
     if declaration.states:
-        return "a state"
-    if declaration.events:
-        return "an event"
-    if callable(declaration.value):
-        return "a function"
-    return "another value"
+        kind = _("a state")
+    elif declaration.events:
+        kind = _("an event")
+    elif callable(declaration.value):
+        kind = _("a function")
+    return kind
 
 
 def _needs_event(transition: Transition) -> bool:
@@ -152,20 +179,20 @@ def check_rebound_names(body: ClassBody) -> None:
 
         old_kind, new_kind = _kind_of(old), _kind_of(new)
         hint = _("Give each one its own name.")
-        if old_kind == "an event":
+        if old_kind == _("an event"):
             if new.callback_name and not new.events:
                 hint = _("The decorator already adds the function to the transition: rename it.")
-            elif new_kind == "a function":
+            elif new_kind == _("a function"):
                 hint = _(
                     "To run the function when the event fires, decorate it with the transition "
                     "(@source.to(target)) or name it on_{}."
                 ).format(key)
-            elif new_kind == "an event":
+            elif new_kind == _("an event"):
                 hint = _(
                     "To trigger all the transitions with one event, combine them with '|'. "
                     "To leave them without an event, do not assign them to a name."
                 )
-            elif new_kind == "another value" and not hasattr(type(new.value), "__get__"):
+            elif new_kind == _("another value") and not hasattr(type(new.value), "__get__"):
                 hint = _(
                     "To leave the transition without an event, do not assign it to a name: "
                     "write only source.to(target)."

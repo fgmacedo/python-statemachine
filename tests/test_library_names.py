@@ -2,9 +2,11 @@ import copy
 import pickle
 import sys
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from inspect import getattr_static
 from inspect import isawaitable
+from threading import Barrier
 
 import pytest
 from statemachine.contrib.diagram import DotGraphMachine
@@ -75,6 +77,21 @@ def chart_with_event(name, base=StateChart, **attrs):
     with pytest.warns(NameClashWarning) as caught:
         chart = type(base)("Order", (base,), {"aa": aa, "zz": zz, name: aa.to(zz), **attrs})
     return chart, [str(w.message) for w in caught if w.category is NameClashWarning]
+
+
+def subclass_with_transition(base, source, name, spelling):
+    """Declare a transition from a state of ``base``, with an event called ``name``."""
+
+    class Order(base):
+        x = State(final=True)
+        if spelling == "event":
+            source.to(x, event=name)
+        elif spelling == "event and name":
+            other = source.to(x, event=name)
+        else:
+            locals()[name] = source.to(x)
+
+    return Order
 
 
 class Recorder:
@@ -452,17 +469,8 @@ class TestEvents:
             leave = outer.to(b)
 
         source = Base.outer.states[0] if nested else Base.a
-        x = State(final=True)
-        body = {"x": x}
-        if spelling == "name":
-            body[name] = source.to(x)
-        else:
-            transitions = source.to(x, event=name)
-            if spelling == "event and name":
-                body["other"] = transitions
-
         with pytest.warns(NameClashWarning) as caught:
-            chart = type(Base)("Order", (Base,), body)
+            chart = subclass_with_transition(Base, source, name, spelling)
         assert len(caught) == 1
         replaces = name in REPLACEABLE_BY_EVENT
         outcome = "replaces the library" if replaces else f"gets no {name!r} shortcut"
@@ -498,24 +506,91 @@ class TestEvents:
                 b = State(final=True)
                 go = a.to(b)
 
-        x = State(final=True)
-        body = {"x": x}
-        a = base.states_map["a"]
-        transitions = a.to(x) if spelling == "name" else a.to(x, event=name)
-        if spelling != "event":
-            body["other" if spelling == "event and name" else name] = transitions
-
+        source = base.states_map["a"]
         with warnings.catch_warnings():
             warnings.simplefilter("error" if rejected else "ignore")
             if rejected:
                 with pytest.raises(NameClashWarning):
-                    type(base)("One", (base,), body)
+                    subclass_with_transition(base, source, name, spelling)
             else:
-                type(base)("One", (base,), body)
+                subclass_with_transition(base, source, name, spelling)
 
             warnings.simplefilter("error")
-            two = type(base)("Two", (base,), {})
-        assert two.name == two().name == "Two"
+
+            class Two(base): ...
+
+        assert Two.name == Two().name == "Two"
+        assert name in [event.id for event in Two.events]
+
+    @pytest.fixture()
+    def base(self):
+        class Base(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+        return Base
+
+    def test_event_added_to_an_inherited_transition(self, base):
+        with pytest.warns(NameClashWarning, match="Event 'raise_' of Order replaces"):
+
+            class Order(base):
+                base.a.transitions.add_event("raise_")
+
+        sm = Order()
+        sm.raise_()
+        assert sm.configuration_values == {"b"}
+
+    @pytest.mark.parametrize("mixin_first", [True, False])
+    def test_transition_from_an_inherited_state_with_several_bases(self, base, mixin_first):
+        class Mixin: ...
+
+        bases = (Mixin, base) if mixin_first else (base, Mixin)
+        with pytest.warns(NameClashWarning, match="Event 'raise_' of Order replaces"):
+
+            class Order(*bases):
+                base.a.to(base.b, event="raise_")
+
+        sm = Order()
+        sm.raise_()
+        assert sm.configuration_values == {"b"}
+
+    def test_class_created_inside_the_body_that_adds_the_event(self, base):
+        with pytest.warns(NameClashWarning) as caught:
+
+            class Order(base):
+                base.a.to(base.b, event="raise_")
+
+                class Inner(base): ...
+
+        assert ["of Order replaces" in str(w.message) for w in caught] == [True]
+        assert not isinstance(Order.Inner.raise_, Event)
+        sm = Order()
+        sm.raise_()
+        assert sm.configuration_values == {"b"}
+
+    def test_bodies_open_at_the_same_time_in_two_threads(self, base):
+        opened = Barrier(2)
+
+        def declare(_):
+            class Order(base):
+                opened.wait(timeout=5)
+                base.a.to(base.b, event="raise_")
+                opened.wait(timeout=5)
+
+            return Order
+
+        with pytest.warns(NameClashWarning), ThreadPoolExecutor(2) as pool:
+            charts = list(pool.map(declare, range(2)))
+        assert [isinstance(chart.raise_, Event) for chart in charts] == [True, True]
+
+    @pytest.mark.filterwarnings("error::statemachine.exceptions.NameClashWarning")
+    def test_class_without_a_body_declares_nothing_on_inherited_states(self, base):
+        base.a.to(base.b, event="raise_")
+        sm = type(base)("Order", (base,), {})()
+        assert not isinstance(sm.raise_, Event)
+        sm.send("raise_")
+        assert sm.configuration_values == {"b"}
 
     def test_event_named_on_the_transition(self):
         with pytest.warns(NameClashWarning, match="Event 'model' of Order"):
@@ -585,24 +660,24 @@ class TestInheritance:
             states={"a": {"initial": True, "on": {name: [{"target": "b"}]}}, "b": {}},
             validate_trap_states=False,
         )
-        c = State(final=True)
-        document.states_map["b"].to(d := State())
-        d.to(c, event=name)
         with pytest.warns(NameClashWarning, match=f"Event '{name}' of Order .*{outcome}"):
-            type(document)("Order", (document,), {"c": c, "d": d})
 
-    @pytest.mark.parametrize("assigned", [True, False])
-    def test_transition_from_a_document_state_names_a_document_event(self, assigned):
+            class Order(document):
+                c = State(final=True)
+                d = State()
+                document.states_map["b"].to(d)
+                d.to(c, event=name)
+
+    @pytest.mark.parametrize("spelling", ["event", "event and name"])
+    def test_transition_from_a_document_state_names_a_document_event(self, spelling):
         document = create_machine_class_from_definition(
             "Document",
             states={"a": {"initial": True, "on": {"name": [{"target": "b"}]}}, "b": {}},
             validate_trap_states=False,
         )
-        c = State(final=True)
-        transitions = document.states_map["b"].to(c, event="name")
-        body = {"c": c, **({"other": transitions} if assigned else {})}
+        source = document.states_map["b"]
         with pytest.warns(NameClashWarning, match="Event 'name' of Order replaces"):
-            chart = type(document)("Order", (document,), body)
+            chart = subclass_with_transition(document, source, "name", spelling)
         assert isinstance(chart().name, Event)
 
     @pytest.mark.parametrize("name", ["raise_", "send", "is_terminated", "name"])

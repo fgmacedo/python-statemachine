@@ -57,9 +57,9 @@ The state or event works by id, and the class definition emits a `NameClashWarni
 what happens to the attribute:
 
 - For most names the library attribute stays, and the state or event gets no shortcut.
-- For names that already replaced the library attribute in earlier versions, such as `name`,
-  `id` or `raise_`, the state or event still replaces it. When the attribute is a
-  setting, such as `catch_errors_as_events`, the setting is then read as enabled.
+- For names that the library can do without, such as `name`, `id` or `raise_`, the state or event
+  replaces the attribute, as in earlier versions. When the attribute is a setting, such as
+  `catch_errors_as_events`, the setting is then read as enabled.
 
 ```py
 >>> import warnings
@@ -137,7 +137,8 @@ A method with the name of a `StateChart` attribute overrides it, as in any Pytho
 
 A method declared in a nested body is shared with the whole chart, unless another body, a state,
 an event or the library has the name. A helper named `send` is then found by name only from the
-states of its body, and `sm.send()` still sends events. See {ref}`nested-callback-names`.
+states of its body, and `sm.send()` still sends events. The same goes for a `__str__` or another
+special method that `StateChart` has: declare it in the chart's class body to change the chart. See {ref}`nested-callback-names`.
 
 
 ## Other clashes that warn

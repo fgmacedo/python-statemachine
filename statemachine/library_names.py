@@ -128,7 +128,7 @@ def warn_clash(message: str) -> None:
 
 
 def kept_message(
-    subject: str, name: str, hint: str, owner: str, attribute: str = "a library attribute"
+    subject: str, name: str, hint: str, owner: str, attribute: str = _("a library attribute")
 ) -> str:
     message: str = _("{} has the name of {}, so {} gets no {!r} shortcut. {}")
     return message.format(subject, attribute, owner, name, hint)

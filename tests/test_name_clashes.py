@@ -193,14 +193,21 @@ class TestDundersOfANestedBody:
 
     def test_annotations_are_not_a_callback(self):
         class Order(StateChart):
-            class outer(State.Compound):
-                a: State = State(initial=True)
-                b: State = State(final=True)
-                go = a.to(b)
+            total: int = 0
 
-        assert Order.outer._scoped_callbacks == {}
-        assert not [name for name in vars(Order) if name.startswith("__annotat")]
-        assert Order().configuration_values == {"outer", "a"}
+            class first(State.Compound):
+                note: str = ""
+                a: State = State(initial=True)
+
+            class second(State.Compound):
+                note: str = ""
+                b: State = State(initial=True)
+
+            go = first.to(second)
+
+        assert Order.first._scoped_callbacks == {}
+        assert Order.__annotations__ == {"total": int}
+        assert Order().configuration_values == {"first", "a"}
 
 
 def test_engine_hook_is_a_deliberate_override():
