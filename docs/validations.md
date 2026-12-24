@@ -299,8 +299,8 @@ transitions are collected into another event. So does rebinding plain attributes
 a callback that comes from elsewhere, such as a method of the model.
 
 A method that nothing else uses, neither a callback nor a `property`, is discarded when an event or
-a state takes its name, later in the same class body or, for an event, in a base class. That emits a `NameClashWarning`, a
-`UserWarning` from `statemachine.exceptions`:
+a state takes its name, later in the same class body or, for an event, in a base class. That emits
+a `NameClashWarning`, a `UserWarning` from `statemachine.exceptions`:
 
 ```py
 >>> import warnings

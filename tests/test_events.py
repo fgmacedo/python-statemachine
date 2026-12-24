@@ -425,6 +425,25 @@ class TestPlaceholderInANestedBody:
         await sm_runner.send(sm, "submit")
         assert "b" in sm.configuration_values
 
+    @pytest.mark.filterwarnings("error")
+    async def test_event_with_the_id_of_an_outer_state(self, sm_runner):
+        class Order(StateChart):
+            class outer(State.Compound):
+                a = State(initial=True)
+                b = State()
+                z = Event(name="Zed")
+                a.to(b, event=z)
+
+            z = State(final=True)
+            leave = outer.to(z)
+
+        sm = await sm_runner.start(Order)
+        assert isinstance(Order.z, Event)
+        await sm_runner.send(sm, "z")
+        assert "b" in sm.configuration_values
+        await sm_runner.send(sm, "leave")
+        assert sm.states["z"].is_active
+
     @pytest.mark.parametrize("event", ["foo", "bar", "baz"])
     async def test_list_of_events(self, sm_runner, event):
         class Order(StateChart):
