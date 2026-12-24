@@ -415,6 +415,22 @@ class TestEventAddedByAStep:
 
         assert Order.raise_ is Order._events["raise_"]
 
+    def test_after_the_inherited_ones(self, base):
+        class Meta(StateMachineMetaclass):
+            def add_inherited(cls, bases):
+                super().add_inherited(bases)
+                state = cls.states[0]
+                state.to(state, event="cancel_event")
+                cls.add_event(Event("cancel_event"))
+
+        for _ in range(2):
+            with pytest.warns(NameClashWarning, match="Event 'cancel_event' of Order replaces"):
+
+                class Order(base, metaclass=Meta): ...
+
+            assert Order.cancel_event is Order._events["cancel_event"]
+
+    @pytest.mark.filterwarnings("ignore::statemachine.exceptions.NameClashWarning")
     def test_after_the_class_creation(self, base):
         class Order(base): ...
 

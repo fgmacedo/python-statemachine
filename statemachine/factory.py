@@ -62,11 +62,23 @@ def _warn_state_names(cls: "StateMachineMetaclass", declarations: "Iterable[Decl
                 warn_clash(kept_message(subject, name, hint, cls.__name__))
 
 
-def _warn_event_names(cls: "StateMachineMetaclass", body: ClassBody) -> None:
-    if LIBRARY_NAMES.isdisjoint((*cls._events, *body)):
-        return
+def _has_event(cls: type, name: str) -> bool:
+    is_declared = name in getattr(cls, "_events", ()) and name not in cls._unbound_events  # type: ignore[attr-defined]
+    return is_declared or isinstance(getattr_static(cls, name, None), Event)
+
+
+def _warn_event_names(
+    cls: "StateMachineMetaclass", declarations: "Sequence[Declaration]", bases: "tuple[type, ...]"
+) -> None:
+    """Warn about the library names that mean an event in ``cls`` and in none of ``bases``."""
+    ids = {event.id: event.id for event in cls._events.values()}
+    ids.update((d.name, event.id) for d in declarations for event in d.events)
     send_is_an_event = isinstance(getattr_static(cls, "send", None), Event)
-    for name, event_id in body.event_names().items():
+    for name, event_id in ids.items():
+        if name not in LIBRARY_NAMES or name in cls._unbound_events:
+            continue
+        if any(_has_event(base, name) for base in bases):
+            continue
         subject = _("Event {!r} of {}").format(name, cls.__name__)
         if isinstance(getattr_static(cls, name, None), Event):
             warn_clash(replaced_message(subject, name))
@@ -230,7 +242,7 @@ class StateMachineMetaclass(type):
     def __prepare__(  # type: ignore[override]
         mcs, classname: str, bases: "tuple[type, ...]", /, **kwargs: Any
     ) -> ClassBody:
-        return ClassBody(classname, bases)
+        return ClassBody(classname)
 
     validate_disconnected_states: bool = True
     """If `True`, the state machine will validate that there are no unreachable states."""
@@ -288,7 +300,7 @@ class StateMachineMetaclass(type):
         cls._protected_attrs: set = set()
         cls._state_shortcuts: set[str] = set()
         """Ids of the states that a machine exposes as attributes."""
-        cls._unbound_events: set[str] = body.inherited_without_shortcut(bases)
+        cls._unbound_events: set[str] = body.unbound_events(bases)
         """Library names that `add_event` does not set as attributes."""
         cls._events_to_update: dict[Event, list[Event]] = {}
         cls._specs = CallbackSpecList()
@@ -297,7 +309,6 @@ class StateMachineMetaclass(type):
         )
         type(cls)._warn_deprecated_attributes(bases, body)
         type(cls).add_inherited(cls, bases)
-        cls._unbound_events = body.document_event_names()
         type(cls).add_from_attributes(cls, body)
         type(cls)._collect_class_listeners(cls, body, bases)
         type(cls)._update_event_references(cls)
@@ -306,7 +317,7 @@ class StateMachineMetaclass(type):
         cls.__statechart__ = root
         _check_rebound_names(cls, body)
         _warn_state_names(cls, declarations)
-        _warn_event_names(cls, body)
+        _warn_event_names(cls, declarations, bases)
         if not body.data:
             _warn_discarded_attributes(cls, declarations)
 
@@ -650,14 +661,10 @@ class StateMachineMetaclass(type):
         if transitions is not None:
             transitions._on_event_defined(event=event, states=list(cls.states))
 
-        is_new = event not in cls._events
-        if is_new:
+        if event not in cls._events:
             cls._events[event.id] = event
-        elif event.id in LIBRARY_NAMES:
-            # `add_inherited` may have left the name to the library.
-            is_new = not isinstance(getattr_static(cls, event.id, None), Event)
-        if is_new and has_shortcut(cls, event.id, event):
-            setattr(cls, event.id, cls._events[event.id])
+            if has_shortcut(cls, event.id, event):
+                setattr(cls, event.id, event)
 
         if old_event is not None:
             cls._events_to_update.setdefault(old_event, []).append(event)
