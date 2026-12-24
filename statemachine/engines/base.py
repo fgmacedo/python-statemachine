@@ -18,6 +18,7 @@ from ..event_data import EventData
 from ..event_data import TriggerData
 from ..exceptions import InvalidDefinition
 from ..exceptions import TransitionNotAllowed
+from ..factory import root_state
 from ..invoke import InvokeManager
 from ..orderedset import OrderedSet
 from ..state import HistoryState
@@ -146,6 +147,7 @@ class BaseEngine:
         self.external_queue = EventQueue()
         self.internal_queue = EventQueue()
         self._sentinel = object()
+        self._root = root_state(type(sm))
         self.running = True
         self._processing = Lock()
         self._cache: dict = {}  # Cache for _get_args_kwargs results
@@ -321,11 +323,11 @@ class BaseEngine:
         states_to_exit = OrderedSet[StateTransition]()
 
         for transition in transitions:
-            if not transition.targets:
-                continue
             domain = self.get_transition_domain(transition)
+            if domain is None:
+                continue
             for state in self.sm.configuration:
-                if domain is None or state.is_descendant(domain):
+                if domain is self._root or state.is_descendant(domain):
                     info = StateTransition(transition=transition, state=state)
                     states_to_exit.add(info)
 
@@ -337,11 +339,15 @@ class BaseEngine:
         1) all states that are exited or entered as a result of taking 'transition' are
            descendants of it
         2) no descendant of it has this property.
+
+        It is the root when no other state qualifies, and ``None`` without a target.
         """
+        if not transition.targets:
+            return None
         states = self.get_effective_target_states(transition)
         source = transition.source
         if not states:
-            return None
+            return self._root
         elif (
             transition.internal
             and source.is_compound
@@ -353,7 +359,7 @@ class BaseEngine:
         elif transition.is_atomic_internal_self:
             return source
         else:
-            return self.find_lcca([transition.source] + list(states))
+            return self.find_lcca([transition.source] + list(states)) or self._root
 
     @staticmethod
     def find_lcca(states: list[State]) -> "State | None":
@@ -392,7 +398,7 @@ class BaseEngine:
                         for state in self.get_effective_target_states(t)
                     )
                 else:
-                    targets.add(cast(State, state.parent))
+                    targets.add(state.parent or self._root)
             else:
                 targets.add(state)
 
@@ -500,6 +506,16 @@ class BaseEngine:
             result += self.sm._callbacks.call(get_key(transition), *args, **kwargs)
 
         return result
+
+    def _execute_default_history_content(
+        self, parent: State, default_history_content: dict[str, Any], trigger_data, **kwargs
+    ):
+        """Run the default transition of a history state of ``parent`` entered in its place."""
+        infos = default_history_content.get(parent.id)
+        if infos:
+            self._execute_transition_content(
+                [info.transition for info in infos], trigger_data, lambda t: t.on.key, **kwargs
+            )
 
     def _prepare_entry_states(
         self,
@@ -628,6 +644,15 @@ class BaseEngine:
         if self.sm.atomic_configuration_update:
             self.sm.configuration = new_configuration
 
+        # The root is never entered, so its default history content runs before its children.
+        self._execute_default_history_content(
+            self._root,
+            default_history_content,
+            trigger_data,
+            previous_configuration=previous_configuration,
+            new_configuration=new_configuration,
+        )
+
         initial_transitions = {i.state.id: i.transition for i in states_for_default_entry}
         for info in ordered_states:
             target = info.state
@@ -651,18 +676,13 @@ class BaseEngine:
             if initial_transition is not None:
                 result += self.sm._callbacks.call(initial_transition.on.key, *args, **kwargs)
 
-            # Handle default history states
-            default_history_transitions = [
-                i.transition for i in default_history_content.get(target.id, [])
-            ]
-            if default_history_transitions:
-                self._execute_transition_content(
-                    default_history_transitions,
-                    trigger_data,
-                    lambda t: t.on.key,
-                    previous_configuration=previous_configuration,
-                    new_configuration=new_configuration,
-                )
+            self._execute_default_history_content(
+                target,
+                default_history_content,
+                trigger_data,
+                previous_configuration=previous_configuration,
+                new_configuration=new_configuration,
+            )
 
             # Mark state for invocation if it has invoke callbacks registered
             if target.invoke.key in self.sm._callbacks:
@@ -690,7 +710,7 @@ class BaseEngine:
         for transition in transitions:
             # Determine the ancestor state (transition domain)
             ancestor = self.get_transition_domain(transition)
-            if ancestor is not None and ancestor in transition.targets:
+            if ancestor in transition.targets:
                 continue
 
             # Process each target state of the transition
@@ -768,7 +788,7 @@ class BaseEngine:
         Those it recorded; else its default transition's targets, whose content runs on entry
         of the parent; else the parent's own default entry.
         """
-        parent = cast(State, state.parent)
+        parent = state.parent or self._root
         if state.id in self.sm.history_values:
             self._debug(
                 "%s History state '%s.%s' %s restoring: '%s'",

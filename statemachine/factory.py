@@ -9,7 +9,6 @@ from .callbacks import CallbackSpecList
 from .callbacks import SpecReference
 from .callbacks import is_unbounded_reference
 from .event import Event
-from .event import _expand_event_id
 from .exceptions import InvalidDefinition
 from .graph import disconnected_states
 from .graph import iterate_states
@@ -18,9 +17,10 @@ from .graph import states_without_path_to_final_states
 from .i18n import _
 from .spec_parser import names_in_boolean_expr
 from .state import State
+from .state import declared_events
+from .state import declared_states
+from .state import decorated_name
 from .states import States
-from .transition import Transition
-from .transition_list import TransitionList
 
 
 def _same_callable(func: Any, other: Any) -> bool:
@@ -33,6 +33,18 @@ def _can_store_apart(existing: Any, owners: list[tuple[State, Any]]) -> bool:
     return all(is_unbounded_reference(func) for _, func in owners) and (
         existing is None or isinstance(existing, Event) or is_unbounded_reference(existing)
     )
+
+
+def _is_root_state(value: Any) -> bool:
+    return isinstance(value, State) and isinstance(value.value, StateMachineMetaclass)
+
+
+def root_state(cls: "StateMachineMetaclass") -> State:
+    """The compound state whose body is the class body of the statechart.
+
+    Its id is reserved, so it never equals a user state, and it is not part of the configuration.
+    """
+    return cls.__statechart__
 
 
 class StateMachineMetaclass(type):
@@ -58,9 +70,13 @@ class StateMachineMetaclass(type):
         registry.register(cls)
         cls.name = cls.__name__
         cls.id = cls.name.lower()
-        # TODO: Experiment with the IDEA of a root state
-        # cls.root = State(id=cls.id, name=cls.name)
         cls.states: States = States()
+        root = State(value=cls)._set_id("__statechart__")
+        root.states = cls.states  # type: ignore[assignment]
+        if _is_root_state(attrs.get(root.id)):
+            # `dataclass(slots=True)`, for one, builds the class again from its `__dict__`.
+            attrs = {key: value for key, value in attrs.items() if key != root.id}
+            delattr(cls, root.id)
         cls.states_map: dict[Any, State] = {}
         """Map of ``state.value`` to the corresponding :ref:`state`."""
 
@@ -77,29 +93,18 @@ class StateMachineMetaclass(type):
         cls.add_from_attributes(attrs)
         cls._collect_class_listeners(attrs, bases)
         cls._update_event_references()
+        if root.id in cls.__dict__ or any(s.id == root.id for s in iterate_states(cls.states)):
+            raise InvalidDefinition(
+                _("The name '{}' is reserved. Rename it in '{}'.").format(root.id, name)
+            )
+        cls.__statechart__ = root
 
         if not cls.states:
             return
 
-        cls._initials_by_document_order(list(cls.states), parent=None)
-
-        initials = [s for s in cls.states if s.initial]
-        parallels = [s.id for s in cls.states if s.parallel]
-        root_only_has_parallels = len(cls.states) == len(parallels)
-
-        if len(initials) != 1 and not root_only_has_parallels:
-            raise InvalidDefinition(
-                _(
-                    "There should be one and only one initial state. "
-                    "Your currently have these: {0}"
-                ).format(", ".join(s.id for s in initials))
-            )
-
-        if initials:
-            cls.initial_state = initials[0]
-        else:  # pragma: no cover
-            cls.initial_state = None
-
+        cls._abstract = False
+        cls._initials_by_document_order(root)
+        cls.initial_state = cls._single_initial_state()
         cls.final_states: list[State] = [state for state in cls.states if state.final]
 
         cls._check()
@@ -153,26 +158,18 @@ class StateMachineMetaclass(type):
 
         return formatter.render(cls, fmt)  # type: ignore[arg-type]
 
-    def _initials_by_document_order(  # noqa: C901
-        cls, states: list[State], parent: "State | None" = None, order: int = 1
-    ):
+    def _initials_by_document_order(cls, parent: State, order: int = 1):
         """Set initial state by document order if no explicit initial state is set"""
-        initials: list[State] = []
-        for s in states:
+        for s in parent.states:
             s.document_order = order
             order += 1
             if s.states:
-                cls._initials_by_document_order(s.states, s, order)
-            if s.initial:
-                initials.append(s)
+                cls._initials_by_document_order(s, order)
 
-        if not initials and states:
-            initial = states[0]
+        first = [s for s in parent.states if not s.is_history][:1]
+        initials = [s for s in parent.states if s.initial] or first
+        for initial in initials:
             initial._initial = True
-            initials.append(initial)
-
-        if not parent:
-            return
 
         # If parent already has a multi-target initial transition (e.g., from SCXML initial
         # attribute targeting multiple parallel regions), don't create default initial transitions.
@@ -186,7 +183,7 @@ class StateMachineMetaclass(type):
         if not parent.parallel:
             return
 
-        for state in states:
+        for state in parent.states:
             state._initial = True
             if not any(t for t in parent.transitions if t.initial and t.target == state):
                 parent.to(state, initial=True)  # pragma: no cover
@@ -283,31 +280,28 @@ class StateMachineMetaclass(type):
         )
 
     def _check(cls):
-        has_states = bool(cls.states)
-        cls._abstract = not has_states
-
-        # do not validate the base abstract classes
-        if cls._abstract:  # pragma: no cover
-            return
-
-        cls._check_initial_state()
         cls._check_final_states()
         cls._check_disconnected_state()
         cls._check_trap_states()
         cls._check_reachable_final_states()
 
-    def _check_initial_state(cls):
-        initials = [s for s in cls.states if s.initial]
-        if len(initials) != 1:  # pragma: no cover
+    def _single_initial_state(cls) -> State:
+        initials: list[State] = [s for s in cls.states if s.initial]
+        if len(initials) != 1 and all(s.parallel for s in cls.states):
             raise InvalidDefinition(
                 _(
                     "There should be one and only one initial state. "
                     "You currently have these: {!r}"
                 ).format([s.id for s in initials])
             )
-        # TODO: Check if this is still needed
-        # if not initials[0].transitions.transitions:
-        #     raise InvalidDefinition(_("There are no transitions."))
+        if len(initials) != 1:
+            raise InvalidDefinition(
+                _(
+                    "There should be one and only one initial state. "
+                    "Your currently have these: {0}"
+                ).format(", ".join(s.id for s in initials))
+            )
+        return initials[0]
 
     def _check_final_states(cls):
         final_state_with_invalid_transitions = [
@@ -366,6 +360,7 @@ class StateMachineMetaclass(type):
             visited._setup()
 
         cls._protected_attrs = {
+            "__statechart__",
             "_abstract",
             "model",
             "state_field",
@@ -408,44 +403,26 @@ class StateMachineMetaclass(type):
             for event in events:
                 cls.add_event(event=Event(id=event.id, name=event.name))
 
-    def add_from_attributes(cls, attrs):  # noqa: C901
+    def add_from_attributes(cls, attrs):
         for key, value in attrs.items():
-            if isinstance(value, States):
-                cls._add_states_from_dict(value)
-            if isinstance(value, State):
-                cls.add_state(key, value)
-            elif isinstance(value, (Transition, TransitionList)):
-                for event_id in _expand_event_id(key):
-                    cls.add_event(event=Event(transitions=value, id=event_id))
-            elif isinstance(value, (Event,)):
-                event_ids = [value.id] if value._has_real_id else _expand_event_id(key)
-                for event_id in event_ids:
-                    new_event = Event(
-                        transitions=value._transitions,
-                        id=event_id,
-                        name=value.name,
-                        delay=value.delay,
-                        internal=value.internal,
-                    )
-                    cls.add_event(event=new_event, old_event=value)
-                # Ensure the event is accessible by the Python attribute name
-                if key not in event_ids:
-                    setattr(cls, key, new_event)
-            elif getattr(value, "attr_name", None):
-                cls._add_unbounded_callback(key, value)
+            for state in declared_states(key, value):
+                cls.add_state(state.id, state)
 
-    def _add_states_from_dict(cls, states):
-        for state_id, state in states.items():
-            cls.add_state(state_id, state)
+            attr_name = decorated_name(value)
+            if attr_name:
+                # The event takes the name of the function it decorates, which stays
+                # reachable under the unique name the callback machinery looks up.
+                setattr(cls, attr_name, value)
 
-    def _add_unbounded_callback(cls, attr_name, func):
-        # if func is an event, the `attr_name` will be replaced by an event trigger,
-        # so we'll also give the ``func`` a new unique name to be used by the callback
-        # machinery that is stored at ``func.attr_name``
-        setattr(cls, func.attr_name, func)
-        if func.is_event:
-            for event_id in _expand_event_id(attr_name):
-                cls.add_event(event=Event(func._transitions, id=event_id))
+            events, transitions = declared_events(key, value)
+            old_event = value if isinstance(value, Event) else None
+            for event in events:
+                if transitions:
+                    event._transitions = transitions  # pyright: ignore[reportAttributeAccessIssue]
+                cls.add_event(event, old_event=old_event)
+            # Ensure the event is accessible by the Python attribute name
+            if old_event is not None and key not in events:
+                setattr(cls, key, events[-1])
 
     def add_state(cls, id, state: State):
         state._set_id(id)

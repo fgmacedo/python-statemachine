@@ -197,6 +197,15 @@ class AsyncEngine(BaseEngine):
 
         return result
 
+    async def _execute_default_history_content(  # type: ignore[override]
+        self, parent, default_history_content, trigger_data, **kwargs
+    ):
+        infos = default_history_content.get(parent.id)
+        if infos:
+            await self._execute_transition_content(
+                [info.transition for info in infos], trigger_data, lambda t: t.on.key, **kwargs
+            )
+
     async def _exit_states(
         self, enabled_transitions: "list[Transition]", trigger_data: TriggerData
     ) -> "OrderedSet[State]":
@@ -257,6 +266,15 @@ class AsyncEngine(BaseEngine):
         if self.sm.atomic_configuration_update:
             self.sm.configuration = new_configuration
 
+        # The root is never entered, so its default history content runs before its children.
+        await self._execute_default_history_content(
+            self._root,
+            default_history_content,
+            trigger_data,
+            previous_configuration=previous_configuration,
+            new_configuration=new_configuration,
+        )
+
         initial_transitions = {i.state.id: i.transition for i in states_for_default_entry}
         for info in ordered_states:
             target = info.state
@@ -280,18 +298,13 @@ class AsyncEngine(BaseEngine):
                     initial_transition.on.key, *args, **kwargs
                 )
 
-            # Handle default history states
-            default_history_transitions = [
-                i.transition for i in default_history_content.get(target.id, [])
-            ]
-            if default_history_transitions:
-                await self._execute_transition_content(
-                    default_history_transitions,
-                    trigger_data,
-                    lambda t: t.on.key,
-                    previous_configuration=previous_configuration,
-                    new_configuration=new_configuration,
-                )
+            await self._execute_default_history_content(
+                target,
+                default_history_content,
+                trigger_data,
+                previous_configuration=previous_configuration,
+                new_configuration=new_configuration,
+            )
 
             # Mark state for invocation if it has invoke callbacks registered
             if target.invoke.key in self.sm._callbacks:
