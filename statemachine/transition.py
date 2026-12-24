@@ -63,6 +63,8 @@ class Transition:
             self._targets = [target]
         else:
             self._targets = []
+        if len(self._targets) > 1:
+            self._check_history_targets()
         self.internal = internal
         self.initial = initial
         first_target = self._targets[0] if self._targets else None
@@ -99,6 +101,22 @@ class Transition:
             .add(cond, priority=CallbackPriority.INLINE, expected_value=True)
             .add(unless, priority=CallbackPriority.INLINE, expected_value=False)
         )
+
+    def _check_history_targets(self):
+        for history in self._targets:
+            parent = history.parent
+            if not history.is_history or parent is None:
+                continue
+            if any(
+                target is not history and (target is parent or target.is_descendant(parent))
+                for target in self._targets
+            ):
+                raise InvalidDefinition(
+                    _(
+                        "History target {history!r} cannot be combined with its parent "
+                        "{parent!r} or another target within that parent."
+                    ).format(history=history, parent=parent)
+                )
 
     @property
     def target(self) -> "State | None":
