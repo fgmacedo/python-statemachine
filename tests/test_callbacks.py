@@ -480,3 +480,14 @@ class TestVisitConditionFalse:
 
         await executor.async_visit(lambda cb, *a, **kw: visited.append(str(cb)))
         assert visited == []
+
+
+@pytest.mark.parametrize("not_a_callback", [5, True])
+def test_callback_that_is_neither_a_name_nor_callable(not_a_callback):
+    class Chart(StateChart):
+        a = State(initial=True)
+        b = State(final=True)
+        go = a.to(b, on=not_a_callback)
+
+    with pytest.raises(InvalidDefinition, match=f"Did not found name '{not_a_callback}'"):
+        Chart()

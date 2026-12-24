@@ -48,7 +48,7 @@ class CallbackGroup(IntEnum):
     COND = auto()
 
     def build_key(self, specs: "CallbackSpecList") -> str:
-        return f"{self.name}@{id(specs)}"
+        return f"{self._name_}@{id(specs)}"
 
 
 class CallbackSpec:
@@ -81,10 +81,15 @@ class CallbackSpec:
         self.expected_value = expected_value
         self.priority = priority
 
-        if isinstance(func, property):
+        self.may_contain_boolean_expression = False
+        if isinstance(func, str) or not (callable(func) or isinstance(func, property)):
+            self.reference = SpecReference.NAME
+            self.attr_name: str = func
+            self.may_contain_boolean_expression = group is CallbackGroup.COND and not is_convention
+        elif isinstance(func, property):
             self.reference = SpecReference.PROPERTY
-            self.attr_name: str = func and func.fget and func.fget.__name__ or ""
-        elif callable(func):
+            self.attr_name = func and func.fget and func.fget.__name__ or ""
+        else:
             self.reference = SpecReference.CALLABLE
             is_partial = isinstance(func, partial)
             self.is_bounded = is_partial or hasattr(func, "__self__")
@@ -93,15 +98,6 @@ class CallbackSpec:
             if not self.is_bounded:
                 func.attr_name = self.attr_name  # type: ignore[union-attr]
                 func.is_event = is_event  # type: ignore[union-attr]
-        else:
-            self.reference = SpecReference.NAME
-            self.attr_name = func
-
-        self.may_contain_boolean_expression = (
-            not self.is_convention
-            and self.group == CallbackGroup.COND
-            and self.reference == SpecReference.NAME
-        )
 
     def __repr__(self):
         return f"{type(self).__name__}({self.func!r}, is_convention={self.is_convention!r})"
