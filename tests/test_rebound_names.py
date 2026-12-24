@@ -2,6 +2,7 @@
 
 import re
 import warnings
+from functools import partial
 
 import pytest
 from statemachine.exceptions import InvalidDefinition
@@ -332,6 +333,141 @@ class TestReboundState:
         assert [event.id for event in Trip.events] == ["walk", "leave"]
 
 
+def _job(body):
+    class Job(StateChart):
+        a = State(initial=True)
+        z = State(final=True)
+        body(locals(), a, z)
+
+    return Job
+
+
+def _nested_job(body):
+    class Job(StateChart):
+        class step(State.Compound):
+            a = State(initial=True)
+            z = State(final=True)
+            body(locals(), a, z)
+
+    return Job
+
+
+class TestReboundCallback:
+    """The machine is the first parameter of a callback only while it has the name."""
+
+    hint = (
+        "To run it when the event fires, name it on_go. For any other use, give it another name."
+    )
+
+    @pytest.mark.parametrize(("build", "owner"), [(_job, "Job"), (_nested_job, "step")])
+    @pytest.mark.parametrize("has_self", [True, False])
+    def test_event_that_runs_the_function(self, build, owner, has_self):
+        def body(ns, a, z):
+            if has_self:
+
+                def go(self): ...
+            else:
+
+                def go(): ...  # type: ignore[misc]
+
+            ns["go"] = go
+            ns["go"] = a.to(z, on=go)
+
+        with pytest.raises(InvalidDefinition) as exc_info:
+            build(body)
+        assert str(exc_info.value) == (
+            f"'go' is bound twice in the body of {owner}: first to a function that is used as a "
+            f"callback, then to an event. {self.hint}"
+        )
+
+    @pytest.mark.parametrize(
+        "group", ["cond", "unless", "validators", "before", "on", "after", "enter", "exit"]
+    )
+    @pytest.mark.parametrize("decorated", [True, False])
+    @pytest.mark.parametrize("build", [_job, _nested_job])
+    def test_callback_of_another_event_or_state(self, build, decorated, group):
+        def body(ns, a, z):
+            def go(self): ...
+
+            ns["go"] = go
+            is_state_group = group in ("enter", "exit")
+            if decorated:
+                owner = a if is_state_group else a.to(z, event="other")
+                getattr(owner, group)(go)
+            elif is_state_group:
+                ns["other"] = other = State(**{group: go})
+                a.to(other, event="wait")
+                other.to(z, event="resume")
+            else:
+                ns["other"] = a.to(z, **{group: go})
+            ns["go"] = a.to(z)
+
+        with pytest.raises(InvalidDefinition, match="'go' is bound twice.*then to an event"):
+            build(body)
+
+    def test_callback_of_invoke(self):
+        with pytest.raises(InvalidDefinition, match="'load' is bound twice.*name it on_load"):
+
+            class Job(StateChart):
+                z = State(final=True)
+
+                def load(self): ...
+
+                a = State(initial=True, invoke=load)
+                load = a.to(z)
+
+    def test_state_takes_the_name(self):
+        with pytest.raises(InvalidDefinition) as exc_info:
+
+            class Job(StateChart):
+                def busy(self): ...
+
+                busy = State(initial=True, enter=busy)
+                stay = busy.to(busy)
+
+        assert str(exc_info.value) == (
+            "'busy' is bound twice in the body of Job: first to a function that is used as a "
+            "callback, then to a state. To run it when the state is entered, name it "
+            "on_enter_busy. For any other use, give it another name."
+        )
+
+    def test_function_that_declares_an_event_with_another_id(self):
+        with pytest.raises(InvalidDefinition, match="first to a function.*then to an event"):
+
+            class Job(StateChart):
+                a = State(initial=True)
+                z = State(final=True)
+
+                @a.to(z, event="finish")
+                def end(self): ...
+
+                end = a.to(a)  # noqa: F811
+
+    def test_event_with_another_id(self):
+        with pytest.raises(InvalidDefinition, match="'go' is bound twice.*name it on_start"):
+
+            class Job(StateChart):
+                a = State(initial=True)
+                z = State(final=True)
+
+                def go(self): ...
+
+                go = Event(a.to(z, on=go), id="start")
+
+    def test_callback_of_an_inherited_state(self):
+        class Base(StateChart):
+            a = State(initial=True)
+            z = State(final=True)
+            stop = a.to(z)
+
+        with pytest.raises(InvalidDefinition, match="'go' is bound twice in the body of Child"):
+
+            class Child(Base):
+                def go(self): ...
+
+                go = Base.a.to(Base.z, on=go)
+
+
 @pytest.mark.timeout(5)
 class TestLegalRebinding:
     async def test_transitions_collected_in_place_and_in_a_loop(self, sm_runner):
@@ -377,18 +513,147 @@ class TestLegalRebinding:
         sm = await sm_runner.start(Job)
         assert await sm_runner.send(sm, "go") == "ran"
 
-    async def test_function_then_event_that_runs_it(self, sm_runner):
+    async def test_partial_of_a_function_with_the_name_of_the_event(self, sm_runner):
         class Job(StateChart):
             a = State(initial=True)
             z = State(final=True)
 
-            def go():
-                return "ran"
+            def go(result):
+                return result
 
-            go = a.to(z, on=go)
+            go = a.to(z, on=partial(go, result="ran"))
 
         sm = await sm_runner.start(Job)
         assert await sm_runner.send(sm, "go") == "ran"
+
+    async def test_lambda_used_as_a_callback(self, sm_runner):
+        class Job(StateChart):
+            a = State(initial=True)
+            z = State(final=True)
+            value = lambda: "ran"  # noqa: E731
+            go = a.to(z, on=value)
+            value = a.to(a)
+
+        sm = await sm_runner.start(Job)
+        assert await sm_runner.send(sm, "go") == "ran"
+
+    @pytest.mark.parametrize("then", ["deleted", "plain value"])
+    async def test_callback_without_its_name_is_a_bare_function(self, sm_runner, then):
+        class Job(StateChart):
+            a = State(initial=True)
+            z = State(final=True)
+
+            def log(source, target):
+                return source.id, target.id
+
+            go = a.to(z, on=log)
+            log = None
+            if then == "deleted":
+                del log
+
+        sm = await sm_runner.start(Job)
+        assert await sm_runner.send(sm, "go") == ("a", "z")
+
+    async def test_plain_value_between_the_callback_and_the_event(self, sm_runner):
+        class Job(StateChart):
+            a = State(initial=True)
+            z = State(final=True)
+
+            def go(source):
+                return source.id
+
+            a.to(z, event="finish", on=go)
+            go = None
+            go = a.to(a)
+
+        sm = await sm_runner.start(Job)
+        assert await sm_runner.send(sm, "finish") == "a"
+
+    @pytest.mark.filterwarnings("error")
+    async def test_bound_method(self, sm_runner):
+        class Service:
+            def go(self):
+                return type(self).__name__
+
+        class Job(StateChart):
+            a = State(initial=True)
+            z = State(final=True)
+            go = Service().go
+            go = a.to(z, on=go)
+
+        sm = await sm_runner.start(Job)
+        assert await sm_runner.send(sm, "go") == "Service"
+
+    async def test_function_that_only_another_body_has_as_a_callback(self, sm_runner):
+        def go(source):
+            return source.id
+
+        helper = go
+
+        class Job(StateChart):
+            class work(State.Parallel):
+                class left(State.Compound):
+                    a = State(initial=True)
+                    b = State(final=True)
+                    a.to(b, event="finish", on=helper)
+
+                class right(State.Compound):
+                    c = State(initial=True)
+                    d = State(final=True)
+                    go = helper
+                    go = c.to(d)
+
+        sm = await sm_runner.start(Job)
+        assert await sm_runner.send(sm, "finish") == "a"
+
+    async def test_function_then_a_decorated_one(self, sm_runner):
+        class Job(StateChart):
+            a = State(initial=True)
+            z = State(final=True)
+
+            def go(self): ...
+
+            @a.to(z)
+            def go(self):  # noqa: F811
+                return "ran"
+
+        sm = await sm_runner.start(Job)
+        assert await sm_runner.send(sm, "go") == "ran"
+
+    async def test_function_held_by_another_name(self, sm_runner):
+        class Job(StateChart):
+            a = State(initial=True)
+            z = State(final=True)
+
+            def go(self):
+                return "ran"
+
+            on_go = go
+            go = a.to(z)
+
+        sm = await sm_runner.start(Job)
+        assert await sm_runner.send(sm, "go") == "ran"
+
+    def test_function_whose_name_ends_with_neither_an_event_nor_a_state(self):
+        class Job(StateChart):
+            class step(State.Compound):
+                a = State(initial=True)
+                z = State(final=True)
+
+                def move(self): ...
+
+                move = a.to(z)[0]  # noqa: F811
+
+            done = State(final=True)
+            go = step.to(done)
+
+            def helper(self): ...
+
+            helper = 1  # noqa: F811
+            helper = done.from_(step, event="skip")
+            helper = None
+
+        assert Job.helper is None
 
     def test_throwaway_name_for_transitions_with_their_own_event(self):
         class Job(StateChart):
@@ -529,3 +794,43 @@ class TestDiscardedMethod:
                 def on_go(self): ...
 
         assert [event.id for event in Child.events] == ["go", "end"]
+
+    @pytest.mark.parametrize(("build", "owner"), [(_job, "Job"), (_nested_job, "step")])
+    async def test_method_then_an_event(self, sm_runner, build, owner):
+        calls = []
+
+        def body(ns, a, z):
+            def go(self):
+                calls.append("go")
+
+            ns["go"] = go
+            ns["go"] = a.to(z)
+
+        with pytest.warns(NameClashWarning) as caught:
+            job = build(body)
+        assert [str(w.message) for w in caught] == [
+            f"The method 'go' of {owner} is discarded because 'go' is an event. "
+            "To run it when the event fires, name it on_go."
+        ]
+        assert caught[0].filename == __file__
+
+        sm = await sm_runner.start(job)
+        await sm_runner.send(sm, "go")
+        assert "z" in sm.configuration_values
+        assert calls == []
+
+    def test_method_then_a_state(self):
+        with pytest.warns(NameClashWarning) as caught:
+
+            class Job(StateChart):
+                a = State(initial=True)
+
+                def z(self): ...
+
+                z = State(final=True)  # noqa: F811
+                go = a.to(z)
+
+        assert [str(w.message) for w in caught] == [
+            "The method 'z' of Job is discarded because 'z' is a state. "
+            "To run it when the state is entered, name it on_enter_z."
+        ]

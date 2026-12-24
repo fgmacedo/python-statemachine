@@ -274,11 +274,31 @@ finished
 
 ```
 
+The other order is rejected when the function is used as a callback, by reference or through a
+decorator. A callback receives the machine as `self` only while the machine has it under its name:
+
+```py
+>>> try:
+...     class Job(StateChart):
+...         queued = State(initial=True)
+...         done = State(final=True)
+...
+...         def finish(self):
+...             print("finished")
+...
+...         finish = queued.to(done, on=finish)
+... except InvalidDefinition as e:
+...     print(e)
+'finish' is bound twice in the body of Job: first to a function that is used as a callback, then to an event. To run it when the event fires, name it on_finish. For any other use, give it another name.
+
+```
+
 Rebinding that loses nothing stays legal, such as `go |= b.to(c)`, or a temporary name whose
 transitions are collected into another event. So does rebinding plain attributes and methods.
 
-A method of a subclass named like an inherited event is discarded, because the event keeps the
-name. That emits a `NameClashWarning`, a `UserWarning` from `statemachine.exceptions`:
+A method that is not a callback is discarded when an event or a state takes its name, later in the
+same class body or, for an event, in a base class. That emits a `NameClashWarning`, a
+`UserWarning` from `statemachine.exceptions`:
 
 ```py
 >>> import warnings

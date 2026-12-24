@@ -134,6 +134,11 @@ def warn_clash(message: str) -> None:
     warnings.warn(message, NameClashWarning, stacklevel=stacklevel)
 
 
+def discarded_message(name: str, owner: str, kind: str, hint: str) -> str:
+    message: str = _("The method {!r} of {} is discarded because {!r} is {}. {}")
+    return message.format(name, owner, name, kind, hint)
+
+
 def kept_message(
     subject: str, name: str, hint: str, owner: str, attribute: str = _("a library attribute")
 ) -> str:

@@ -150,8 +150,8 @@ and emits the warning. Declare it in the statechart's class body.
 - A plain `name` or `id` attribute has no effect, because the library sets both from the
   class name.
 - A guard named like an event sends that event each time the guard is evaluated.
-- A method named like an event, such as one inherited from the base class, is discarded. See
-  {ref}`rebound-names`.
+- A method named like an event is discarded, whether the event is inherited or comes later in the
+  class body. So is a method whose name a state takes later. See {ref}`rebound-names`.
 - A child state named like an attribute that every state has, such as `exit`, gets no shortcut
   on its compound state. See {ref}`compound-states`.
 - A method of a nested body named like an attribute of the machine is only found from its body.
@@ -175,8 +175,8 @@ The guard 'ready' of Shipping is also an event: evaluating the guard may send th
 ```
 
 A name used twice in one class body can also be an error. When the second use would leave the
-statechart wrong, as in `go = a.to(b)` followed by `def go(self)`, the class raises
-`InvalidDefinition`. See {ref}`rebound-names`, and {ref}`repeated-state-keys` for two states
+statechart wrong, the class raises `InvalidDefinition`. Two examples are `go = a.to(b)` followed by
+`def go(self)`, and `def go(self)` followed by `go = a.to(b, on=go)`. See {ref}`rebound-names`, and {ref}`repeated-state-keys` for two states
 with one id.
 
 

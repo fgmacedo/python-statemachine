@@ -23,6 +23,7 @@ from .graph import states_without_path_to_final_states
 from .i18n import _
 from .library_names import CLASS_ONLY_NAMES
 from .library_names import LIBRARY_NAMES
+from .library_names import discarded_message
 from .library_names import has_shortcut
 from .library_names import kept_message
 from .library_names import may_replace
@@ -98,12 +99,8 @@ def _warn_discarded_attributes(
             continue
         if name in cls._events:
             if callable(declared.value) and vars(cls)[name] is not declared.value:
-                warn_clash(
-                    _(
-                        "The method {name!r} of {cls} is discarded because {name!r} is an "
-                        "event. To run it when the event fires, name it on_{name}."
-                    ).format(name=name, cls=cls.__name__),
-                )
+                hint = _("To run it when the event fires, name it on_{}.").format(name)
+                warn_clash(discarded_message(name, cls.__name__, _("an event"), hint))
         elif name in ("name", "id"):
             warn_clash(
                 _(
