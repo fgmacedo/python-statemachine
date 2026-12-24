@@ -566,7 +566,7 @@ class StateMachineMetaclass(type):
             return
         if not any(s.final for s in cls.states):
             return  # No need to check final reachability
-        disconnected_states = list(states_without_path_to_final_states(cls.states))
+        disconnected_states = states_without_path_to_final_states(cls.states)
         if disconnected_states:
             raise InvalidDefinition(
                 _(

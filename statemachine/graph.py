@@ -7,27 +7,28 @@ if TYPE_CHECKING:
     from .state import State
 
 
-def visit_connected_states(state: "State"):
-    visit = deque["State"]()
+def _connected_states(state: "State") -> "list[State]":
+    connected = [t.target for t in state.transitions if t.target]
+    # Traverse the state hierarchy: entering a compound/parallel state
+    # implicitly enters its initial children (all children for parallel).
+    connected.extend(child for child in state.states if child.initial)
+    connected.extend(state.history)
+    # Being in a child state implies being in all ancestor states.
+    if state.parent:
+        connected.append(state.parent)
+    return connected
+
+
+def visit_connected_states(*starting_states: "State"):
+    visit = deque["State"](starting_states)
     already_visited = set()
-    visit.append(state)
     while visit:
         state = visit.popleft()
         if state in already_visited:
             continue
         already_visited.add(state)
         yield state
-        visit.extend(t.target for t in state.transitions if t.target)
-        # Traverse the state hierarchy: entering a compound/parallel state
-        # implicitly enters its initial children (all children for parallel).
-        for child in state.states:
-            if child.initial:
-                visit.append(child)
-        for child in state.history:
-            visit.append(child)
-        # Being in a child state implies being in all ancestor states.
-        if state.parent:
-            visit.append(state.parent)
+        visit.extend(_connected_states(state))
 
 
 def disconnected_states(starting_state: "State", all_states: MutableSet["State"]):
@@ -54,9 +55,21 @@ def iterate_states(states: Iterable["State"]):
             yield from iterate_states(state.history)
 
 
-def states_without_path_to_final_states(states: Iterable["State"]):
-    return (
-        state
-        for state in states
-        if not state.final and not any(s.final for s in visit_connected_states(state))
-    )
+def states_without_path_to_final_states(states: Iterable["State"]) -> "list[State]":
+    states = list(states)
+    sources: dict[State, list[State]] = {}
+    reach_final: "list[State]" = []
+    for state in visit_connected_states(*states):
+        if state.final:
+            reach_final.append(state)
+        for connected in _connected_states(state):
+            sources.setdefault(connected, []).append(state)
+
+    # Walk the graph backwards, from the final states, only once.
+    with_path = set(reach_final)
+    while reach_final:
+        for source in sources.get(reach_final.pop(), ()):
+            if source not in with_path:
+                with_path.add(source)
+                reach_final.append(source)
+    return [state for state in states if state not in with_path]
