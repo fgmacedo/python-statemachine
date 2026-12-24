@@ -482,6 +482,74 @@ class TestEvents:
         await resolved(getattr(sm, name)())
         assert values(sm) == {"c"}
 
+    @pytest.mark.parametrize("name", ["raise_", "name", "send"])
+    @pytest.mark.parametrize("added_by", ["body", "plain dict", "sibling"])
+    @pytest.mark.parametrize("from_document", [True, False])
+    def test_event_on_an_inherited_state_that_the_body_names_again(
+        self, base, name, added_by, from_document
+    ):
+        if from_document:
+            on = {name: [{"target": "b"}]}
+            states = {"a": {"initial": True, "on": on}, "b": {"final": True}}
+            base = create_machine_class_from_definition("Base", states=states)
+        a, b = base.states
+        body = {} if added_by == "plain dict" else type(base).__prepare__("Order", (base,))
+        if added_by == "sibling":
+            with pytest.warns(NameClashWarning):
+                subclass_with_transition(base, a, name, "event")
+            body = type(base).__prepare__("Order", (base,))
+        else:
+            a.to(b, event=name)
+        body["a"] = a
+        with pytest.warns(NameClashWarning, match=f"Event {name!r} of Order replaces") as caught:
+            chart = type(base)("Order", (base,), body)
+        assert len(caught) == 1
+        assert isinstance(getattr(chart(), name), Event)
+
+    def test_state_named_initial_state_in_a_subclass(self, base):
+        with pytest.warns(NameClashWarning, match="gets no 'initial_state' shortcut") as caught:
+
+            class Order(base):
+                initial_state = State(final=True)
+                stop = base.a.to(initial_state)
+
+        assert len(caught) == 1
+        assert Order.initial_state is base.a
+
+    def test_diamond_over_a_state_that_a_sibling_changed(self, base):
+        class Left(base): ...
+
+        class Right(base): ...
+
+        with pytest.warns(NameClashWarning):
+            subclass_with_transition(base, base.a, "raise_", "event")
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+
+            class Order(Left, Right): ...
+
+        assert not isinstance(Order.raise_, Event)
+
+    def test_inherited_event_of_a_class_with_its_own_constructor(self):
+        class Coded(Event):
+            def __new__(cls, *args, code, **kwargs):
+                event = super().__new__(cls, *args, **kwargs)
+                event.code = code
+                return event
+
+        with pytest.warns(NameClashWarning, match="replaces"):
+
+            class Base(StateChart):
+                a = State(initial=True)
+                b = State(final=True)
+                a.to(b, event=Coded(id="raise_", code=7, delay=1))
+
+        class Order(Base): ...
+
+        assert (Order.raise_.code, Order.raise_.delay) == (7, 1)
+        assert Order.raise_ == "raise_"
+
     def test_event_without_id_over_an_event_of_a_document(self):
         document = create_machine_class_from_definition(
             "Document",

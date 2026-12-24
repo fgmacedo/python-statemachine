@@ -58,27 +58,33 @@ def _warn_state_names(
             warn_clash(chart, kept_message(subject, name, hint, repr(compound.id), attribute))
         if name in LIBRARY_NAMES:
             on_instances = name in chart._state_shortcuts and name not in chart._events
-            if on_instances or isinstance(getattr_static(chart, name, None), State):
+            if on_instances or getattr_static(chart, name, None) is state:
                 warn_clash(chart, replaced_message(subject, name))
             else:
                 warn_clash(chart, kept_message(subject, name, hint, chart.__name__))
 
 
+def _library_names_on_transitions(chart: "StateMachineMetaclass", body: ClassBody) -> list[Event]:
+    """The events with a library name that the class body has on a transition, as in
+    ``a.to(b, event="name")``."""
+    if LIBRARY_NAMES.isdisjoint(chart._events):
+        return []
+    transitions = (t for declared in body.declarations for t in declared.all_transitions)
+    events = [*body.events_added_to_inherited(), *(e for t in transitions for e in t.events)]
+    # An event only on the transition of a history state is not one of the chart.
+    return [
+        event
+        for event in events
+        if event.id in LIBRARY_NAMES and event in chart._events and not event._id_is_data
+    ]
+
+
 def _warn_event_names(
     chart: "StateMachineMetaclass",
     declarations: "Sequence[Declaration]",
-    added_to_inherited: "Sequence[Event]",
+    on_transitions: "Sequence[Event]",
 ) -> None:
-    ids: dict[str, str] = {}
-    if not LIBRARY_NAMES.isdisjoint(chart._events):
-        ids.update((event.id, event.id) for event in added_to_inherited)
-        for transition in (t for d in declarations for t in d.all_transitions):
-            # An event only on the transition of a history state is not one of the chart.
-            ids.update(
-                (e.id, e.id)
-                for e in transition.events
-                if e.id in chart._events and not e._id_is_data
-            )
+    ids: dict[str, str] = {event.id: event.id for event in on_transitions}
     for declared in declarations:
         for event in declared.events:
             if not event._id_is_data:
@@ -325,25 +331,27 @@ class StateMachineMetaclass(type):
         )
         type(cls)._warn_deprecated_attributes(bases, body)
         type(cls).add_inherited(cls, bases)
-        added_to_inherited = body.events_added_to_inherited()
-        for event in added_to_inherited:
-            if event.id in LIBRARY_NAMES and event in cls._events:
-                type(cls).add_event(cls, event)
         type(cls).add_from_attributes(cls, body)
+        on_transitions = _library_names_on_transitions(cls, body)
+        for event in on_transitions:
+            # `add_state` leaves the names on an inherited state to the library.
+            if may_replace(event.id, event) and not isinstance(vars(cls).get(event.id), Event):
+                type(cls).add_event(cls, event)
         type(cls)._collect_class_listeners(cls, body, bases)
         type(cls)._update_event_references(cls)
-        _check_reserved_name(cls, body.declarations, root.id)
+        declarations = body.declarations
+        _check_reserved_name(cls, declarations, root.id)
         cls.__statechart__ = root
         _check_rebound_names(cls, body)
-        _warn_state_names(cls, body.declarations)
-        _warn_event_names(cls, body.declarations, added_to_inherited)
+        _warn_state_names(cls, declarations)
+        _warn_event_names(cls, declarations, on_transitions)
         if not body.data:
-            _warn_discarded_attributes(cls, body.declarations)
+            _warn_discarded_attributes(cls, declarations)
 
         if not cls.states:
             return
 
-        _check_state_keys(cls, body.declarations)
+        _check_state_keys(cls, declarations)
         type(cls)._initials_by_document_order(cls, list(cls.states), root)
 
         initials = [s for s in cls.states if s.initial]

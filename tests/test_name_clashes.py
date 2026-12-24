@@ -301,6 +301,30 @@ class TestSubMetaclass:
         assert Order.raise_ is Order._events["raise_"]
         assert Order.name is Order.other
 
+    def test_that_changes_the_body_between_two_steps(self):
+        class Recorder: ...
+
+        class Meta(StateMachineMetaclass):
+            def add_from_attributes(cls, attrs):
+                super().add_from_attributes(attrs)
+                if "a" in attrs:
+                    attrs.update(extra=attrs["a"].to(attrs["z"]))
+                    super().add_from_attributes(attrs)
+
+            def _collect_class_listeners(cls, attrs, bases):
+                attrs.pop("listeners", None)
+                attrs.setdefault("listeners", [Recorder])
+                super()._collect_class_listeners(attrs, bases)
+
+        class Order(StateChart, metaclass=Meta):
+            listeners = [dict]
+            a = State(initial=True)
+            z = State(final=True)
+            go = a.to(z)
+
+        assert [event.id for event in Order.events] == ["go", "extra"]
+        assert Order._class_listeners == [Recorder]
+
     def test_that_overrides_private_steps(self):
         seen = []
 

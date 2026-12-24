@@ -56,18 +56,24 @@ class ClassBody(dict):
         self._bases = bases
         self._inherited = set(_events_on_transitions(bases))
         self._declarations: "list[Declaration] | None" = None
+        self._read: list[tuple[str, Any]] = []
+        """The entries that ``_declarations`` was read from."""
 
     def __setitem__(self, key: str, value: Any) -> None:
         if key in self and self[key] is not value:
             self.replaced.append((key, self[key], value))
         super().__setitem__(key, value)
-        self._declarations = None
 
     @property
     def declarations(self) -> "list[Declaration]":
-        """What the closed body declares, then what its document does. Read only once."""
-        if self._declarations is None:
-            self._declarations = _read_entries(self.items())
+        """What the body declares, then what its document does. Read again only if it changed."""
+        is_same = len(self) == len(self._read) and all(
+            key == read_key and value is read_value
+            for (key, value), (read_key, read_value) in zip(self.items(), self._read, strict=True)
+        )
+        if self._declarations is None or not is_same:
+            self._read = list(self.items())
+            self._declarations = _read_entries(self._read)
             for entries in self.data:
                 self._declarations += _read_entries(entries.items(), ids_are_data=True)
         return self._declarations

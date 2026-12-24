@@ -1,4 +1,3 @@
-from copy import copy
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
@@ -139,7 +138,9 @@ class Event(AddCallbacksMixin, str):
         return instance
 
     def _as_data(self) -> "Event":
-        event = copy(self)
+        # `copy()` would call the constructor, whose arguments a subclass may change.
+        event = str.__new__(type(self), self)
+        vars(event).update(vars(self))
         event._id_is_data = True
         return event
 
