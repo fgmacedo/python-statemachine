@@ -1,5 +1,6 @@
 import warnings
 from inspect import isawaitable
+from types import FunctionType
 
 import pytest
 from statemachine.exceptions import NameClashWarning
@@ -140,6 +141,66 @@ class TestStepsCalledOnTheClass:
         Empty.add_from_attributes({"b": b, "c": c, "walk": b.to(c)})
         assert [state.id for state in Empty.states] == ["a", "z", "b", "c"]
         assert [event.id for event in Empty.events] == ["go", "walk"]
+
+
+def test_no_step_is_looked_up_on_the_class():
+    def fail(*args, **kwargs):
+        raise AssertionError("a method of the chart was called as a step")
+
+    steps = {
+        name
+        for name, value in vars(StateMachineMetaclass).items()
+        if isinstance(value, (FunctionType, staticmethod)) and not name.startswith("__")
+    }
+    a, z = State(initial=True), State(final=True)
+    base = StateMachineMetaclass("Base", (StateChart,), dict.fromkeys(steps, fail))
+    chart = StateMachineMetaclass("Order", (base,), {"a": a, "z": z, "go": a.to(z)})
+    assert {"_check", "_warn_deprecated_attributes", "add_state"} <= steps
+    assert [state.id for state in chart.states] == ["a", "z"]
+
+
+async def test_sub_metaclass_that_overrides_steps(sm_runner):
+    calls = []
+
+    class Meta(StateMachineMetaclass):
+        def add_state(cls, id, state):
+            calls.append((cls.__name__, "add_state", id))
+            super().add_state(id, state)
+
+        def add_event(cls, event, old_event=None):
+            calls.append((cls.__name__, "add_event", event.id))
+            super().add_event(event, old_event)
+
+        def _check(cls):
+            calls.append((cls.__name__, "_check"))
+            super()._check()
+
+    class Order(StateChart, metaclass=Meta):
+        class outer(State.Compound):
+            a = State(initial=True)
+            add_state = State(final=True)
+            go = a.to(add_state)
+
+        def _check(self):
+            return "mine"
+
+    class Special(Order): ...
+
+    build = [
+        ("add_state", "outer"),
+        ("add_state", "a"),
+        ("add_event", "go"),
+        ("add_state", "add_state"),
+        ("add_event", "go"),
+        ("_check",),
+    ]
+    for chart in (Order, Special):
+        mine = [call[1:] for call in calls if call[0] == chart.__name__]
+        assert list(dict.fromkeys(mine)) == list(dict.fromkeys(build))
+        sm = await sm_runner.start(chart)
+        await sm_runner.send(sm, "go")
+        assert sm.add_state.is_active
+        assert sm._check() == "mine"
 
 
 class TestHelperOfANestedBodyNamedLikeTheLibrary:

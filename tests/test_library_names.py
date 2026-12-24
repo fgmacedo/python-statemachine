@@ -37,8 +37,27 @@ AVAILABLE_BY_ID = LIBRARY_NAMES - {"__statechart__"}
 """``__statechart__`` is reserved: see ``TestReservedName`` in ``test_root_state.py``."""
 
 
-BUILD_DELEGATES = {"add_event", "add_from_attributes", "add_inherited", "add_state"}
-"""Only callable on the class, for compatibility: the library never looks them up there."""
+BUILD_STEPS = {
+    "_STATECHART_RE",
+    "_check",
+    "_check_disconnected_state",
+    "_check_final_states",
+    "_check_initial_state",
+    "_check_reachable_final_states",
+    "_check_trap_states",
+    "_collect_class_listeners",
+    "_expand_docstring",
+    "_initials_by_document_order",
+    "_setup",
+    "_unpack_builders_callbacks",
+    "_update_event_references",
+    "_warn_deprecated_attributes",
+    "add_event",
+    "add_from_attributes",
+    "add_inherited",
+    "add_state",
+}
+"""Free names: the library looks the steps up on the metaclass, never on the class."""
 
 
 def _is_written_in_the_library(name, value):
@@ -199,7 +218,7 @@ def test_the_set_of_library_names_is_frozen():
     names |= _defined_by_the_library(Probe) | set(vars(Probe()))
     names.add("listeners")  # Only read from the class body.
 
-    assert names - {"only"} - BUILD_DELEGATES == LIBRARY_NAMES
+    assert names - {"only"} - BUILD_STEPS == LIBRARY_NAMES
     assert REPLACEABLE_BY_STATE | REPLACEABLE_BY_EVENT <= LIBRARY_NAMES
 
 

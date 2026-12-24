@@ -42,123 +42,6 @@ def _is_chart_root(value: Any) -> bool:
     return isinstance(value, State) and isinstance(value.value, StateMachineMetaclass)
 
 
-def _warn_deprecated_attributes(bases: tuple[type], attrs: dict[str, Any]) -> None:
-    is_subclass = any(isinstance(base, StateMachineMetaclass) for base in bases)
-    if is_subclass and "enable_self_transition_entries" in attrs:
-        warnings.warn(
-            "`enable_self_transition_entries` is deprecated and has no effect since 3.3.0. "
-            "Use `internal=True` for a self-transition that skips exit and entry actions.",
-            DeprecationWarning,
-            stacklevel=3,
-        )
-
-
-def _collect_class_listeners(
-    chart: "StateMachineMetaclass", declarations: "Iterable[Declaration]", bases: tuple[type]
-):
-    """Collect class-level listener declarations from the class body and MRO.
-
-    Listeners declared on parent classes are prepended (MRO order),
-    unless the child sets ``listeners_inherit = False``.
-    """
-    body = {d.name: d.value for d in declarations if not (d.states or d.events)}
-    class_listeners: list[Any] = []
-    if body.get("listeners_inherit", True):
-        for base in reversed(bases):
-            class_listeners.extend(getattr(base, "_class_listeners", []))
-    for entry in body.get("listeners", []):
-        if entry is None or isinstance(entry, (str, int, float, bool)):
-            raise InvalidDefinition(
-                _(
-                    "Invalid entry in 'listeners': {!r}. "
-                    "Expected a class, callable, or listener instance."
-                ).format(entry)
-            )
-        class_listeners.append(entry)
-    chart._class_listeners = class_listeners
-
-
-def _add_inherited(chart: "StateMachineMetaclass", bases: "tuple[type, ...]") -> None:
-    for base in bases:
-        for state in getattr(base, "states", []):
-            _add_state(chart, state.id, state, events_are_data=True)
-
-        for event in getattr(base, "_events", {}).values():
-            has_attribute = isinstance(getattr(base, event.id, None), Event)
-            _add_event(chart, Event(id=event.id, name=event.name), id_is_data=not has_attribute)
-
-
-def _add_declarations(
-    chart: "StateMachineMetaclass", declarations: "Iterable[Declaration]", are_data: bool = False
-) -> None:
-    for declared in declarations:
-        for state_id, state in declared.states.items():
-            _add_state(chart, state_id, state, events_are_data=are_data)
-
-        if declared.callback_name:
-            # The event takes the name of the function it decorates, which stays
-            # reachable under the unique name the callback machinery looks up.
-            setattr(chart, declared.callback_name, declared.value)
-
-        old_event = declared.value if isinstance(declared.value, Event) else None
-        for event in declared.events:
-            if declared.transitions:
-                event._transitions = declared.transitions
-            _add_event(chart, event, old_event=old_event, id_is_data=are_data)
-        # Ensure the event is accessible by the Python attribute name
-        if old_event is not None and declared.name not in declared.events:
-            event = declared.events[-1]
-            if has_shortcut(chart, declared.name, event, id_is_data=are_data):
-                setattr(chart, declared.name, event)
-
-
-def _add_state(
-    chart: "StateMachineMetaclass", id: str, state: State, events_are_data: bool = False
-) -> None:
-    state._set_id(id)
-    chart.states_map[state.value] = state
-    if has_shortcut(chart, id, state, id_is_data=state._id_is_data):
-        chart._state_shortcuts.add(id)
-    if not state.parent:
-        chart.states.append(state)
-        if id in chart._state_shortcuts and not hasattr(chart, id):
-            setattr(chart, id, state)
-
-    # also register all events associated directly with transitions
-    for event in state.transitions.unique_events:
-        _add_event(chart, event, id_is_data=events_are_data)
-
-    for substate in state.states:
-        _add_state(chart, substate.id, substate, events_are_data=events_are_data)
-
-
-def _add_event(
-    chart: "StateMachineMetaclass",
-    event: Event,
-    old_event: "Event | None" = None,
-    id_is_data: bool = False,
-) -> None:
-    if not event._has_real_id:
-        chart._events_to_update.setdefault(event, [])
-        return
-
-    transitions = event._transitions
-    if transitions is not None:
-        transitions._on_event_defined(event=event, states=list(chart.states))
-
-    is_new = event not in chart._events
-    if is_new:
-        chart._events[event.id] = event
-    # A class body may ask for a library name that an event inherited from a document left alone.
-    if (is_new or event.id in LIBRARY_NAMES) and has_shortcut(
-        chart, event.id, event, id_is_data=id_is_data
-    ):
-        setattr(chart, event.id, chart._events[event.id])
-
-    if old_event is not None:
-        chart._events_to_update.setdefault(old_event, []).append(event)
-
-
 def _warn_state_names(
     chart: "StateMachineMetaclass", declarations: "Iterable[Declaration]"
 ) -> None:
@@ -181,29 +64,49 @@ def _warn_state_names(
                 warn_clash(kept_message(subject, name, hint, chart.__name__))
 
 
-def _warn_event_names(
+def _declared_library_names(
     chart: "StateMachineMetaclass",
     declarations: "Sequence[Declaration]",
     added_to_inherited: "Sequence[Event]",
-) -> None:
-    ids: dict[str, str] = {}
+) -> dict[str, Event]:
+    """The events of the class body that ask for a library name, by that name."""
+    events: dict[str, Event] = {}
     if not LIBRARY_NAMES.isdisjoint(chart._events):
-        ids.update((event.id, event.id) for event in added_to_inherited)
+        events.update((event.id, event) for event in added_to_inherited)
         for transition in declared_transitions(declarations):
             # An event only on the transition of a history state is not one of the chart.
-            ids.update((e.id, e.id) for e in transition.events if e.id in chart._events)
+            events.update((e.id, e) for e in transition.events if e.id in chart._events)
     for declared in declarations:
-        for event in declared.events:
-            ids[declared.name] = ids[event.id] = event.id
+        events.update((event.id, event) for event in declared.events)
+        if declared.events and declared.name not in declared.events:
+            events[declared.name] = declared.value
+    return {name: event for name, event in events.items() if name in LIBRARY_NAMES}
+
+
+def _replace_library_names(
+    chart: "StateMachineMetaclass",
+    bases: "tuple[type, ...]",
+    declarations: "Sequence[Declaration]",
+    added_to_inherited: "Sequence[Event]",
+) -> None:
+    """Bind the events that take a library name, and warn about the ones of this class body."""
+    for base in bases:
+        for name in LIBRARY_NAMES.intersection(getattr(base, "_events", ())):
+            if isinstance(getattr(base, name, None), Event):
+                setattr(chart, name, chart._events[name])
+
+    clashes = _declared_library_names(chart, declarations, added_to_inherited)
+    for name, event in clashes.items():
+        if may_replace(name, event):
+            setattr(chart, name, chart._events.get(name, event))
+
     send_is_an_event = isinstance(getattr_static(chart, "send", None), Event)
-    for name, event_id in ids.items():
-        if name not in LIBRARY_NAMES:
-            continue
+    for name, event in clashes.items():
         subject = _("Event {!r} of {}").format(name, chart.__name__)
-        if isinstance(getattr_static(chart, name, None), Event):
+        if may_replace(name, event):
             warn_clash(replaced_message(subject, name))
         else:
-            hint = _("Use sm.send({!r}).").format(event_id)
+            hint = _("Use sm.send({!r}).").format(event.id)
             if send_is_an_event:
                 hint = _("Rename the event 'send' to reach it by id.")
             warn_clash(kept_message(subject, name, hint, chart.__name__))
@@ -250,20 +153,6 @@ def _check_rebound_names(chart: "StateMachineMetaclass", attrs: dict[str, Any]) 
             state._unchecked_body = None
     if isinstance(attrs, ClassBody):
         check_rebound_names(attrs)
-
-
-def _update_event_references(chart: "StateMachineMetaclass"):
-    for old_event, new_events in chart._events_to_update.items():
-        for state in chart.states:
-            for transition in state.transitions:
-                if old_event in transition._events:
-                    if not new_events:
-                        raise InvalidDefinition(
-                            _("An event in the '{}' has no id.").format(transition)
-                        )
-                    transition.events._replace(old_event, new_events)
-
-    chart._events_to_update = {}
 
 
 def _check_state_keys(
@@ -323,181 +212,6 @@ def _check_state_keys(
             )
 
 
-def _initials_by_document_order(parent: State, order: int = 1):
-    """Set initial state by document order if no explicit initial state is set"""
-    for s in parent.states:
-        s.document_order = order
-        order += 1
-        if s.states:
-            _initials_by_document_order(s, order)
-
-    initials = [s for s in parent.states if s.initial] or [
-        s for s in parent.states if not s.is_history
-    ][:1]
-    for initial in initials:
-        initial._initial = True
-
-    # If parent already has a multi-target initial transition (e.g., from SCXML initial
-    # attribute targeting multiple parallel regions), don't create default initial transitions.
-    if any(t for t in parent.transitions if t.initial and len(t.targets) > 1):
-        return
-
-    for initial in initials:
-        if not any(t for t in parent.transitions if t.initial and t.target == initial):
-            parent.to(initial, initial=True)
-
-    if not parent.parallel:
-        return
-
-    for state in parent.states:
-        state._initial = True
-        if not any(t for t in parent.transitions if t.initial and t.target == state):
-            parent.to(state, initial=True)  # pragma: no cover
-
-
-def _single_initial_state(chart: "StateMachineMetaclass") -> State:
-    initials: list[State] = [s for s in chart.states if s.initial]
-    if len(initials) != 1 and all(s.parallel for s in chart.states):
-        raise InvalidDefinition(
-            _(
-                "There should be one and only one initial state. You currently have these: {!r}"
-            ).format([s.id for s in initials])
-        )
-    if len(initials) != 1:
-        raise InvalidDefinition(
-            _(
-                "There should be one and only one initial state. Your currently have these: {0}"
-            ).format(", ".join(s.id for s in initials))
-        )
-    return initials[0]
-
-
-def _check(chart: "StateMachineMetaclass"):
-    _check_final_states(chart)
-    _check_disconnected_state(chart)
-    _check_trap_states(chart)
-    _check_reachable_final_states(chart)
-
-
-def _check_final_states(chart: "StateMachineMetaclass"):
-    final_state_with_invalid_transitions = [
-        state for state in chart.final_states if state.transitions
-    ]
-
-    if final_state_with_invalid_transitions:
-        raise InvalidDefinition(
-            _("Cannot declare transitions from final state. Invalid state(s): {}").format(
-                [s.id for s in final_state_with_invalid_transitions]
-            )
-        )
-
-
-def _check_trap_states(chart: "StateMachineMetaclass"):
-    if not chart.validate_trap_states:
-        return
-    trap_states = [s for s in chart.states if not s.final and not s.transitions]
-    if trap_states:
-        raise InvalidDefinition(
-            _(
-                "All non-final states should have at least one outgoing transition. "
-                "These states have no outgoing transition: {!r}"
-            ).format([s.id for s in trap_states])
-        )
-
-
-def _check_reachable_final_states(chart: "StateMachineMetaclass"):
-    if not chart.validate_final_reachability:
-        return
-    if not any(s.final for s in chart.states):
-        return  # No need to check final reachability
-    disconnected_states = list(states_without_path_to_final_states(chart.states))
-    if disconnected_states:
-        raise InvalidDefinition(
-            _(
-                "All non-final states should have at least one path to a final state. "
-                "These states have no path to a final state: {!r}"
-            ).format([s.id for s in disconnected_states])
-        )
-
-
-def _check_disconnected_state(chart: "StateMachineMetaclass"):
-    if not chart.validate_disconnected_states:
-        return
-    assert chart.initial_state
-    states = disconnected_states(chart.initial_state, set(chart.states_map.values()))
-    if states:
-        raise InvalidDefinition(
-            _(
-                "There are unreachable states. "
-                "The statemachine graph should have a single component. "
-                "Disconnected states: {}"
-            ).format([s.id for s in states])
-        )
-
-
-def _setup(chart: "StateMachineMetaclass"):
-    for visited in iterate_states_and_transitions(chart.states):
-        visited._add_convention_callbacks()
-
-    chart._protected_attrs = {
-        "__statechart__",
-        "_abstract",
-        "model",
-        "state_field",
-        "start_value",
-        "initial_state",
-        "final_states",
-        "states",
-        "_events",
-        "states_map",
-        "send",
-    } | ({s.id for s in chart.states} & chart._state_shortcuts)
-
-
-def _share_callbacks(chart: "StateMachineMetaclass") -> None:
-    """Bind on the chart each callback name that a single nested body declares.
-
-    A name that is already taken stays in the bodies that declare it, where only the
-    states inside find it.
-    """
-    declared: dict[str, list[tuple[State, Any]]] = {}
-    taken: set[str] = set()
-    for state in iterate_states(chart.states):
-        taken.update(state._scoped_callbacks, {state.id})
-        for name, func in state._callbacks.items():
-            declared.setdefault(name, []).append((state, func))
-        state._callbacks = {}
-
-    library = [base for base in chart.__mro__ if isinstance(base, StateMachineMetaclass)][-1]
-    on_instances = {*dir(library), *LIBRARY_NAMES} - CLASS_ONLY_NAMES if declared else set()
-    for name, owners in declared.items():
-        func = owners[0][1]
-        existing = chart.__dict__.get(name)
-        rivals = [other for _state, other in owners] + ([] if existing is None else [existing])
-        if name not in taken | on_instances and all(_same_callable(func, r) for r in rivals):
-            setattr(chart, name, func)
-            continue
-        if name == "prepare_event":
-            bodies = [state.id for state, _func in owners] + ([chart.__name__] if existing else [])
-            raise InvalidDefinition(
-                _(
-                    "Callback 'prepare_event' is declared in more than one body: {}. "
-                    "It runs for every event of the chart, so declare it only once."
-                ).format(", ".join(bodies))
-            )
-        for state, func in owners:
-            state._scoped_callbacks[name] = func
-            if name in on_instances:
-                warn_clash(
-                    kept_message(
-                        _("The function {!r} in the body of {!r}").format(name, state.id),
-                        name,
-                        _("Only the states inside {!r} find it by name.").format(state.id),
-                        owner=chart.__name__,
-                    )
-                )
-
-
 def _guards_that_are_events(chart: "StateMachineMetaclass") -> set[str]:
     names: set[str] = set()
     for state in iterate_states(chart.states):
@@ -525,38 +239,6 @@ def _warn_guards_that_are_events(chart: "StateMachineMetaclass", bases: tuple[ty
                 "the event. Rename one of them."
             ).format(name=name, chart=chart.__name__)
         )
-
-
-_STATECHART_RE = re.compile(r"\{statechart:(\w+)\}")
-
-
-def _expand_docstring(chart: "StateMachineMetaclass") -> None:
-    """Replace ``{statechart:FORMAT}`` placeholders in the class docstring."""
-    doc = chart.__doc__
-    if not doc or not _STATECHART_RE.search(doc):
-        return
-
-    from .contrib.diagram.formatter import formatter
-
-    def _replace(match: "re.Match[str]") -> str:
-        fmt = match.group(1)
-        rendered = formatter.render(chart, fmt)  # type: ignore[arg-type]
-
-        # Respect the indentation of the placeholder line.
-        line_start = doc.rfind("\n", 0, match.start())
-        if line_start == -1:
-            indent = ""
-        else:
-            indent_match = re.match(r"[ \t]*", doc[line_start + 1 : match.start()])
-            indent = indent_match.group() if indent_match else ""
-
-        if indent:
-            lines = rendered.split("\n")
-            rendered = lines[0] + "\n" + "\n".join(indent + line for line in lines[1:])
-
-        return rendered
-
-    chart.__doc__ = _STATECHART_RE.sub(_replace, doc)
 
 
 def chart_root(chart: "StateMachineMetaclass") -> State:
@@ -600,7 +282,12 @@ class StateMachineMetaclass(type):
         body.setdefault("__module__", caller or (bases[0].__module__ if bases else __name__))
         return super().__new__(mcs, name, bases, body, **kwargs)
 
-    def __init__(cls, name: str, bases: tuple[type], attrs: dict[str, Any]) -> None:
+    def __init__(
+        cls,
+        name: str,
+        bases: tuple[type],
+        attrs: dict[str, Any],
+    ) -> None:
         super().__init__(name, bases, attrs)
         if _is_chart_root(attrs.get("__statechart__")):
             # `dataclass(slots=True)`, for one, builds the class again from its `__dict__`.
@@ -631,24 +318,22 @@ class StateMachineMetaclass(type):
         cls._state_shortcuts: set[str] = set()
         """Ids of the states that a machine exposes as attributes."""
         cls._events_to_update: dict[Event, list[Event]] = {}
-        cls._class_listeners: list[Any] = []
         cls._specs = CallbackSpecList()
         cls._specs.grouper(CallbackGroup.PREPARE).add(
             "prepare_event", priority=CallbackPriority.GENERIC, is_convention=True
         )
-        _warn_deprecated_attributes(bases, attrs)
-        _add_inherited(cls, bases)
-        for event in added_to_inherited:
-            _add_event(cls, event)
-        _add_declarations(cls, declarations)
-        _add_declarations(cls, data_declarations, are_data=True)
-        _collect_class_listeners(cls, declarations, bases)
-        _update_event_references(cls)
+        type(cls)._warn_deprecated_attributes(bases, attrs)
+        type(cls).add_inherited(cls, bases)
+        for entries in (attrs, *data):
+            type(cls).add_from_attributes(cls, entries)
+        plain_attrs = {d.name: d.value for d in declarations if not (d.states or d.events)}
+        type(cls)._collect_class_listeners(cls, plain_attrs, bases)
+        type(cls)._update_event_references(cls)
         _check_reserved_name(cls, declarations, root.id)
         cls.__statechart__ = root
         _check_rebound_names(cls, attrs)
         _warn_state_names(cls, declarations)
-        _warn_event_names(cls, declarations, added_to_inherited)
+        _replace_library_names(cls, bases, declarations, added_to_inherited)
         if not data:
             _warn_discarded_attributes(cls, declarations)
 
@@ -656,34 +341,356 @@ class StateMachineMetaclass(type):
             return
 
         _check_state_keys(cls, [*declarations, *data_declarations])
-        cls._abstract = False
-        _initials_by_document_order(root)
-        cls.initial_state = _single_initial_state(cls)
+        type(cls)._initials_by_document_order(cls, list(cls.states), root)
+
+        initials = [s for s in cls.states if s.initial]
+        parallels = [s.id for s in cls.states if s.parallel]
+        root_only_has_parallels = len(cls.states) == len(parallels)
+
+        if len(initials) != 1 and not root_only_has_parallels:
+            raise InvalidDefinition(
+                _(
+                    "There should be one and only one initial state. "
+                    "Your currently have these: {0}"
+                ).format(", ".join(s.id for s in initials))
+            )
+
+        if initials:
+            cls.initial_state = initials[0]
+        else:  # pragma: no cover
+            cls.initial_state = None
+
         cls.final_states: list[State] = [state for state in cls.states if state.final]
 
-        _check(cls)
-        _setup(cls)
-        _share_callbacks(cls)
+        type(cls)._check(cls)
+        type(cls)._setup(cls)
+        type(cls)._unpack_builders_callbacks(cls)
         if not data:
             _warn_guards_that_are_events(cls, bases)
-        _expand_docstring(cls)
+        type(cls)._expand_docstring(cls)
 
-    def add_inherited(cls, bases):
-        _add_inherited(cls, bases)
+    @staticmethod
+    def _warn_deprecated_attributes(bases: tuple[type], attrs: dict[str, Any]) -> None:
+        is_subclass = any(isinstance(base, StateMachineMetaclass) for base in bases)
+        if is_subclass and "enable_self_transition_entries" in attrs:
+            warnings.warn(
+                "`enable_self_transition_entries` is deprecated and has no effect since 3.3.0. "
+                "Use `internal=True` for a self-transition that skips exit and entry actions.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
 
-    def add_from_attributes(cls, attrs):
-        _add_declarations(cls, read_declarations(attrs.items()))
+    _STATECHART_RE = re.compile(r"\{statechart:(\w+)\}")
 
-    def add_state(cls, id, state: State):
-        _add_state(cls, id, state)
+    def _expand_docstring(cls) -> None:
+        """Replace ``{statechart:FORMAT}`` placeholders in the class docstring."""
+        doc = cls.__doc__
+        if not doc or not type(cls)._STATECHART_RE.search(doc):
+            return
 
-    def add_event(cls, event: Event, old_event: "Event | None" = None):
-        _add_event(cls, event, old_event)
+        from .contrib.diagram.formatter import formatter
+
+        def _replace(match: "re.Match[str]") -> str:
+            fmt = match.group(1)
+            rendered = formatter.render(cls, fmt)  # type: ignore[arg-type]
+
+            # Respect the indentation of the placeholder line.
+            line_start = doc.rfind("\n", 0, match.start())
+            if line_start == -1:
+                indent = ""
+            else:
+                indent_match = re.match(r"[ \t]*", doc[line_start + 1 : match.start()])
+                indent = indent_match.group() if indent_match else ""
+
+            if indent:
+                lines = rendered.split("\n")
+                rendered = lines[0] + "\n" + "\n".join(indent + line for line in lines[1:])
+
+            return rendered
+
+        cls.__doc__ = type(cls)._STATECHART_RE.sub(_replace, doc)
 
     def __format__(cls, fmt: str) -> str:
         from .contrib.diagram.formatter import formatter
 
         return formatter.render(cls, fmt)  # type: ignore[arg-type]
+
+    def _initials_by_document_order(  # noqa: C901
+        cls, states: list[State], parent: State, order: int = 1
+    ):
+        """Set initial state by document order if no explicit initial state is set"""
+        initials: list[State] = []
+        for s in states:
+            s.document_order = order
+            order += 1
+            if s.states:
+                type(cls)._initials_by_document_order(cls, s.states, s, order)
+            if s.initial:
+                initials.append(s)
+
+        if not initials:
+            initials = [s for s in states if not s.is_history][:1]
+            for initial in initials:
+                initial._initial = True
+
+        # If parent already has a multi-target initial transition (e.g., from SCXML initial
+        # attribute targeting multiple parallel regions), don't create default initial transitions.
+        if any(t for t in parent.transitions if t.initial and len(t.targets) > 1):
+            return
+
+        for initial in initials:
+            if not any(t for t in parent.transitions if t.initial and t.target == initial):
+                parent.to(initial, initial=True)
+
+        if not parent.parallel:
+            return
+
+        for state in states:
+            state._initial = True
+            if not any(t for t in parent.transitions if t.initial and t.target == state):
+                parent.to(state, initial=True)  # pragma: no cover
+
+    def _unpack_builders_callbacks(cls):
+        """Bind on the chart each callback name that a single nested body declares.
+
+        A name that is already taken stays in the bodies that declare it, where only the
+        states inside find it.
+        """
+        declared: dict[str, list[tuple[State, Any]]] = {}
+        taken: set[str] = set()
+        for state in iterate_states(cls.states):
+            taken.update(state._scoped_callbacks, {state.id})
+            for name, func in state._callbacks.items():
+                declared.setdefault(name, []).append((state, func))
+            state._callbacks = {}
+
+        library = [base for base in cls.__mro__ if isinstance(base, StateMachineMetaclass)][-1]
+        on_instances = {*dir(library), *LIBRARY_NAMES} - CLASS_ONLY_NAMES if declared else set()
+        for name, owners in declared.items():
+            func = owners[0][1]
+            existing = cls.__dict__.get(name)
+            rivals = [other for _state, other in owners] + ([] if existing is None else [existing])
+            if name not in taken | on_instances and all(_same_callable(func, r) for r in rivals):
+                setattr(cls, name, func)
+                continue
+            if name == "prepare_event":
+                bodies = [state.id for state, _func in owners] + (
+                    [cls.__name__] if existing else []
+                )
+                raise InvalidDefinition(
+                    _(
+                        "Callback 'prepare_event' is declared in more than one body: {}. "
+                        "It runs for every event of the chart, so declare it only once."
+                    ).format(", ".join(bodies))
+                )
+            for state, func in owners:
+                state._scoped_callbacks[name] = func
+                if name in on_instances:
+                    warn_clash(
+                        kept_message(
+                            _("The function {!r} in the body of {!r}").format(name, state.id),
+                            name,
+                            _("Only the states inside {!r} find it by name.").format(state.id),
+                            owner=cls.__name__,
+                        )
+                    )
+
+    def _check(cls):
+        has_states = bool(cls.states)
+        cls._abstract = not has_states
+
+        # do not validate the base abstract classes
+        if cls._abstract:  # pragma: no cover
+            return
+
+        type(cls)._check_initial_state(cls)
+        type(cls)._check_final_states(cls)
+        type(cls)._check_disconnected_state(cls)
+        type(cls)._check_trap_states(cls)
+        type(cls)._check_reachable_final_states(cls)
+
+    def _check_initial_state(cls):
+        initials = [s for s in cls.states if s.initial]
+        if len(initials) != 1:  # pragma: no cover
+            raise InvalidDefinition(
+                _(
+                    "There should be one and only one initial state. "
+                    "You currently have these: {!r}"
+                ).format([s.id for s in initials])
+            )
+        # TODO: Check if this is still needed
+        # if not initials[0].transitions.transitions:
+        #     raise InvalidDefinition(_("There are no transitions."))
+
+    def _check_final_states(cls):
+        final_state_with_invalid_transitions = [
+            state for state in cls.final_states if state.transitions
+        ]
+
+        if final_state_with_invalid_transitions:
+            raise InvalidDefinition(
+                _("Cannot declare transitions from final state. Invalid state(s): {}").format(
+                    [s.id for s in final_state_with_invalid_transitions]
+                )
+            )
+
+    def _check_trap_states(cls):
+        if not cls.validate_trap_states:
+            return
+        trap_states = [s for s in cls.states if not s.final and not s.transitions]
+        if trap_states:
+            raise InvalidDefinition(
+                _(
+                    "All non-final states should have at least one outgoing transition. "
+                    "These states have no outgoing transition: {!r}"
+                ).format([s.id for s in trap_states])
+            )
+
+    def _check_reachable_final_states(cls):
+        if not cls.validate_final_reachability:
+            return
+        if not any(s.final for s in cls.states):
+            return  # No need to check final reachability
+        disconnected_states = list(states_without_path_to_final_states(cls.states))
+        if disconnected_states:
+            raise InvalidDefinition(
+                _(
+                    "All non-final states should have at least one path to a final state. "
+                    "These states have no path to a final state: {!r}"
+                ).format([s.id for s in disconnected_states])
+            )
+
+    def _check_disconnected_state(cls):
+        if not cls.validate_disconnected_states:
+            return
+        assert cls.initial_state
+        states = disconnected_states(cls.initial_state, set(cls.states_map.values()))
+        if states:
+            raise InvalidDefinition(
+                _(
+                    "There are unreachable states. "
+                    "The statemachine graph should have a single component. "
+                    "Disconnected states: {}"
+                ).format([s.id for s in states])
+            )
+
+    def _setup(cls):
+        for visited in iterate_states_and_transitions(cls.states):
+            visited._add_convention_callbacks()
+
+        cls._protected_attrs = {
+            "__statechart__",
+            "_abstract",
+            "model",
+            "state_field",
+            "start_value",
+            "initial_state",
+            "final_states",
+            "states",
+            "_events",
+            "states_map",
+            "send",
+        } | ({s.id for s in cls.states} & cls._state_shortcuts)
+
+    def _collect_class_listeners(cls, attrs: dict[str, Any], bases: tuple[type]):
+        """Collect class-level listener declarations from attrs and MRO.
+
+        Listeners declared on parent classes are prepended (MRO order),
+        unless the child sets ``listeners_inherit = False``.
+        """
+        class_listeners: list[Any] = []
+        if attrs.get("listeners_inherit", True):
+            for base in reversed(bases):
+                class_listeners.extend(getattr(base, "_class_listeners", []))
+        for entry in attrs.get("listeners", []):
+            if entry is None or isinstance(entry, (str, int, float, bool)):
+                raise InvalidDefinition(
+                    _(
+                        "Invalid entry in 'listeners': {!r}. "
+                        "Expected a class, callable, or listener instance."
+                    ).format(entry)
+                )
+            class_listeners.append(entry)
+        cls._class_listeners: list[Any] = class_listeners
+
+    def add_inherited(cls, bases):
+        for base in bases:
+            for state in getattr(base, "states", []):
+                type(cls).add_state(cls, state.id, state)
+
+            events = getattr(base, "_events", {})
+            for event in events.values():
+                type(cls).add_event(cls, event=Event(id=event.id, name=event.name))
+
+    def add_from_attributes(cls, attrs):
+        for declared in read_declarations(attrs.items()):
+            for state_id, state in declared.states.items():
+                type(cls).add_state(cls, state_id, state)
+
+            if declared.callback_name:
+                # The event takes the name of the function it decorates, which stays
+                # reachable under the unique name the callback machinery looks up.
+                setattr(cls, declared.callback_name, declared.value)
+
+            old_event = declared.value if isinstance(declared.value, Event) else None
+            for event in declared.events:
+                if declared.transitions:
+                    event._transitions = declared.transitions
+                type(cls).add_event(cls, event=event, old_event=old_event)
+            # Ensure the event is accessible by the Python attribute name
+            if old_event is not None and declared.name not in {*declared.events, *LIBRARY_NAMES}:
+                setattr(cls, declared.name, declared.events[-1])
+
+    def add_state(cls, id, state: State):
+        state._set_id(id)
+        cls.states_map[state.value] = state
+        if has_shortcut(cls, id, state, id_is_data=state._id_is_data):
+            cls._state_shortcuts.add(id)
+        if not state.parent:
+            cls.states.append(state)
+            if id in cls._state_shortcuts and not hasattr(cls, id):
+                setattr(cls, id, state)
+
+        # also register all events associated directly with transitions
+        for event in state.transitions.unique_events:
+            type(cls).add_event(cls, event)
+
+        for substate in state.states:
+            type(cls).add_state(cls, substate.id, substate)
+
+    def add_event(
+        cls,
+        event: Event,
+        old_event: "Event | None" = None,
+    ):
+        if not event._has_real_id:
+            cls._events_to_update.setdefault(event, [])
+            return
+
+        transitions = event._transitions
+        if transitions is not None:
+            transitions._on_event_defined(event=event, states=list(cls.states))
+
+        if event not in cls._events:
+            cls._events[event.id] = event
+            if event.id not in LIBRARY_NAMES:
+                setattr(cls, event.id, event)
+
+        if old_event is not None:
+            cls._events_to_update.setdefault(old_event, []).append(event)
+
+    def _update_event_references(cls):
+        for old_event, new_events in cls._events_to_update.items():
+            for state in cls.states:
+                for transition in state.transitions:
+                    if old_event in transition._events:
+                        if not new_events:
+                            raise InvalidDefinition(
+                                _("An event in the '{}' has no id.").format(transition)
+                            )
+                        transition.events._replace(old_event, new_events)
+
+        cls._events_to_update = {}
 
     @property
     def events(self):
