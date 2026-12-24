@@ -274,8 +274,9 @@ finished
 
 ```
 
-The other order is rejected when the function is used as a callback, by reference or through a
-decorator. A callback receives the machine as `self` only while the machine has it under its name:
+The other order is rejected when a function defined in that body is used as a callback, by reference
+or through a decorator. A callback receives the machine as `self` only while the machine has it
+under its name:
 
 ```py
 >>> try:
@@ -294,10 +295,11 @@ decorator. A callback receives the machine as `self` only while the machine has 
 ```
 
 Rebinding that loses nothing stays legal, such as `go |= b.to(c)`, or a temporary name whose
-transitions are collected into another event. So does rebinding plain attributes and methods.
+transitions are collected into another event. So does rebinding plain attributes and methods, and
+a callback that comes from elsewhere, such as a method of the model.
 
-A method that is not a callback is discarded when an event or a state takes its name, later in the
-same class body or, for an event, in a base class. That emits a `NameClashWarning`, a
+A method that nothing else uses, neither a callback nor a `property`, is discarded when an event or
+a state takes its name, later in the same class body or, for an event, in a base class. That emits a `NameClashWarning`, a
 `UserWarning` from `statemachine.exceptions`:
 
 ```py

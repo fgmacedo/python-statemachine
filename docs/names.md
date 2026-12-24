@@ -151,7 +151,8 @@ and emits the warning. Declare it in the statechart's class body.
   class name.
 - A guard named like an event sends that event each time the guard is evaluated.
 - A method named like an event is discarded, whether the event is inherited or comes later in the
-  class body. So is a method whose name a state takes later. See {ref}`rebound-names`.
+  class body. So is a method whose name a state takes later. A method that something else keeps,
+  such as a `property`, is not discarded and does not warn. See {ref}`rebound-names`.
 - A child state named like an attribute that every state has, such as `exit`, gets no shortcut
   on its compound state. See {ref}`compound-states`.
 - A method of a nested body named like an attribute of the machine is only found from its body.

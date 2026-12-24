@@ -3,10 +3,12 @@
 import re
 import warnings
 from functools import partial
+from functools import wraps
 
 import pytest
 from statemachine.exceptions import InvalidDefinition
 from statemachine.exceptions import NameClashWarning
+from statemachine.invoke import invoke_group
 from statemachine.states import States
 
 from statemachine import Event
@@ -370,6 +372,7 @@ class TestReboundCallback:
 
                 def go(): ...  # type: ignore[misc]
 
+            go.__qualname__ = f"{ns['__qualname__']}.go"
             ns["go"] = go
             ns["go"] = a.to(z, on=go)
 
@@ -389,6 +392,7 @@ class TestReboundCallback:
         def body(ns, a, z):
             def go(self): ...
 
+            go.__qualname__ = f"{ns['__qualname__']}.go"
             ns["go"] = go
             is_state_group = group in ("enter", "exit")
             if decorated:
@@ -583,6 +587,103 @@ class TestLegalRebinding:
 
         sm = await sm_runner.start(Job)
         assert await sm_runner.send(sm, "go") == "Service"
+
+    @pytest.mark.filterwarnings("error")
+    @pytest.mark.parametrize("owner", ["model", "listener"])
+    async def test_method_of_a_model_or_a_listener(self, sm_runner, owner):
+        class Helper:
+            state = None
+
+            def go(self):
+                return type(self).__name__
+
+        class Job(StateChart):
+            listeners = [Helper] if owner == "listener" else []
+            a = State(initial=True)
+            z = State(final=True)
+            go = Helper.go
+            go = a.to(z, on=go)
+
+        model = {"model": Helper()} if owner == "model" else {}
+        sm = await sm_runner.start(Job, **model)
+        assert await sm_runner.send(sm, "go") == "Helper"
+
+    @pytest.mark.filterwarnings("error")
+    async def test_function_behind_a_property(self, sm_runner):
+        class Job(StateChart):
+            a = State(initial=True)
+            z = State(final=True)
+
+            def busy(self):
+                return True
+
+            is_busy = property(busy)
+            busy = a.to(z, cond="is_busy")
+
+        sm = await sm_runner.start(Job)
+        await sm_runner.send(sm, "busy")
+        assert sm.configuration_values == {"z"}
+
+    @pytest.mark.filterwarnings("error")
+    async def test_function_that_a_wrapper_calls(self, sm_runner):
+        def log(function):
+            @wraps(function)
+            def wrapper(self):
+                return "logged", function(self)
+
+            return wrapper
+
+        class Job(StateChart):
+            a = State(initial=True)
+            z = State(final=True)
+
+            def go(self):
+                return "ran"
+
+            on_go = log(go)
+            go = a.to(z)
+
+        sm = await sm_runner.start(Job)
+        assert await sm_runner.send(sm, "go") == ("logged", "ran")
+
+    @pytest.mark.filterwarnings("error")
+    @pytest.mark.parametrize("keep", ["closure", "default", "list"])
+    async def test_function_that_another_object_keeps(self, sm_runner, keep):
+        def negate(function):
+            return lambda: not function()
+
+        class Job(StateChart):
+            a = State(initial=True)
+            z = State(final=True)
+
+            def go():
+                return False
+
+            if keep == "closure":
+                go = a.to(z, cond=negate(go))
+            elif keep == "default":
+                go = a.to(z, cond=lambda function=go: not function())
+            else:
+                hooks = [go]
+                go = a.to(z)
+
+        sm = await sm_runner.start(Job)
+        await sm_runner.send(sm, "go")
+        assert sm.configuration_values == {"z"}
+
+    @pytest.mark.filterwarnings("error")
+    def test_function_in_an_invoke_group(self):
+        class Job(StateChart):
+            a = State(initial=True)
+
+            def go():
+                return "ran"
+
+            z = State(invoke=invoke_group(go))
+            go = a.to(z)
+            back = z.to(a)
+
+        assert "go" in Job._events
 
     async def test_function_that_only_another_body_has_as_a_callback(self, sm_runner):
         def go(source):
@@ -834,3 +935,35 @@ class TestDiscardedMethod:
             "The method 'z' of Job is discarded because 'z' is a state. "
             "To run it when the state is entered, name it on_enter_z."
         ]
+
+    def test_method_then_a_state_then_an_event(self):
+        with pytest.warns(NameClashWarning) as caught:
+
+            class Job(StateChart):
+                a = State(initial=True)
+                b = State(final=True)
+
+                def z(self): ...
+
+                z = State()  # noqa: F811
+                z = a.to(b)
+
+        assert [str(w.message) for w in caught] == [
+            "The method 'z' of Job is discarded because 'z' is an event. "
+            "To run it when the event fires, name it on_z."
+        ]
+
+    def test_only_the_last_of_two_methods(self):
+        with pytest.warns(NameClashWarning) as caught:
+
+            class Job(StateChart):
+                a = State(initial=True)
+                b = State(final=True)
+
+                def go(self): ...
+
+                def go(self): ...  # noqa: F811
+
+                go = a.to(b)  # noqa: F811
+
+        assert len(caught) == 1

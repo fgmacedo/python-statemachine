@@ -3,11 +3,11 @@
 from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
-from functools import partial
-from inspect import isroutine
+from inspect import isfunction
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import NamedTuple
+from weakref import ref
 
 from .event import Event
 from .event import _expand_event_id
@@ -28,6 +28,10 @@ WRITTEN_BY_PYTHON = "__annotate_func__"
 """The only callable that the interpreter puts in a class body, since Python 3.14."""
 
 
+def _declares_event(function: Any) -> bool:
+    return bool(getattr(function, "is_event", False))
+
+
 class ClassBody(dict):
     """Class namespace that remembers each value replaced by a second binding of its name."""
 
@@ -42,6 +46,9 @@ class ClassBody(dict):
         self.nested = nested
         self.replaced: list[tuple[str, Any, Any]] = []
         """``(name, old value, new value)`` in binding order."""
+        self.replaced_functions: "list[tuple[str, ref[Any], Any]]" = []
+        """The functions replaced by anything but a plain function. The weak reference tells
+        whether something else kept the function."""
         self.data = data
         """States and events whose ids come from a document, by id. They never warn about an id,
         and never replace a library attribute."""
@@ -50,8 +57,15 @@ class ClassBody(dict):
         """The entries that ``_declarations`` was read from."""
 
     def __setitem__(self, key: str, value: Any) -> None:
-        if key in self and self[key] is not value:
-            self.replaced.append((key, self[key], value))
+        old = self.get(key)
+        if key in self and old is not value:
+            if not isfunction(old):
+                self.replaced.append((key, old, value))
+            else:
+                if _declares_event(old):
+                    self.replaced.append((key, old, value))
+                if not isfunction(value) or _declares_event(value):
+                    self.replaced_functions.append((key, ref(old), value))
         super().__setitem__(key, value)
 
     @property
@@ -199,9 +213,8 @@ def check_rebound_names(body: ClassBody) -> None:
     Must run when the whole statechart is read: a replaced value may have another name in this body
     or in an outer one.
     """
-    if not body.replaced:
-        return
-    _check_replaced_items(body)
+    if body.replaced:
+        _check_replaced_items(body)
     _check_replaced_functions(body)
 
 
@@ -261,47 +274,36 @@ def _kind_that_takes_the_name(body: ClassBody, declared: Declaration) -> "str | 
     return None
 
 
-def _functions_in_use(body: ClassBody) -> dict[int, bool]:
-    """The functions that the body gives as callbacks to states and transitions, by object id.
-
-    The value tells a function given as it is from one inside a `partial`, which is always called
-    without the machine.
-    """
-    states = iterate_states(s for d in body.declarations for s in d.states.values())
-    transitions = (t for declared in body.declarations for t in declared.all_transitions)
-    in_use: dict[int, bool] = {}
-    for owner in (*states, *transitions):
-        for spec in owner._specs:
-            in_use[id(spec.func)] = True
-            if isinstance(spec.func, partial):
-                in_use.setdefault(id(spec.func.func), False)
-    return in_use
-
-
 def _check_replaced_functions(body: ClassBody) -> None:
     """Reject a callback whose name became an event or a state, and warn about a method that did.
 
     Without its name, the function would be called without the machine as its first parameter.
     """
-    kept_kinds = {d.name: _kind_that_takes_the_name(body, d) for d in body.declarations}
-    in_use = _functions_in_use(body)
-    for key, old, value in body.replaced:
+    if not body.replaced_functions:
+        return
+    last = {declared.name: declared for declared in body.declarations}
+    states = iterate_states(s for d in body.declarations for s in d.states.values())
+    transitions = (t for declared in body.declarations for t in declared.all_transitions)
+    callbacks = {id(spec.func) for owner in (*states, *transitions) for spec in owner._specs}
+    for key, reference, value in body.replaced_functions:
         (new,) = _read_entries([(key, value)])
-        kind = _kind_that_takes_the_name(body, new)
-        # A bound method never needs its name.
-        if not kind or not kept_kinds.get(key) or not isroutine(old) or hasattr(old, "__self__"):
+        kind = key in last and _kind_that_takes_the_name(body, last[key])
+        if not kind or not _kind_that_takes_the_name(body, new):
             continue
         if kind == "event":
-            hint = _("To run it when the event fires, name it on_{}.").format(new.events[0].id)
+            event = last[key].events[0]
+            hint = _("To run it when the event fires, name it on_{}.").format(event.id)
         else:
             hint = _("To run it when the state is entered, name it on_enter_{}.").format(key)
 
-        if id(old) not in in_use:
-            is_event = isinstance(old, Event)
-            is_held = any(item is old for item in body.values())
-            if not is_event and not is_held and not new.callback_name:
+        function = reference()
+        if function is None:
+            if not new.callback_name:
                 warn_clash(discarded_message(key, body.owner, _KIND_LABELS[kind], hint))
-        elif in_use[id(old)] and getattr(old, "__name__", None) == key:
+        elif (
+            id(function) in callbacks
+            and function.__qualname__ == f"{body.get('__qualname__')}.{key}"
+        ):
             raise InvalidDefinition(
                 _(
                     "'{}' is bound twice in the body of {}: first to a function that is used "
