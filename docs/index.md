@@ -23,6 +23,7 @@ transitions
 events
 actions
 guards
+names
 ```
 
 ```{toctree}

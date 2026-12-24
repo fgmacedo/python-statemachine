@@ -18,7 +18,9 @@ from typing import Protocol
 from typing import TypedDict
 from typing import cast
 
+from ..class_body import ClassBody
 from ..factory import StateMachineMetaclass
+from ..library_names import LIBRARY_NAMES
 from ..state import HistoryState
 from ..state import State
 from ..statemachine import StateChart
@@ -97,16 +99,20 @@ def _parse_history(
             events_definitions[state_id] = transition_defs
 
         state_definition = cast(HistoryKwargs, state_definition)
-        states_instances[state_id] = HistoryState(**state_definition)
+        states_instances[state_id] = history = HistoryState(**state_definition)
+        history._id_is_data = True
 
     return (states_instances, events_definitions)
 
 
 def _parse_states(
     states: Mapping[str, "BaseStateKwargs | StateDefinition"],
-) -> tuple[dict[str, State], dict[str, dict]]:
+) -> tuple[dict[str, State], dict[str, State], list[tuple[State, dict]]]:
+    """Return the states of this level, the states of every level, and each source of
+    transitions with its definitions."""
+    level: dict[str, State] = {}
     states_instances: dict[str, State] = {}
-    events_definitions: dict[str, dict] = {}
+    events_definitions: list[tuple[State, dict]] = []
 
     for state_id, state_definition in states.items():
         # Process nested states. Replaces `states` as a definition by a list of `State` instances.
@@ -121,36 +127,27 @@ def _parse_states(
             transition_defs[None] = transition_list
 
         if inner_states_defs:
-            inner_states, inner_events = _parse_states(inner_states_defs)
-
-            top_level_states = [
-                state._set_id(state_id)
-                for state_id, state in inner_states.items()
-                if not state.parent
-            ]
-            state_definition["states"] = top_level_states  # type: ignore
+            inner_level, inner_states, inner_events = _parse_states(inner_states_defs)
+            state_definition["states"] = list(inner_level.values())  # type: ignore
             states_instances.update(inner_states)
-            events_definitions.update(inner_events)
+            events_definitions.extend(inner_events)
 
         if inner_history_defs:
-            inner_history, inner_events = _parse_history(inner_history_defs)
-
-            top_level_history = [
-                state._set_id(state_id)
-                for state_id, state in inner_history.items()
-                if not state.parent
+            inner_history, history_events = _parse_history(inner_history_defs)
+            state_definition["history"] = [  # type: ignore
+                history._set_id(history_id) for history_id, history in inner_history.items()
             ]
-            state_definition["history"] = top_level_history  # type: ignore
             states_instances.update(inner_history)
-            events_definitions.update(inner_events)
+            events_definitions.extend(
+                (inner_history[history_id], defs) for history_id, defs in history_events.items()
+            )
 
-        if transition_defs:
-            events_definitions[state_id] = transition_defs
+        state = State(**cast(BaseStateKwargs, state_definition))._set_id(state_id)
+        state._id_is_data = True
+        level[state_id] = states_instances[state_id] = state
+        events_definitions.append((state, transition_defs))
 
-        state_definition = cast(BaseStateKwargs, state_definition)
-        states_instances[state_id] = State(**state_definition)
-
-    return (states_instances, events_definitions)
+    return (level, states_instances, events_definitions)
 
 
 def create_machine_class_from_definition(
@@ -185,14 +182,12 @@ def create_machine_class_from_definition(
     ... )
 
     """
-    states_instances, events_definitions = _parse_states(states)
+    top_level_states, states_instances, events_definitions = _parse_states(states)
 
     events: dict[str, TransitionList] = {}
-    for state_id, state_events in events_definitions.items():
+    for source, state_events in events_definitions:
         for event_name, transitions_data in state_events.items():
             for transition_data in transitions_data:
-                source = states_instances[state_id]
-
                 target_state_id = transition_data["target"]
                 transition_event_name = transition_data.get("event")
                 if event_name is not None and transition_event_name is not None:
@@ -228,9 +223,10 @@ def create_machine_class_from_definition(
                 elif event_name is not None:
                     events[event_name] = transition
 
-    top_level_states = {
-        state_id: state for state_id, state in states_instances.items() if not state.parent
-    }
-
-    attrs_mapper = {**definition, **top_level_states, **events}
-    return StateMachineMetaclass(name, (StateChart,), attrs_mapper)  # type: ignore[return-value]
+    body = ClassBody(name, data=(top_level_states, events))
+    body.update(
+        (key, value)
+        for key, value in definition.items()
+        if key in LIBRARY_NAMES or not (key in top_level_states or key in events)
+    )
+    return StateMachineMetaclass(name, (StateChart,), body)  # type: ignore[return-value]

@@ -4,6 +4,7 @@ from itertools import chain
 from time import monotonic
 from typing import TYPE_CHECKING
 
+from ..event import _declared_event
 from ..event_data import EventData
 from ..event_data import TriggerData
 from ..exceptions import InvalidDefinition
@@ -120,7 +121,7 @@ class AsyncEngine(BaseEngine):
 
         args, kwargs = event_data.args, event_data.extended_kwargs
 
-        result = await self.sm._callbacks.async_call(self.sm.prepare.key, *args, **kwargs)
+        result = await self.sm._callbacks.async_call(self._prepare_key, *args, **kwargs)
         for new_kwargs in result:
             kwargs.update(new_kwargs)
 
@@ -266,7 +267,6 @@ class AsyncEngine(BaseEngine):
         if self.sm.atomic_configuration_update:
             self.sm.configuration = new_configuration
 
-        # The root is never entered, so its default history content runs before its children.
         await self._execute_default_history_content(
             self._root,
             default_history_content,
@@ -562,12 +562,13 @@ class AsyncEngine(BaseEngine):
                 for event in transition.events:
                     if event in enabled:
                         continue
+                    bound_event = _declared_event(sm, event)
                     extended_kwargs = kwargs.copy()
                     extended_kwargs.update(
                         {
                             "machine": sm,
                             "model": sm.model,
-                            "event": getattr(sm, event),
+                            "event": bound_event,
                             "source": transition.source,
                             "target": transition.target,
                             "state": state,
@@ -578,7 +579,7 @@ class AsyncEngine(BaseEngine):
                         if await sm._callbacks.async_all(
                             transition.cond.key, *args, **extended_kwargs
                         ):
-                            enabled[event] = getattr(sm, event)
+                            enabled[event] = bound_event
                     except Exception:
-                        enabled[event] = getattr(sm, event)
+                        enabled[event] = bound_event
         return list(enabled.values())

@@ -8,8 +8,6 @@ from enum import IntFlag
 from enum import auto
 from functools import partial
 from inspect import isawaitable
-from inspect import isfunction
-from typing import Any
 
 from .exceptions import AttrNotFound
 from .i18n import _
@@ -18,11 +16,6 @@ from .utils import ensure_iterable
 
 def allways_true(*args, **kwargs):
     return True
-
-
-def is_unbounded_reference(func: Any) -> bool:
-    """Whether ``func`` is a function that a `CallbackSpec` holds by object."""
-    return isfunction(func) and hasattr(func, "attr_name")
 
 
 class CallbackPriority(IntEnum):
@@ -55,7 +48,7 @@ class CallbackGroup(IntEnum):
     COND = auto()
 
     def build_key(self, specs: "CallbackSpecList") -> str:
-        return f"{self.name}@{id(specs)}"
+        return f"{self._name_}@{id(specs)}"
 
 
 class CallbackSpec:
@@ -88,10 +81,15 @@ class CallbackSpec:
         self.expected_value = expected_value
         self.priority = priority
 
-        if isinstance(func, property):
+        self.may_contain_boolean_expression = False
+        if type(func) is str or not (callable(func) or isinstance(func, property)):
+            self.reference = SpecReference.NAME
+            self.attr_name: str = func
+            self.may_contain_boolean_expression = group is CallbackGroup.COND and not is_convention
+        elif isinstance(func, property):
             self.reference = SpecReference.PROPERTY
-            self.attr_name: str = func and func.fget and func.fget.__name__ or ""
-        elif callable(func):
+            self.attr_name = func and func.fget and func.fget.__name__ or ""
+        else:
             self.reference = SpecReference.CALLABLE
             is_partial = isinstance(func, partial)
             self.is_bounded = is_partial or hasattr(func, "__self__")
@@ -100,19 +98,6 @@ class CallbackSpec:
             if not self.is_bounded:
                 func.attr_name = self.attr_name  # type: ignore[union-attr]
                 func.is_event = is_event  # type: ignore[union-attr]
-        else:
-            self.reference = SpecReference.NAME
-            self.attr_name = func
-
-        self.may_contain_boolean_expression = (
-            not self.is_convention
-            and self.group == CallbackGroup.COND
-            and self.reference == SpecReference.NAME
-        )
-
-        self.lookup_name: str = self.attr_name
-        """Attribute of the machine holding an unbounded callable. Differs from `attr_name`
-        when nested state bodies share the name and each function is stored apart."""
 
     def __repr__(self):
         return f"{type(self).__name__}({self.func!r}, is_convention={self.is_convention!r})"
@@ -139,6 +124,20 @@ class SpecListGrouper:
     def add(self, callbacks, **kwargs):
         self.list.add(callbacks, group=self.group, **kwargs)
         return self
+
+    def add_convention(
+        self,
+        name: str,
+        priority: CallbackPriority = CallbackPriority.NAMING,
+        cond: "Callable | None" = None,
+    ):
+        """Look for a method called ``name`` on the machine, the model and the listeners."""
+        # The states of a base class already have their conventions.
+        if name not in self.list.conventional_specs:
+            self.list._add(
+                CallbackSpec(name, self.group, is_convention=True, cond=cond, priority=priority),
+                self.group,
+            )
 
     def __call__(self, callback):
         return self.list._add_unbounded_callback(callback, group=self.group)
@@ -177,11 +176,9 @@ class CallbackSpecList:
         ``self`` not defined.
 
         The implemented solution is to resolve the collision giving the func a reference method.
-        To update It's callback when the name is resolved on the
-        :func:`StateMachineMetaclass.add_from_attributes`.
+        To update It's callback when the name is resolved while the statechart class is created.
         If the ``func`` is bounded It will be used directly, if not, it's ref will be replaced
-        by the given attr name and on `statemachine._setup()` the dynamic name will be resolved
-        properly.
+        by the given attr name, and the dynamic name is resolved when the machine is created.
 
         Args:
             func (callable): The decorated method to add on the transitions occurs.

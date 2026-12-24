@@ -208,6 +208,42 @@ These parameters are available for injection into any callback:
 | `machine` | {class}`~statemachine.statemachine.StateChart` | The state machine instance itself. |
 | `transition` | {class}`~statemachine.transition.Transition` | The transition being executed. |
 
+(reserved-parameter-names)=
+
+Do not use these names as keyword arguments when you trigger an event. `event_data`,
+`model`, `transition`, `state`, `source` and `target` are dropped: callbacks receive the
+injected object, and the value you sent is not in `event_data.trigger_data.kwargs` either.
+Use another key:
+
+```py
+>>> class Shipping(StateChart):
+...     packed = State(initial=True)
+...     shipped = State(final=True)
+...
+...     ship = packed.to(shipped)
+...
+...     def on_ship(self, source, event_data):
+...         return source.id, event_data.trigger_data.kwargs
+
+>>> sm = Shipping()
+>>> sm.send("ship", source="warehouse-7", warehouse="warehouse-7")
+('packed', {'warehouse': 'warehouse-7'})
+
+```
+
+`machine` raises a `TypeError`. So does `event` in `send()`, which has a parameter of that
+name; in a call such as `sm.ship(event=...)` it is dropped like the others. `error` is not
+reserved: outside `error.execution` events, it is an ordinary keyword argument.
+
+A few other names have a meaning of their own:
+
+- `key` and `on_error` raise a `TypeError`.
+- `send_id`, and in `send()` also `delay` and `internal`, are options of the event. Callbacks
+  do not receive them.
+- `previous_configuration` and `new_configuration` are replaced by the injected values in `on`
+  callbacks.
+- `ctx` makes the {ref}`invoke` methods of the state being entered fail.
+
 The following parameters are available **only in `on` callbacks** (transition
 content):
 
@@ -263,7 +299,8 @@ If you need the old 2.x behavior where `sm.configuration` updates atomically
 ```
 
 In addition, any positional or keyword arguments you pass when triggering the
-event are forwarded to all callbacks:
+event are forwarded to all callbacks, except under the
+{ref}`names listed above <reserved-parameter-names>`:
 
 ```py
 >>> class Greeter(StateChart):
@@ -295,6 +332,35 @@ applies to guards.
 There are three ways to attach an action to a state or transition: **naming
 conventions**, **inline parameters**, and **decorators**. All three can be
 combined — the priority rules above determine execution order.
+[](names.md) tells which names the library looks for and which are free for your own methods.
+
+(convention-callables)=
+
+A naming convention binds only methods and other callables. An attribute or a property that
+happens to have such a name and holds plain data, on the machine, on the
+{ref}`model <models>` or on a {ref}`listener <listeners>`, is not an action:
+
+```py
+>>> from statemachine import State, StateChart
+
+>>> class Ticket:
+...     state = None
+...     on_hold = False  # a field, not the action of the `hold` event
+
+>>> class Desk(StateChart):
+...     open = State(initial=True)
+...     held = State(final=True)
+...     hold = open.to(held)
+
+>>> sm = Desk(model=Ticket())
+>>> sm.send("hold") is None
+True
+
+```
+
+A name you pass yourself, such as `cond="on_hold"` or `on="on_hold"`, can also be an
+attribute or a property. If it holds plain data, its value is read each time the callback
+runs.
 
 
 (state-actions)=
@@ -540,6 +606,131 @@ Generic callbacks are the building blocks for {ref}`listeners <listeners>` — a
 external object that implements the same callback signatures can observe every
 transition without modifying the state machine class.
 ```
+
+
+(nested-callback-names)=
+
+## Callback names in nested bodies
+
+A `State.Compound` or `State.Parallel` body can declare callbacks next to its states. Who sees
+them depends on how many bodies declare the name:
+
+- **A name declared in a single body is visible to the whole statechart.** Any state or transition
+  can use it, and other methods can call it as `self.name()`.
+- **When more than one body declares the name, each body sees its own.** The search starts at
+  the body that declares the state, or the source state of the transition, and goes outwards, up
+  to the statechart's class body: the nearest declaration wins. A compound or parallel state also
+  searches its own body first for its own actions, such as `on_enter_<state>()`.
+
+{ref}`Model <models>` and {ref}`listener <listeners>` callbacks run in addition, as always.
+
+```py
+>>> class War(StateChart):
+...     class war(State.Parallel):
+...         class quest(State.Compound):
+...             start = State(initial=True)
+...             end = State()
+...             go = start.to(end, on="report")
+...
+...             def report(self):
+...                 print("quest")
+...
+...         class battle(State.Compound):
+...             fighting = State(initial=True)
+...             won = State()
+...             go = fighting.to(won, on="report")
+...
+...             def report(self):
+...                 print("battle")
+...
+...     peace = State(final=True)
+...     treaty = war.to(peace, on="report")
+...
+...     def report(self):
+...         print("statechart")
+
+>>> sm = War()
+>>> _ = sm.send("go")
+quest
+battle
+
+>>> sm.send("treaty")
+statechart
+
+```
+
+The same rule applies to the generic callbacks, so what they cover changes when a second body
+declares them. Here `on_enter_state()` is declared once and runs for every state of the statechart,
+including `peace`:
+
+```py
+>>> class Truce(StateChart):
+...     class war(State.Compound):
+...         siege = State(initial=True)
+...
+...         def on_enter_state(self, target):
+...             print(f"war: {target.id}")
+...
+...     class feast(State.Compound):
+...         toast = State(initial=True)
+...
+...     peace = State(final=True)
+...     rest = war.to(feast)
+...     end = feast.to(peace)
+
+>>> sm = Truce()
+war: war
+war: siege
+>>> sm.send("rest")
+war: feast
+war: toast
+>>> sm.send("end")
+war: peace
+
+```
+
+Once `feast` declares it too, each one runs only for its own body, and none runs for `peace`:
+
+```py
+>>> class Truce(StateChart):
+...     class war(State.Compound):
+...         siege = State(initial=True)
+...
+...         def on_enter_state(self, target):
+...             print(f"war: {target.id}")
+...
+...     class feast(State.Compound):
+...         toast = State(initial=True)
+...
+...         def on_enter_state(self, target):
+...             print(f"feast: {target.id}")
+...
+...     peace = State(final=True)
+...     rest = war.to(feast)
+...     end = feast.to(peace)
+
+>>> sm = Truce()
+war: war
+war: siege
+>>> sm.send("rest")
+feast: feast
+feast: toast
+>>> sm.send("end")
+
+```
+
+Attribute access does not follow the search: `self.report()` in `War` always calls the method of the
+statechart's class body, and raises an `AttributeError` when only nested bodies declare the name.
+Give a helper that you call through `self` a name of its own.
+
+In a subclass, a name that the base class declares only once is replaced by a new declaration,
+in the subclass's class body or in a nested body that it adds. This is how a method is
+overridden, and it applies to the states of the base class too.
+
+A nested body never replaces an attribute of `StateChart`, or a state or event of the statechart. A
+helper named `send` in a nested body can be used by name in that body, and `sm.send()` still
+sends events. The class definition warns about a helper named like an attribute of `StateChart`,
+see {ref}`library-names`.
 
 
 (preparing-events)=

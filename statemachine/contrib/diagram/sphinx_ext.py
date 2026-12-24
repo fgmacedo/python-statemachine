@@ -26,6 +26,8 @@ from docutils.parsers.rst import directives
 from sphinx.util.docutils import SphinxDirective
 from sphinx.util.osutil import relative_uri
 
+from statemachine.library_names import library_send
+
 if TYPE_CHECKING:
     from sphinx.application import Sphinx
 
@@ -95,7 +97,7 @@ class StateMachineDiagram(SphinxDirective):
         if "events" in self.options:
             machine = sm_class()
             for event_name in _parse_events(self.options["events"]):
-                machine.send(event_name)
+                library_send(machine)(event_name)
         else:
             machine = sm_class
 

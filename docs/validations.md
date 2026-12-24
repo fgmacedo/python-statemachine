@@ -183,15 +183,147 @@ The `donedata` parameter can only be used on states marked as `final=True`:
 ```
 
 
+(repeated-state-keys)=
+
+### States with the same key
+
+The statechart finds a state by its `value`, which defaults to the state's id. Two states with the
+same value, at any depth, are rejected:
+
+```py
+>>> try:
+...     class Bad(StateChart):
+...         class day(State.Compound):
+...             idle = State(initial=True)
+...
+...         class night(State.Compound):
+...             idle = State(initial=True)
+...
+...         sunset = day.to(night)
+... except InvalidDefinition as e:
+...     print(e)
+The value 'idle' identifies two states: 'idle' in 'day' and 'idle' in 'night'. Give each state its own id or its own value.
+
+```
+
+Children of sibling compounds may share an id when each one has its own `value`. The id of a
+`HistoryState` must always be unique, because what it remembers is stored by id.
+
+
+### Transitions to an undeclared state
+
+The target of a transition must be a state declared in a statechart:
+
+```py
+>>> try:
+...     class Bad(StateChart):
+...         home = State(initial=True)
+...         leave = home.to(State("Road", final=True))
+... except InvalidDefinition as e:
+...     print(e)
+The target of the transition leave from Home to Road is not a state of 'Bad'. Assign it to a name in the class body.
+
+```
+
+
+(rebound-names)=
+
+### A name bound twice
+
+A class body keeps only the last value bound to a name. When a second binding takes the name
+of an event, its transitions would be left without an event and fire on their own as soon as
+the machine starts. When it takes the name of a state, its transitions would lead to a state the
+statechart does not have. Both are rejected, in the statechart's body and in nested bodies:
+
+```py
+>>> try:
+...     class Job(StateChart):
+...         queued = State(initial=True)
+...         done = State(final=True)
+...         finish = queued.to(done)
+...
+...         def finish(self):
+...             print("finished")
+... except InvalidDefinition as e:
+...     print(e)
+'finish' is bound twice in the body of Job: first to an event, then to a function. To run the function when the event fires, decorate it with the transition (@source.to(target)) or name it on_finish.
+
+```
+
+Either spelling in the message works:
+
+```py
+>>> class Job(StateChart):
+...     queued = State(initial=True)
+...     running = State()
+...     done = State(final=True)
+...     start = queued.to(running)
+...
+...     @running.to(done)
+...     def finish(self):
+...         print("finished")
+...
+...     def on_start(self):
+...         print("started")
+
+>>> sm = Job()
+>>> sm.send("start")
+started
+>>> sm.send("finish")
+finished
+
+```
+
+The other order is rejected when a function defined in that body is used as a callback, by reference
+or through a decorator. A callback receives the machine as `self` only while the machine has it
+under its name:
+
+```py
+>>> try:
+...     class Job(StateChart):
+...         queued = State(initial=True)
+...         done = State(final=True)
+...
+...         def finish(self):
+...             print("finished")
+...
+...         finish = queued.to(done, on=finish)
+... except InvalidDefinition as e:
+...     print(e)
+'finish' is bound twice in the body of Job: first to a function that is used as a callback, then to an event. To run it when the event fires, name it on_finish. For any other use, give it another name.
+
+```
+
+Rebinding that loses nothing stays legal, such as `go |= b.to(c)`, or a temporary name whose
+transitions are collected into another event. So does rebinding plain attributes and methods, and
+a callback that comes from elsewhere, such as a method of the model.
+
+A method that nothing else uses, neither a callback nor a `property`, is discarded when an event or
+a state takes its name, later in the same class body or, for an event, in a base class. That emits
+a `NameClashWarning`, a `UserWarning` from `statemachine.exceptions`:
+
+```py
+>>> import warnings
+
+>>> with warnings.catch_warnings(record=True) as caught:
+...     warnings.simplefilter("always")
+...     class LoudJob(Job):
+...         def finish(self):
+...             print("FINISHED")
+
+>>> print(caught[0].message)
+The method 'finish' of LoudJob is discarded because 'finish' is an event. To run it when the event fires, name it on_finish.
+
+```
+
+
 (callback-name-collision)=
 
-### Callback names across nested state bodies
+### `prepare_event` in more than one body
 
-Callbacks declared inside a `State.Compound` or `State.Parallel` body are attached to the
-statechart class under their own names, so nested bodies share one namespace with each other
-and with the class body. A name reached by name (a naming convention such as
-`on_enter_<state>`, a string reference such as `cond="ready"`, or a plain method called as
-`self.ready()`) declared twice would keep only the last body:
+Each nested body has {ref}`its own callback names <nested-callback-names>`, so two bodies may
+declare the same one. `prepare_event()` is the exception: it runs for every event of the statechart,
+whatever the active states are, so only one body can declare it:
 
 ```py
 >>> try:
@@ -199,30 +331,20 @@ and with the class body. A name reached by name (a naming convention such as
 ...         class war(State.Parallel):
 ...             class quest(State.Compound):
 ...                 start = State(initial=True)
-...                 end = State(final=True)
-...                 go = start.to(end)
 ...
-...                 def on_enter_end(self):
-...                     print("quest")
+...                 def prepare_event(self):
+...                     return {"region": "quest"}
 ...
 ...             class battle(State.Compound):
 ...                 fighting = State(initial=True)
-...                 won = State(final=True)
-...                 go = fighting.to(won)
 ...
-...                 def on_enter_end(self):
-...                     print("battle")
+...                 def prepare_event(self):
+...                     return {"region": "battle"}
 ... except InvalidDefinition as e:
 ...     print(e)
-Callback 'on_enter_end' is declared in both the 'quest' and the 'battle' state bodies. Nested state bodies share the class namespace. Rename one of them.
+Callback 'prepare_event' is declared in more than one body: quest, battle. It runs for every event of the statechart, so declare it only once.
 
 ```
-
-The same callable assigned under one name in several bodies is not a collision, and a nested
-body may override a method inherited from a base class. A plain method named like an event or
-another attribute of the class is also rejected. Callbacks attached through a decorator, or by
-passing the function itself, may share a name, even with an event: each runs in the body that
-declares it, as long as no naming convention, string reference or plain method uses that name.
 
 ### Invalid listener entries
 
@@ -321,7 +443,10 @@ Expressions support `and`, `or`, `not`, and parentheses. See
 | Initial transitions have no cond  | Class definition| No                         |
 | `donedata` on final states only   | Class definition| No                         |
 | Invalid listener entries          | Class definition| No                         |
-| Callback names in nested bodies   | Class definition| No                         |
+| States with the same key          | Class definition| No                         |
+| Transitions to unknown states     | Class definition| No                         |
+| A name bound twice                | Class definition| No                         |
+| `prepare_event` in several bodies | Class definition| No                         |
 | Callback resolution               | Instance creation | No                       |
 | Boolean expression parsing        | Instance creation | No                       |
 

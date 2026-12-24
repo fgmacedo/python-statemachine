@@ -2,6 +2,7 @@ import ast
 import operator
 import re
 from collections.abc import Callable
+from functools import lru_cache
 from functools import reduce
 from inspect import isawaitable
 
@@ -343,13 +344,14 @@ def parse_boolean_expr(expr, variable_hook, operator_mapping):
     return build_expression(tree.body, variable_hook, operator_mapping)
 
 
-def names_in_boolean_expr(expr: str) -> "set[str]":
+@lru_cache(maxsize=1024)
+def names_in_boolean_expr(expr: str) -> "frozenset[str]":
     """Variable names that :func:`parse_boolean_expr` would resolve in ``expr``."""
     try:
         tree = ast.parse(replace_operators(expr), mode="eval")
     except SyntaxError:
-        return set()
-    return {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+        return frozenset()
+    return frozenset(node.id for node in ast.walk(tree) if isinstance(node, ast.Name))
 
 
 def parse_expr(expr: str, variable_hook: Callable) -> Callable:

@@ -53,6 +53,9 @@ True
 
 ```
 
+Give the event a name of its own: a function or a state assigned to the same name later in the
+class body would replace it, which is an error. See {ref}`rebound-names`.
+
 For better IDE support (autocompletion, type checking) or to set a
 human-readable display name, use the `Event` class explicitly:
 
@@ -143,7 +146,27 @@ in two ways:
 - **Via `send()`:** `sm.send("cycle")` — when the event name is dynamic (e.g.,
   from user input, a message queue, or a data file).
 
-Both styles produce the same result. The machine evaluates
+`send()` finds the event by its `id`, so it also works when the attribute of that name
+is not the event. This is the case of an event named like an attribute that every machine
+has, such as `model`. The class definition warns about it, see [](names.md):
+
+```py
+>>> class Printer(StateChart):
+...     designing = State(initial=True)
+...     printing = State(final=True)
+...     model = designing.to(printing)
+
+>>> sm = Printer()
+>>> [event.id for event in sm.allowed_events]
+['model']
+
+>>> sm.send("model")
+>>> sm.printing.is_active
+True
+
+```
+
+Otherwise, both styles produce the same result. The machine evaluates
 {ref}`guard conditions <validators and guards>`, executes {ref}`actions`, and
 updates the {ref}`configuration <querying-configuration>`.
 

@@ -1,3 +1,4 @@
+from inspect import getattr_static
 from typing import TYPE_CHECKING
 
 from .model import ActionType
@@ -33,18 +34,29 @@ def _determine_state_type(state: "State") -> StateType:
     return StateType.REGULAR
 
 
+def _may_be_callback(cls: type, name: str, owner: "State | None") -> bool:
+    """Whether a convention name can be bound to a callable for the callbacks of ``owner``."""
+    if owner and owner._keeps_callback(name):
+        return True
+    attr = getattr_static(cls, name, None)
+    return callable(attr) or hasattr(type(attr), "__get__")
+
+
 def _actions_getter(machine: "MachineRef"):
     from statemachine.statemachine import StateChart
 
     if isinstance(machine, StateChart):
 
-        def getter(grouper):  # pyright: ignore[reportRedeclaration]
+        def getter(grouper, owner):  # pyright: ignore[reportRedeclaration]
             return machine._callbacks.str(grouper.key)
     else:
 
-        def getter(grouper):
-            all_names = set(dir(machine))
-            return ", ".join(str(c) for c in grouper if not c.is_convention or c.func in all_names)
+        def getter(grouper, owner):
+            return ", ".join(
+                str(c)
+                for c in grouper
+                if not c.is_convention or _may_be_callback(machine, c.func, owner)
+            )
 
     return getter
 
@@ -52,8 +64,8 @@ def _actions_getter(machine: "MachineRef"):
 def _extract_state_actions(state: "State", getter) -> list[DiagramAction]:
     actions: list[DiagramAction] = []
 
-    entry = str(getter(state.enter))
-    exit_ = str(getter(state.exit))
+    entry = str(getter(state.enter, state))
+    exit_ = str(getter(state.exit, state))
 
     if entry:
         actions.append(DiagramAction(type=ActionType.ENTRY, body=entry))
@@ -62,7 +74,7 @@ def _extract_state_actions(state: "State", getter) -> list[DiagramAction]:
 
     for transition in state.transitions:
         if transition.is_atomic_internal_self:
-            on_text = str(getter(transition.on))
+            on_text = str(getter(transition.on, state.parent))
             if on_text:
                 actions.append(
                     DiagramAction(type=ActionType.INTERNAL, body=f"{transition.event} / {on_text}")
@@ -242,6 +254,8 @@ def extract(machine_or_class: "MachineRef") -> DiagramGraph:
     Returns:
         A DiagramGraph representing the machine's structure.
     """
+    from statemachine.event import Event
+    from statemachine.state import State
     from statemachine.statemachine import StateChart
 
     if isinstance(machine_or_class, StateChart):
@@ -257,18 +271,24 @@ def extract(machine_or_class: "MachineRef") -> DiagramGraph:
     if isinstance(machine, StateChart) and hasattr(machine, "configuration_values"):
         active_values = set(machine.configuration_values)
 
+    declared_states = (machine if isinstance(machine, type) else type(machine)).states
     states: list[DiagramState] = []
-    for state in machine.states:
+    for state in declared_states:
         states.append(_extract_state(state, machine, getter, active_values))
 
-    transitions = _extract_all_transitions(machine.states)
+    transitions = _extract_all_transitions(declared_states)
 
     compound_ids = _collect_compound_ids(states)
     bidir_ids = _collect_bidirectional_compound_ids(transitions, compound_ids)
     _resolve_initial_states(states)
 
+    title = machine.name
+    if isinstance(title, (State, Event)):
+        # A state or event that took the name of the library attribute.
+        title = (machine if isinstance(machine, type) else type(machine)).__name__
+
     return DiagramGraph(
-        name=str(machine.name),
+        name=str(title),
         states=states,
         transitions=transitions,
         compound_state_ids=compound_ids,

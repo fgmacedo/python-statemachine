@@ -79,6 +79,10 @@ True
 
 ```
 
+The name in `cond` or `unless` can be a method, an attribute, as `is_manager` above, or a
+property. Attributes and properties that hold plain data are read again each time the
+condition is checked.
+
 ### Multiple conditional transitions
 
 When multiple transitions share the same event, guards let the engine pick the
@@ -230,6 +234,11 @@ True
 All condition expressions are validated when the `StateChart` class is
 created. Invalid attribute names raise `InvalidDefinition` immediately,
 helping you catch typos early.
+```
+
+```{warning}
+A name in a condition that is also an event of the statechart sends that event each time the
+condition is evaluated. The class definition warns about it, see {ref}`library-names`.
 ```
 
 #### Syntax elements

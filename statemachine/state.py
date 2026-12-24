@@ -9,8 +9,10 @@ from weakref import ref
 from .callbacks import CallbackGroup
 from .callbacks import CallbackPriority
 from .callbacks import CallbackSpecList
-from .event import Event
-from .event import _expand_event_id
+from .class_body import WRITTEN_BY_PYTHON
+from .class_body import ClassBody
+from .class_body import name_events
+from .class_body import read_declarations
 from .exceptions import InvalidDefinition
 from .i18n import _
 from .invoke import normalize_invoke_callbacks
@@ -57,43 +59,13 @@ class _FromState(_TransitionBuilder):
         return transitions
 
 
-def declared_states(key: str, value: Any) -> "Generator[State, None, None]":
-    """Yield the states a class body entry declares, setting each id as it is reached."""
-    # Lazy import to avoid circular dependency (states.py imports state.py)
-    from .states import States
-
-    if isinstance(value, States):
-        for state_id, state in value.items():
-            yield state._set_id(state_id)
-    elif isinstance(value, State):
-        yield value._set_id(key)
-
-
-def decorated_name(value: Any) -> "str | None":
-    """Return the unique name of a function added as a callback by decoration."""
-    attr_name = getattr(value, "attr_name", None)
-    return attr_name if isinstance(attr_name, str) else None
-
-
-def declared_events(
-    key: str, value: Any
-) -> "tuple[list[Event], Transition | TransitionList | None]":
-    """Return the events a class body entry declares and the transitions they trigger."""
-    if isinstance(value, Event):
-        event_ids = [value.id] if value._has_real_id else _expand_event_id(key)
-        events = [
-            Event(id=event_id, name=value.name, delay=value.delay, internal=value.internal)
-            for event_id in event_ids
-        ]
-        return events, value._transitions
-    if decorated_name(value) and value.is_event:
-        value = value._transitions
-    if isinstance(value, (Transition, TransitionList)):
-        return [Event(id=event_id) for event_id in _expand_event_id(key)], value
-    return [], None
-
-
 class NestedStateFactory(type):
+    @classmethod
+    def __prepare__(  # type: ignore[override]
+        mcs, classname: str, bases: "tuple[type, ...]", /, **kwargs: Any
+    ) -> ClassBody:
+        return ClassBody(classname, nested=True)
+
     def __new__(  # type: ignore [misc]
         cls, classname, bases, attrs, name="", **kwargs
     ) -> "State":
@@ -111,28 +83,35 @@ class NestedStateFactory(type):
         states: list[State] = []
         history: list[HistoryState] = []
         callbacks = {}
-        for key, value in attrs.items():
-            for state in declared_states(key, value):
+        declarations = read_declarations(attrs)
+        name_events(declarations)
+        for declared in declarations:
+            for state_id, state in declared.states.items():
+                state._set_id(state_id)
                 if isinstance(state, HistoryState):
                     history.append(state)
                 else:
                     states.append(state)
 
-            events, transitions = declared_events(key, value)
             # A single transition, taken out of its list, stays eventless in a nested body.
-            if transitions is not None and not isinstance(value, Transition):
-                for event in events:
-                    transitions.add_event(event)
+            if not isinstance(declared.value, Transition):
+                for event in declared.events:
+                    declared.transitions.add_event(event)
 
-            attr_name = decorated_name(value)
-            if attr_name:
-                callbacks[attr_name] = value
-            elif callable(value) and not events:
-                callbacks[key] = value
+            if declared.callback_name:
+                callbacks[declared.callback_name] = declared.value
+            elif (
+                callable(declared.value)
+                and not declared.events
+                and declared.name != WRITTEN_BY_PYTHON
+            ):
+                callbacks[declared.name] = declared.value
 
-        return State(
+        state = State(
             name=name, states=states, history=history, _callbacks=callbacks, **inherited_kwargs
         )
+        state._unchecked_body = attrs if isinstance(attrs, ClassBody) else None
+        return state
 
     @classmethod
     def to(cls, *args: "State | NestedStateFactory", **kwargs) -> "_ToState":  # pragma: no cover
@@ -244,6 +223,12 @@ class State:
     class Parallel(metaclass=NestedStateFactory, parallel=True):
         "Uses the class namespace to build a :ref:`State` instance of a parallel state"
 
+    _id_is_data = False
+    """Whether the id came as data instead of being written in a class body."""
+
+    _is_registered = False
+    """Whether some statechart has the state."""
+
     def __init__(
         self,
         name: str = "",
@@ -269,7 +254,12 @@ class State:
         self._final = final
         self.is_active = False
         self._id: str = ""
-        self._callbacks = _callbacks
+        self._callbacks: dict[str, Any] = _callbacks or {}
+        """Callables declared in the state's body, until the statechart class takes them."""
+        self._scoped_callbacks: dict[str, Any] = {}
+        """Callables of the state's body that only the states inside it find by name."""
+        self._unchecked_body: ClassBody | None = None
+        """Class body of the state, until the statechart that has the state checks its names."""
         self.parent: "State | None" = None
         self.transitions = TransitionList()
         self._specs = CallbackSpecList()
@@ -294,32 +284,33 @@ class State:
         for state in self.states:
             state.parent = self
             state._initial = state.initial or self.parallel
-            setattr(self, state.id, state)
 
         for history in self.history:
             history.parent = self
-            setattr(self, history.id, history)
+
+        for child in (*self.states, *self.history):
+            if child.id and not hasattr(self, child.id):
+                setattr(self, child.id, child)
 
     def __eq__(self, other):
         return (
             isinstance(other, State)
             and self.name == other.name
             and self.id == other.id
+            and self.value == other.value
             or (self.value == other)
         )
 
     def __hash__(self):
         return self._hash
 
-    def _setup(self):
-        self.enter.add("on_enter_state", priority=CallbackPriority.GENERIC, is_convention=True)
-        self.enter.add(f"on_enter_{self.id}", priority=CallbackPriority.NAMING, is_convention=True)
-        self.exit.add("on_exit_state", priority=CallbackPriority.GENERIC, is_convention=True)
-        self.exit.add(f"on_exit_{self.id}", priority=CallbackPriority.NAMING, is_convention=True)
-        self.invoke.add("on_invoke_state", priority=CallbackPriority.GENERIC, is_convention=True)
-        self.invoke.add(
-            f"on_invoke_{self.id}", priority=CallbackPriority.NAMING, is_convention=True
-        )
+    def _add_convention_callbacks(self):
+        self.enter.add_convention("on_enter_state", CallbackPriority.GENERIC)
+        self.enter.add_convention(f"on_enter_{self.id}")
+        self.exit.add_convention("on_exit_state", CallbackPriority.GENERIC)
+        self.exit.add_convention(f"on_exit_{self.id}")
+        self.invoke.add_convention("on_invoke_state", CallbackPriority.GENERIC)
+        self.invoke.add_convention(f"on_invoke_{self.id}")
 
     def _on_event_defined(self, event: str, transition: Transition, states: list["State"]):
         """Called by statemachine factory when an event is defined having a transition
@@ -391,6 +382,14 @@ class State:
     def is_descendant(self, state: "State") -> bool:
         return state in self.ancestors()
 
+    def _keeps_callback(self, name: str) -> bool:
+        """Whether the state's body, or one around it, has ``name`` out of the class's reach."""
+        return any(name in state._scoped_callbacks for state in (self, *self.ancestors()))
+
+    def _on_same_machine(self, state: "State") -> "State":
+        """Return ``state`` as seen from where this one lives: a statechart class or a machine."""
+        return state
+
 
 class InstanceState(State):
     """Per-instance proxy for a State, delegating attribute access to the underlying State.
@@ -415,9 +414,12 @@ class InstanceState(State):
     def __getattr__(self, name: str):
         value = getattr(self._state, name)
         if isinstance(value, State):
-            value = self._instance_states.get(value.value, value)
+            value = self._on_same_machine(value)
         self.__dict__[name] = value
         return value
+
+    def _on_same_machine(self, state: State) -> State:
+        return self._instance_states.get(state.value, state)
 
     def __eq__(self, other):
         return self._state == other

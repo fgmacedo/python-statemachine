@@ -13,7 +13,6 @@ from .callbacks import SPECS_ALL
 from .callbacks import SPECS_SAFE
 from .callbacks import CallbackSpecList
 from .callbacks import CallbacksRegistry
-from .callbacks import SpecListGrouper
 from .callbacks import SpecReference
 from .configuration import Configuration
 from .dispatcher import Listener
@@ -21,25 +20,64 @@ from .dispatcher import Listeners
 from .engines.async_ import AsyncEngine
 from .engines.sync import SyncEngine
 from .event import BoundEvent
+from .event import _declared_event
 from .event_data import TriggerData
 from .exceptions import InvalidDefinition
 from .exceptions import InvalidStateValue
 from .exceptions import StateMachineError
 from .exceptions import TransitionNotAllowed
 from .factory import StateMachineMetaclass
+from .graph import iterate_states
 from .graph import iterate_states_and_transitions
 from .i18n import _
+from .library_names import LIBRARY_NAMES
+from .library_names import library_send
 from .model import Model
 from .signature import SignatureAdapter
 from .state import InstanceState
+from .states import States
+from .transition import Transition
 from .utils import run_async_from_sync
 
 if TYPE_CHECKING:
     from .event import Event
     from .state import State
-    from .states import States
 
 TModel = TypeVar("TModel")
+
+
+def _body_scopes(
+    machine: "StateChart", own: Listener, others: "tuple[Listener, ...]"
+) -> "dict[int, Listeners]":
+    """Map ``id(state)`` to the listeners for callbacks owned by that state.
+
+    A name declared in a nested body hides the same name in the bodies around it and in the
+    machine. Empty when no body has names of its own.
+    """
+    bodies = {
+        id(state): Listener.from_functions(state._scoped_callbacks, machine, str(id(state)))
+        for state in iterate_states(type(machine).states)
+        if state._scoped_callbacks
+    }
+    if not bodies:
+        return {}
+
+    # A function given by object can be referenced from outside the body that declares it.
+    by_identity = tuple(body.without(body.all_attrs) for body in bodies.values())
+    chains: dict[int, tuple[Listener, ...]] = {}
+    scopes: dict[int, Listeners] = {
+        id(None): Listeners.from_listeners((own, *by_identity, *others))
+    }
+    for state in iterate_states(type(machine).states):
+        chain = chains.get(id(state.parent), (own,))
+        body = bodies.get(id(state))
+        if body:
+            chain = (body, *(outer.without(body.all_attrs) for outer in chain))
+            scopes[id(state)] = Listeners.from_listeners((*chain, *by_identity, *others))
+        else:
+            scopes[id(state)] = scopes[id(state.parent)]
+        chains[id(state)] = chain
+    return scopes
 
 
 class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
@@ -120,7 +158,9 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     """Lowercase version of :attr:`name` (e.g. ``"trafficlightmachine"``)."""
 
     states: "States"
-    """Collection of top-level :ref:`State` objects declared on this class."""
+    """Collection of the top-level :ref:`State` objects. Indexing it by id finds a state at any
+    depth. On an instance it holds the states of that instance: ``sm.states["draft"]`` is
+    ``sm.draft``."""
 
     states_map: dict[Any, "State"]
     """Mapping from each state's ``value`` to the corresponding :ref:`State` instance.
@@ -133,11 +173,11 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     """List of top-level :ref:`State` objects marked as ``final``."""
 
     _abstract: bool
-    _events: "dict[Event, None]"
+    _events: "dict[str, Event]"
     _protected_attrs: set
+    _state_shortcuts: set[str]
     _specs: CallbackSpecList
     _class_listeners: list[Any]
-    prepare: SpecListGrouper
 
     def __init__(
         self,
@@ -206,12 +246,16 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     def _build_configuration(self) -> Configuration:
         """Create InstanceState entries and return a new Configuration."""
         instance_states: dict[Any, Any] = {}
-        events = self.__class__._events
+        events = type(self)._events
+        shortcuts = type(self)._state_shortcuts
         for state in self.states_map.values():
             ist = InstanceState(state, self, instance_states)
             instance_states[state.value] = ist
-            if state.id not in events:
+            if state.id not in events and state.id in shortcuts:
                 vars(self)[state.id] = ist
+        vars(self)["states"] = States(
+            {id: instance_states[state.value] for id, state in type(self).states.items()}
+        )
         return Configuration(
             instance_states=instance_states,
             model=self.model,
@@ -237,7 +281,11 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
     def __setattr__(self, name, value):
         # Fast path: internal/private attributes are never state IDs.
-        if not name.startswith("_") and name in self.__class__.states_map:
+        if (
+            not name.startswith("_")
+            and name in self.__class__.states_map
+            and (name in type(self)._state_shortcuts or name not in LIBRARY_NAMES)
+        ):
             raise StateMachineError(
                 _("State overriding is not allowed. Trying to add '{}' to {}").format(value, name)
             )
@@ -260,6 +308,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         del state["_callbacks"]
         del state["_config"]
         del state["_engine"]
+        del state["states"]
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -291,8 +340,8 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     def bind_events_to(self, *targets):
         """Bind the state machine events to the target objects."""
 
-        for event in self.events:
-            trigger = getattr(self, event)
+        for event in type(self)._events.values():
+            trigger = event._bind(self)
             for target in targets:
                 if hasattr(target, event):
                     warnings.warn(
@@ -303,11 +352,18 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
                     continue
                 setattr(target, event, trigger)
 
-    def _add_listener(self, listeners: "Listeners", allowed_references: SpecReference = SPECS_ALL):
+    def _add_listener(
+        self,
+        listeners: "Listeners",
+        allowed_references: SpecReference = SPECS_ALL,
+        scopes: "dict[int, Listeners] | None" = None,
+    ):
         registry = self._callbacks
         listeners.resolve(self._specs, registry=registry, allowed_references=allowed_references)
-        for visited in iterate_states_and_transitions(self.states):
-            listeners.resolve(
+        for visited in iterate_states_and_transitions(type(self).states):
+            owner = visited.source.parent if isinstance(visited, Transition) else visited
+            scope = scopes.get(id(owner), listeners) if scopes else listeners
+            scope.resolve(
                 visited._specs,
                 registry=registry,
                 allowed_references=allowed_references,
@@ -317,18 +373,18 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
     def _register_callbacks(self, listeners: list[object]):
         self._listeners.update({id(listener): listener for listener in listeners})
+        own = Listener.from_obj(self, skip_attrs=self._protected_attrs)
+        others = (
+            Listener.from_obj(self.model, skip_attrs={self.state_field}),
+            *(Listener.from_obj(listener) for listener in listeners),
+        )
         self._add_listener(
-            Listeners.from_listeners(
-                (
-                    Listener.from_obj(self, skip_attrs=self._protected_attrs),
-                    Listener.from_obj(self.model, skip_attrs={self.state_field}),
-                    *(Listener.from_obj(listener) for listener in listeners),
-                )
-            )
+            Listeners.from_listeners((own, *others)),
+            scopes=_body_scopes(self, own, others),
         )
 
         check_callbacks = self._callbacks.check
-        for visited in iterate_states_and_transitions(self.states):
+        for visited in iterate_states_and_transitions(type(self).states):
             try:
                 check_callbacks(visited._specs)
             except Exception as err:
@@ -428,13 +484,13 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     @property
     def events(self) -> "list[Event]":
         """List of all :ref:`Event` instances declared on this state machine."""
-        return [getattr(self, event) for event in self.__class__._events]
+        return [event._bind(self) for event in type(self)._events.values()]
 
     @property
     def allowed_events(self) -> "list[Event]":
         """List of the current allowed events."""
         return [
-            getattr(self, event)
+            _declared_event(self, event)
             for state in self.configuration
             for event in state.transitions.unique_events
         ]
@@ -488,7 +544,8 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
             See: :ref:`triggering events`.
         """
-        know_event = getattr(self, event, None)
+        # The hash of a string enum member is not the hash of its value.
+        know_event = type(self)._events.get(str.__str__(event))
         event_name = know_event.name if know_event else event
         if delay is None:
             delay = cast(float, know_event.delay if know_event else 0)
@@ -524,7 +581,9 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
             See: :ref:`triggering-events`.
         """
-        return self.send(event, *args, delay=delay, send_id=send_id, internal=True, **kwargs)
+        return library_send(self)(
+            event, *args, delay=delay, send_id=send_id, internal=True, **kwargs
+        )
 
     def cancel_event(self, send_id: str):
         """Cancel all the delayed events with the given ``send_id``.

@@ -9,6 +9,7 @@ from statemachine.callbacks import CallbacksRegistry
 from statemachine.dispatcher import resolver_factory_from_objects
 from statemachine.exceptions import InvalidDefinition
 
+from statemachine import Event
 from statemachine import State
 from statemachine import StateChart
 
@@ -480,3 +481,20 @@ class TestVisitConditionFalse:
 
         await executor.async_visit(lambda cb, *a, **kw: visited.append(str(cb)))
         assert visited == []
+
+
+@pytest.mark.parametrize("not_a_callback", [5, True])
+def test_callback_that_is_neither_a_name_nor_callable(not_a_callback):
+    class Chart(StateChart):
+        a = State(initial=True)
+        b = State(final=True)
+        go = a.to(b, on=not_a_callback)
+
+    with pytest.raises(InvalidDefinition, match=f"Did not found name '{not_a_callback}'"):
+        Chart()
+
+
+def test_event_as_a_callback_is_not_taken_as_a_name():
+    a, b = State(initial=True), State(final=True)
+    with pytest.raises(AttributeError, match="__name__"):
+        a.to(b, after=Event("report"))

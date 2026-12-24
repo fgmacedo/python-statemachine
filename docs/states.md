@@ -58,6 +58,9 @@ True
 
 ```
 
+The value identifies the state, so it must be unique in the statechart, at any depth. It defaults to
+the state's id, which is the name of the attribute. See {ref}`repeated-state-keys`.
+
 
 ## Initial state
 
@@ -123,6 +126,36 @@ True
 
 ```
 
+Two compounds can reuse the id of a child when each child has its own `value`:
+
+```py
+>>> class Shifts(StateChart):
+...     class day(State.Compound):
+...         idle = State(initial=True, value="day.idle")
+...         busy = State(value="day.busy")
+...         open = idle.to(busy)
+...     class night(State.Compound):
+...         idle = State(initial=True, value="night.idle")
+...         busy = State(value="night.busy")
+...         patrol = idle.to(busy)
+...     sunset = day.to(night)
+
+>>> sm = Shifts()
+>>> sm.send("sunset")
+>>> sorted(sm.configuration_values)
+['night', 'night.idle']
+
+```
+
+The id alone no longer says which of the two is meant: `sm.idle` and `sm.states["idle"]` each
+return one of them. Check `sm.configuration_values` instead, and declare the transitions in the
+class body, where each compound has its own names.
+
+A child state is also an attribute of its compound, as in `Journey.shire.bag_end`. A child
+named like an attribute that every state has, such as `name`, `value` or `exit`, gets no such
+shortcut, and emits a `NameClashWarning`. Reach it by id, as in `sm.states["exit"]`: see
+{ref}`states-by-id`, and [](names.md) for the names the library uses.
+
 Entering a compound activates both the parent and its `initial` child. You can query
 whether a state is compound using the `is_compound` property.
 
@@ -162,10 +195,8 @@ True
 
 ```
 
-Regions run independently, but their class bodies share one namespace. Callbacks attached
-through a decorator, or by passing the function itself, may reuse a name across bodies and each
-runs in its own body. Any other reuse of a name, such as a naming-convention callback, a string
-reference or a plain method, raises `InvalidDefinition` (see {ref}`callback-name-collision`).
+Regions run independently, and each class body has its own callback names, so two regions can
+declare the same one. See {ref}`nested-callback-names`.
 
 ```{seealso}
 See {ref}`done-state-events` for how `done.state` events work with parallel
