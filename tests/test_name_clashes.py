@@ -349,6 +349,78 @@ class TestSubMetaclass:
         assert len(seen) == 2
         assert all({"a", "z", "go"} <= attrs.keys() for attrs in seen)
 
+    async def test_event_added_to_an_inherited_state_is_registered_once(self, sm_runner):
+        class Base(StateChart):
+            a = State(initial=True)
+            z = State(final=True)
+            go = a.to(z)
+
+        added = []
+
+        class Meta(StateMachineMetaclass):
+            def add_event(cls, event, old_event=None):
+                added.append(event.id)
+                super().add_event(event, old_event)
+
+        with pytest.warns(NameClashWarning, match="Event 'raise_' of Order replaces"):
+
+            class Order(Base, metaclass=Meta):
+                Base.a.to(Base.z, event="raise_")
+
+        assert added == ["go", "raise_", "go"]
+        sm = await sm_runner.start(Order)
+        result = sm.raise_()
+        if isawaitable(result):
+            await result
+        assert set(sm.configuration_values) == {"z"}
+
+
+class TestEventAddedByAStep:
+    """The outcome does not depend on a sibling that added the event to a shared state."""
+
+    @pytest.fixture(params=[True, False], ids=["after a sibling", "alone"])
+    def base(self, request):
+        class Base(StateChart):
+            a = State(initial=True)
+            b = State()
+            go = a.to(b) | b.to(a)
+
+        if request.param:
+            with pytest.warns(NameClashWarning, match="Event 'raise_' of Sibling replaces"):
+
+                class Sibling(Base):
+                    Base.a.to(Base.b, event="raise_")
+
+        return Base
+
+    @pytest.mark.parametrize("how", ["attrs", "add_event", "add_state"])
+    def test_in_the_class_creation(self, base, how):
+        class Meta(StateMachineMetaclass):
+            def add_from_attributes(cls, attrs):
+                if how == "attrs":
+                    attrs["raise_"] = base.b.to(base.a)
+                elif how == "add_event":
+                    cls.add_event(Event(base.b.to(base.a), id="raise_"))
+                else:
+                    extra = State()
+                    base.b.to(extra)
+                    extra.to(base.a, event="raise_")
+                    cls.add_state("extra", extra)
+                super().add_from_attributes(attrs)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", NameClashWarning)
+
+            class Order(base, metaclass=Meta): ...
+
+        assert Order.raise_ is Order._events["raise_"]
+
+    def test_after_the_class_creation(self, base):
+        class Order(base): ...
+
+        Order.add_event(Event(base.b.to(base.a), id="raise_"))
+        assert Order.raise_ is Order._events["raise_"]
+
 
 class TestWhereTheWarningIsReported:
     """At the first line outside the library."""

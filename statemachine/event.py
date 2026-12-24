@@ -89,10 +89,6 @@ class Event(AddCallbacksMixin, str):
     _transitions: "TransitionList | None" = None
     _has_real_id = False
 
-    _id_is_data = False
-    """Whether the id came from a document or a base class, not from the class body being read.
-    Such an event never replaces a library attribute."""
-
     def __new__(
         cls,
         transitions: "str | Transition | TransitionList | None" = None,
@@ -136,13 +132,6 @@ class Event(AddCallbacksMixin, str):
         instance._has_real_id = _has_real_id
         instance._sm = _sm
         return instance
-
-    def _as_data(self) -> "Event":
-        # `copy()` would call the constructor, whose arguments a subclass may change.
-        event = str.__new__(type(self), self)
-        vars(event).update(vars(self))
-        event._id_is_data = True
-        return event
 
     def __repr__(self):
         return (

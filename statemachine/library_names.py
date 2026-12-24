@@ -46,6 +46,7 @@ _KEPT = frozenset(
         "_resolve_class_listeners",
         "_specs",
         "_state_shortcuts",
+        "_unbound_events",
         "activate_initial_state",
         "add_listener",
         "bind_events_to",
@@ -115,10 +116,12 @@ def has_shortcut(chart: "StateMachineMetaclass", name: str, item: "State | Event
     """Whether a state or event of ``chart`` is also reachable as the attribute ``name``."""
     if name not in LIBRARY_NAMES:
         return True
-    if item._id_is_data or not may_replace(name, item):
+    if not may_replace(name, item):
         return False
+    if isinstance(item, Event):
+        return name not in chart._unbound_events
     # The attribute of a state is set on the instance, where a property of the class hides it.
-    return isinstance(item, Event) or not isinstance(getattr_static(chart, name, None), property)
+    return not item._id_is_data and not isinstance(getattr_static(chart, name, None), property)
 
 
 def warn_clash(message: str) -> None:

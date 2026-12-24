@@ -13,6 +13,7 @@ from .event import _expand_event_id
 from .exceptions import InvalidDefinition
 from .graph import iterate_states
 from .i18n import _
+from .library_names import LIBRARY_NAMES
 from .transition import Transition
 from .transition_list import TransitionList
 
@@ -24,15 +25,28 @@ WRITTEN_BY_PYTHON = "__annotate_func__"
 """The only callable that the interpreter puts in a class body, since Python 3.14."""
 
 
-def _events_on_transitions(bases: "Iterable[type]") -> "Iterator[tuple[Transition, Event]]":
-    """Pair each event of the charts in ``bases`` with each transition it triggers.
+def _states_of(bases: "Iterable[type]") -> "Iterator[State]":
+    return (state for base in bases for state in getattr(base, "states", ()))
+
+
+def _library_events(
+    transitions: "Iterable[Transition]",
+) -> "Iterator[tuple[Transition, Event]]":
+    """Pair each event that has a library name with each of the ``transitions`` it triggers.
 
     The transitions of a history state are left out: they declare no event of the chart.
     """
-    for base in bases:
-        for state in iterate_states(getattr(base, "states", ())):
-            if not state.is_history:
-                yield from ((t, event) for t in state.transitions for event in t.events)
+    return (
+        (transition, event)
+        for transition in transitions
+        if not transition.source.is_history
+        for event in transition.events
+        if event.id in LIBRARY_NAMES
+    )
+
+
+def _transitions_of(states: "Iterable[State]") -> "Iterator[Transition]":
+    return (transition for state in iterate_states(states) for transition in state.transitions)
 
 
 class ClassBody(dict):
@@ -54,7 +68,7 @@ class ClassBody(dict):
         """States and events whose ids come from a document, by id. They never warn about an id,
         and never replace a library attribute."""
         self._bases = bases
-        self._inherited = set(_events_on_transitions(bases))
+        self._inherited = set(_library_events(_transitions_of(_states_of(bases))))
         self._declarations: "list[Declaration] | None" = None
         self._read: list[tuple[str, Any]] = []
         """The entries that ``_declarations`` was read from."""
@@ -75,15 +89,43 @@ class ClassBody(dict):
             self._read = list(self.items())
             self._declarations = _read_entries(self._read)
             for entries in self.data:
-                self._declarations += _read_entries(entries.items(), ids_are_data=True)
+                self._declarations += _read_entries(entries.items())
         return self._declarations
 
-    def events_added_to_inherited(self) -> list[Event]:
-        """The events on transitions of the inherited states that were not there when the body
-        opened."""
-        return [
-            pair[1] for pair in _events_on_transitions(self._bases) if pair not in self._inherited
-        ]
+    def event_names(self) -> dict[str, str]:
+        """The library names that the body itself gives to events, each with the id of its event.
+
+        That includes the events it adds to the transitions of inherited states.
+        """
+        declarations = self.declarations[: len(self)]
+        inherited = _library_events(_transitions_of(_states_of(self._bases)))
+        own = _library_events(t for declared in declarations for t in declared.all_transitions)
+        names = {pair[1].id: pair[1].id for pair in inherited if pair not in self._inherited}
+        names.update((event.id, event.id) for _transition, event in own)
+        for declared in declarations:
+            for event in declared.events:
+                names[declared.name] = names[event.id] = event.id
+        return {name: id for name, id in names.items() if name in LIBRARY_NAMES}
+
+    def inherited_without_shortcut(self, bases: "Sequence[type]") -> set[str]:
+        """The library names of events that ``bases`` have and do not expose as attributes, except
+        those that the body also gives."""
+        inherited = _library_events(_transitions_of(_states_of(bases)))
+        names = {event.id for _transition, event in inherited}
+        for base in bases:
+            names.update(LIBRARY_NAMES.intersection(getattr(base, "_events", ())))
+        if not names:
+            return names
+        bound = {n for n in names for base in bases if isinstance(getattr(base, n, None), Event)}
+        return names - bound - self.event_names().keys()
+
+    def document_event_names(self) -> set[str]:
+        """The library names that only the document gives to events."""
+        declarations = self.declarations[len(self) :]
+        transitions = (t for declared in declarations for t in declared.all_transitions)
+        names = {event.id for _transition, event in _library_events(transitions)}
+        names.update(event.id for declared in declarations for event in declared.events)
+        return names & LIBRARY_NAMES - self.event_names().keys() if names else names
 
 
 class Declaration(NamedTuple):
@@ -102,8 +144,7 @@ class Declaration(NamedTuple):
     @property
     def all_transitions(self) -> "list[Transition]":
         """The transitions of the declared states, at any depth, and those assigned to the name."""
-        states = iterate_states(self.states.values())
-        return [*(t for state in states for t in state.transitions), *self.transitions]
+        return [*_transitions_of(self.states.values()), *self.transitions]
 
     @property
     def kind(self) -> str:
@@ -120,9 +161,7 @@ def read_declarations(attrs: "Mapping[str, Any]") -> list[Declaration]:
     return attrs.declarations if isinstance(attrs, ClassBody) else _read_entries(attrs.items())
 
 
-def _read_entries(
-    entries: "Iterable[tuple[str, Any]]", ids_are_data: bool = False
-) -> list[Declaration]:
+def _read_entries(entries: "Iterable[tuple[str, Any]]") -> list[Declaration]:
     # Lazy imports to avoid circular dependency (state.py and states.py import this module)
     from .state import State
     from .states import States
@@ -139,8 +178,6 @@ def _read_entries(
         if not isinstance(callback_name, str):
             callback_name = None
         events, transitions = _read_events(name, value, bool(callback_name))
-        if ids_are_data:
-            events = [event._as_data() for event in events]
         declarations.append(
             Declaration(name, value, states, events, transitions, callback_name or None)
         )
