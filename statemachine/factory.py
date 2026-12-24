@@ -35,16 +35,16 @@ def _can_store_apart(existing: Any, owners: list[tuple[State, Any]]) -> bool:
     )
 
 
-def _is_chart_root(value: Any) -> bool:
+def _is_root_state(value: Any) -> bool:
     return isinstance(value, State) and isinstance(value.value, StateMachineMetaclass)
 
 
-def chart_root(chart: "StateMachineMetaclass") -> State:
-    """The compound state whose body is the chart's class body.
+def root_state(cls: "StateMachineMetaclass") -> State:
+    """The compound state whose body is the class body of the statechart.
 
     Its id is reserved, so it never equals a user state, and it is not part of the configuration.
     """
-    return chart.__statechart__
+    return cls.__statechart__
 
 
 class StateMachineMetaclass(type):
@@ -73,7 +73,7 @@ class StateMachineMetaclass(type):
         cls.states: States = States()
         root = State(value=cls)._set_id("__statechart__")
         root.states = cls.states  # type: ignore[assignment]
-        if _is_chart_root(attrs.get(root.id)):
+        if _is_root_state(attrs.get(root.id)):
             # `dataclass(slots=True)`, for one, builds the class again from its `__dict__`.
             attrs = {key: value for key, value in attrs.items() if key != root.id}
             delattr(cls, root.id)

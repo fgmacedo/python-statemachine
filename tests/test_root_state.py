@@ -1,4 +1,4 @@
-"""The chart's class body is the body of a root compound state, which stays internal."""
+"""The statechart's class body is the body of a root compound state, which stays internal."""
 
 import dataclasses
 import pickle
@@ -6,7 +6,7 @@ import pickle
 import pytest
 from statemachine.contrib.diagram.extract import extract
 from statemachine.exceptions import InvalidDefinition
-from statemachine.factory import chart_root
+from statemachine.factory import root_state
 from statemachine.io import load
 from statemachine.states import States
 
@@ -45,25 +45,25 @@ class Beacons(StateChart):
 
 class TestRootStructure:
     def test_owns_the_top_level_states(self):
-        root = chart_root(War)
+        root = root_state(War)
         assert root.states is War.states
         assert root.is_compound
         assert [t.target for t in root.transitions if t.initial] == [War.initial_state]
 
     def test_is_compound_when_every_top_level_state_is_parallel(self):
-        assert chart_root(Beacons).is_compound
+        assert root_state(Beacons).is_compound
 
     def test_each_class_has_its_own(self):
         class LongWar(War):
             pass
 
-        assert chart_root(LongWar) is not chart_root(War)
-        assert chart_root(LongWar).states is LongWar.states
+        assert root_state(LongWar) is not root_state(War)
+        assert root_state(LongWar).states is LongWar.states
 
     def test_differs_from_a_state_named_after_the_class(self):
         assert War.name == War.war.name
         assert War.id == War.war.id
-        assert chart_root(War) != War.war
+        assert root_state(War) != War.war
 
     def test_nested_state_named_again_in_the_class_body_is_not_its_child(self):
         class Shire(StateChart):
@@ -74,7 +74,7 @@ class TestRootStructure:
 
             home = shire.bag_end
 
-        assert [state.id for state in chart_root(Shire).states] == ["shire"]
+        assert [state.id for state in root_state(Shire).states] == ["shire"]
 
 
 def rebuild(chart):
@@ -95,8 +95,8 @@ class TestRebuiltClass:
 
         rebuilt = decorator(Base)
         assert rebuilt is not Base
-        assert chart_root(rebuilt) is not chart_root(Base)
-        assert chart_root(rebuilt).value is rebuilt
+        assert root_state(rebuilt) is not root_state(Base)
+        assert root_state(rebuilt).value is rebuilt
         assert list(rebuilt.states) == []
 
         class Siege(rebuilt):
@@ -213,7 +213,7 @@ class TestRootEquality:
         return Blank
 
     def test_differs_from_everything_but_itself(self, blank):
-        root = chart_root(blank)
+        root = root_state(blank)
         others = [
             None,
             "",
@@ -227,7 +227,7 @@ class TestRootEquality:
         for other in others:
             assert root != other
             assert other != root
-        assert root == chart_root(blank)
+        assert root == root_state(blank)
 
     async def test_state_with_an_empty_id_is_entered(self, sm_runner, blank):
         sm = await sm_runner.start(blank)
@@ -256,7 +256,7 @@ class TestRootEquality:
 
 class TestRootIsInternal:
     def test_not_reachable_from_the_public_attributes(self):
-        root = chart_root(War)
+        root = root_state(War)
         assert list(War.states_map) == ["war", "siege", "battle", "peace"]
         assert not [
             name for name, value in vars(War).items() if value is root and name[:2] != "__"
@@ -269,7 +269,7 @@ class TestRootIsInternal:
 
     def test_not_pickled(self):
         sm = War()
-        assert chart_root(War) not in sm.__getstate__().values()
+        assert root_state(War) not in sm.__getstate__().values()
         assert b"__statechart__" not in pickle.dumps(sm)
         assert pickle.loads(pickle.dumps(sm)).configuration_values == sm.configuration_values
 
@@ -295,5 +295,5 @@ class TestRootIsInternal:
             if event:
                 await sm_runner.send(sm, event)
             assert set(sm.configuration_values) == expected
-            assert chart_root(chart) not in sm.configuration
+            assert root_state(chart) not in sm.configuration
             assert "__statechart__" not in {event.id for event in sm.allowed_events}
