@@ -158,8 +158,15 @@ When analyzing warnings or extensive output, run the tests **once** saving the o
 (`> /tmp/pytest-output.txt 2>&1`), then analyze the file — instead of running the suite
 repeatedly with different greps.
 
-Coverage is enabled by default (`--cov` is in `pyproject.toml`'s `addopts`). To generate a
-coverage report to a file, pass `--cov-report` **in addition to** `--cov`:
+Coverage is off by default: a plain `pytest` run does not measure it. The pre-commit hook and
+CI pass `--cov`, which reads the measured package and branch mode from `[tool.coverage.run]` in
+`pyproject.toml`. To run the same check as the hook:
+
+```bash
+timeout 120 uv run pytest -n auto --cov --cov-fail-under=100
+```
+
+To generate a coverage report to a file, pass `--cov-report` **in addition to** `--cov`:
 
 ```bash
 # JSON report (machine-readable, includes missing_lines per file)
@@ -169,8 +176,8 @@ timeout 120 uv run pytest -n auto --cov=statemachine --cov-report=json:cov.json
 timeout 120 uv run pytest -n auto --cov=statemachine --cov-report=term-missing
 ```
 
-Note: `--cov=statemachine` is required to activate coverage collection; `--cov-report`
-alone only changes the output format.
+Note: `--cov` is required to activate coverage collection; `--cov-report` and
+`--cov-fail-under` alone measure nothing, and the run passes.
 
 ### Testing both sync and async engines
 
@@ -195,8 +202,9 @@ first-class requirement that must be part of every implementation plan.
 - **Planning phase:** every plan must include test tasks as explicit steps, not a final
   "add tests" bullet. Identify what needs to be tested (new branches, edge cases, error
   paths) while designing the implementation.
-- **100% branch coverage is mandatory.** The pre-commit hook enforces `--cov-fail-under=100`
-  with branch coverage enabled. Code that drops coverage will not pass CI.
+- **100% branch coverage is mandatory.** The pre-commit hook fails under 100% line and
+  branch coverage of `statemachine`. The CI test job measures coverage without a threshold and
+  uploads it to Codecov, which reports the `codecov/project` and `codecov/patch` statuses.
 - **Verify coverage before committing:** after writing tests, run coverage on the affected
   modules and check for missing lines/branches:
   ```bash
