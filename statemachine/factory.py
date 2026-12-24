@@ -55,13 +55,13 @@ def _warn_state_names(
         hint = _("Use sm.states[{!r}].").format(name)
         if compound and hides_attribute:
             attribute = _("an attribute of every state")
-            warn_clash(chart, kept_message(subject, name, hint, repr(compound.id), attribute))
+            warn_clash(kept_message(subject, name, hint, repr(compound.id), attribute))
         if name in LIBRARY_NAMES:
             on_instances = name in chart._state_shortcuts and name not in chart._events
             if on_instances or getattr_static(chart, name, None) is state:
-                warn_clash(chart, replaced_message(subject, name))
+                warn_clash(replaced_message(subject, name))
             else:
-                warn_clash(chart, kept_message(subject, name, hint, chart.__name__))
+                warn_clash(kept_message(subject, name, hint, chart.__name__))
 
 
 def _library_names_on_transitions(chart: "StateMachineMetaclass", body: ClassBody) -> list[Event]:
@@ -95,12 +95,12 @@ def _warn_event_names(
             continue
         subject = _("Event {!r} of {}").format(name, chart.__name__)
         if isinstance(getattr_static(chart, name, None), Event):
-            warn_clash(chart, replaced_message(subject, name))
+            warn_clash(replaced_message(subject, name))
         else:
             hint = _("Use sm.send({!r}).").format(event_id)
             if send_is_an_event:
                 hint = _("Rename the event 'send' to reach it by id.")
-            warn_clash(chart, kept_message(subject, name, hint, chart.__name__))
+            warn_clash(kept_message(subject, name, hint, chart.__name__))
 
 
 def _warn_discarded_attributes(
@@ -113,7 +113,6 @@ def _warn_discarded_attributes(
         if name in chart._events:
             if callable(declared.value) and vars(chart)[name] is not declared.value:
                 warn_clash(
-                    chart,
                     _(
                         "The method {name!r} of {chart} is discarded because {name!r} is an "
                         "event. To run it when the event fires, name it on_{name}."
@@ -121,7 +120,6 @@ def _warn_discarded_attributes(
                 )
         elif name in ("name", "id"):
             warn_clash(
-                chart,
                 _(
                     "The attribute {key!r} in the body of {chart} has no effect: the library sets "
                     "it from the class name. Rename it."
@@ -240,7 +238,6 @@ def _warn_guards_that_are_events(chart: "StateMachineMetaclass", bases: tuple[ty
             inherited |= _guards_that_are_events(base)
     for name in sorted(_guards_that_are_events(chart) - inherited):
         warn_clash(
-            chart,
             _(
                 "The guard {name!r} of {chart} is also an event: evaluating the guard may send "
                 "the event. Rename one of them."
@@ -501,7 +498,6 @@ class StateMachineMetaclass(type):
                 state._scoped_callbacks[name] = func
                 if name in on_instances:
                     warn_clash(
-                        cls,
                         kept_message(
                             _("The function {!r} in the body of {!r}").format(name, state.id),
                             name,

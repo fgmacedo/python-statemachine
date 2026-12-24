@@ -1,9 +1,9 @@
 """Names the library uses on a chart, and what a state or event may do to them."""
 
+import os
 import sys
 import warnings
 from inspect import getattr_static
-from types import FrameType
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -14,6 +14,8 @@ from .i18n import _
 if TYPE_CHECKING:
     from .factory import StateMachineMetaclass
     from .state import State
+
+_PACKAGE = os.path.join(os.path.dirname(__file__), "")
 
 _KEPT = frozenset(
     {
@@ -119,20 +121,13 @@ def has_shortcut(chart: "StateMachineMetaclass", name: str, item: "State | Event
     return isinstance(item, Event) or not isinstance(getattr_static(chart, name, None), property)
 
 
-def warn_clash(chart: "StateMachineMetaclass", message: str) -> None:
-    """Emit a ``NameClashWarning`` at the class statement of ``chart``.
-
-    That is the caller of the outermost metaclass method that is building the class, which a
-    metaclass of the user may have overridden.
-    """
-    stacklevel = depth = 1
-    frame: "FrameType | None" = sys._getframe()
-    while frame:
-        code = frame.f_code
-        depth += 1
-        if code.co_argcount and frame.f_locals.get(code.co_varnames[0]) is chart:
-            stacklevel = depth
+def warn_clash(message: str) -> None:
+    """Emit a ``NameClashWarning`` at the first line outside the library that led to it."""
+    stacklevel = 2
+    frame = sys._getframe(1)
+    while frame.f_back and frame.f_code.co_filename.startswith(_PACKAGE):
         frame = frame.f_back
+        stacklevel += 1
     warnings.warn(message, NameClashWarning, stacklevel=stacklevel)
 
 

@@ -1,5 +1,9 @@
+import gc
+import linecache
 import warnings
+import weakref
 from enum import Enum
+from functools import wraps
 from inspect import isawaitable
 from types import FunctionType
 
@@ -345,16 +349,13 @@ class TestSubMetaclass:
         assert len(seen) == 2
         assert all({"a", "z", "go"} <= attrs.keys() for attrs in seen)
 
-    def test_the_warning_points_at_the_class_statement(self):
-        class Meta(StateMachineMetaclass):
-            def __init__(cls, name, bases, attrs):
-                super().__init__(name, bases, attrs)
 
-            def _unpack_builders_callbacks(cls, attrs):
-                super()._unpack_builders_callbacks(attrs)
+class TestWhereTheWarningIsReported:
+    """At the first line outside the library."""
 
+    def lines(self, metaclass=StateMachineMetaclass):
         def declare():
-            class Order(StateChart, metaclass=Meta):
+            class Order(StateChart, metaclass=metaclass):
                 class outer(State.Compound):
                     a = State(initial=True)
 
@@ -365,9 +366,42 @@ class TestSubMetaclass:
 
         with pytest.warns(NameClashWarning) as caught:
             declare()
+        assert {w.filename for w in caught} == {__file__}
+        return [linecache.getline(w.filename, w.lineno).strip() for w in caught]
 
-        line = declare.__code__.co_firstlineno + 1
-        assert [(w.filename, w.lineno) for w in caught] == [(__file__, line)] * 2
+    def test_class_statement(self):
+        assert self.lines() == ["class Order(StateChart, metaclass=metaclass):"] * 2
+
+    def test_metaclass_that_overrides_init(self):
+        class Meta(StateMachineMetaclass):
+            @wraps(StateMachineMetaclass.__init__)
+            def __init__(*args):
+                StateMachineMetaclass.__init__(*args)
+
+        assert self.lines(Meta) == ["StateMachineMetaclass.__init__(*args)"] * 2
+
+    def test_metaclass_that_overrides_a_step(self):
+        class Meta(StateMachineMetaclass):
+            def _unpack_builders_callbacks(cls, attrs):
+                super()._unpack_builders_callbacks(attrs)
+
+        assert self.lines(Meta) == [
+            "class Order(StateChart, metaclass=metaclass):",
+            "super()._unpack_builders_callbacks(attrs)",
+        ]
+
+    def test_the_locals_of_the_callers_are_not_kept(self):
+        class Resource: ...
+
+        def declare(_argument):
+            resource = Resource()
+            alive = weakref.ref(resource)
+            self.lines()
+            del resource
+            gc.collect()
+            return alive()
+
+        assert declare(None) is None
 
 
 def test_a_document_is_read_in_one_call(monkeypatch):
