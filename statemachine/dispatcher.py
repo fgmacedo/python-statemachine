@@ -92,9 +92,10 @@ class Listeners:
         found_convention_specs = specs.conventional_specs & self.all_attrs
 
         for spec in specs:
-            if (spec.reference not in allowed_references) or (
-                spec.is_convention and spec.func not in found_convention_specs
-            ):
+            # The test on the enum flag is the slow one, and most conventions are not found.
+            if spec.is_convention and spec.func not in found_convention_specs:
+                continue
+            if spec.reference not in allowed_references:
                 continue
 
             executor = registry[specs.grouper(spec.group).key]
