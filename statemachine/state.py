@@ -11,6 +11,7 @@ from .callbacks import CallbackPriority
 from .callbacks import CallbackSpecList
 from .class_body import WRITTEN_BY_PYTHON
 from .class_body import ClassBody
+from .class_body import name_events
 from .class_body import read_declarations
 from .exceptions import InvalidDefinition
 from .i18n import _
@@ -82,7 +83,9 @@ class NestedStateFactory(type):
         states: list[State] = []
         history: list[HistoryState] = []
         callbacks = {}
-        for declared in read_declarations(attrs):
+        declarations = read_declarations(attrs)
+        name_events(declarations)
+        for declared in declarations:
             for state_id, state in declared.states.items():
                 state._set_id(state_id)
                 if isinstance(state, HistoryState):

@@ -389,3 +389,108 @@ def test_event_raises_on_non_string_id():
 
     with pytest.raises(InvalidDefinition, match="non-string 'id'.*use the \\| operator"):
         Event(t1, t2)
+
+
+class TestPlaceholderInANestedBody:
+    """An `Event` without an id takes the name it has in the body, as in the statechart's own."""
+
+    @pytest.mark.parametrize("name", [None, "Foo"])
+    async def test_takes_the_id_from_its_name(self, sm_runner, name):
+        class Order(StateChart):
+            class outer(State.Compound):
+                a = State(initial=True)
+                b = State(final=True)
+                foo = Event(name=name)
+                a.to(b, event=foo)
+
+                def on_foo(self):
+                    return "ran"
+
+        assert [event.id for event in Order.events] == ["foo"]
+        assert Order.foo.name == (name or "Foo")
+        sm = await sm_runner.start(Order)
+        assert await sm_runner.send(sm, "foo") == "ran"
+        assert sm.configuration_values == {"outer", "b"}
+
+    async def test_event_with_an_id_keeps_it(self, sm_runner):
+        class Order(StateChart):
+            class outer(State.Compound):
+                a = State(initial=True)
+                b = State(final=True)
+                foo = Event(id="submit")
+                a.to(b, event=foo)
+
+        assert [event.id for event in Order.events] == ["submit"]
+        sm = await sm_runner.start(Order)
+        await sm_runner.send(sm, "submit")
+        assert "b" in sm.configuration_values
+
+    @pytest.mark.parametrize("event", ["foo", "bar", "baz"])
+    async def test_list_of_events(self, sm_runner, event):
+        class Order(StateChart):
+            class outer(State.Compound):
+                a = State(initial=True)
+                b = State(final=True)
+                foo = Event(name="Foo")
+                bar = Event()
+                a.to(b, event=[foo, bar, "baz"])
+
+        assert {event.id for event in Order.events} == {"foo", "bar", "baz"}
+        sm = await sm_runner.start(Order)
+        await sm_runner.send(sm, event)
+        assert "b" in sm.configuration_values
+
+    @pytest.mark.parametrize(
+        ("second_name", "after_foo"), [("foo", {"b", "d"}), ("bar", {"b", "c"})]
+    )
+    async def test_one_event_in_two_bodies(self, sm_runner, second_name, after_foo):
+        shared = Event(name="Shared")
+
+        class Order(StateChart):
+            class outer(State.Parallel):
+                class left(State.Compound):
+                    a = State(initial=True)
+                    b = State(final=True)
+                    foo = shared
+                    a.to(b, event=shared)
+
+                class right(State.Compound):
+                    c = State(initial=True)
+                    d = State(final=True)
+                    locals()[second_name] = shared
+                    c.to(d, event=shared)
+
+        sm = await sm_runner.start(Order)
+        await sm_runner.send(sm, "foo")
+        assert sm.configuration_values == {"outer", "left", "right", *after_foo}
+        await sm_runner.send(sm, second_name)
+        assert sm.configuration_values == {"outer", "left", "right", "b", "d"}
+
+    async def test_named_in_the_outer_body(self, sm_runner):
+        shared = Event()
+
+        class Order(StateChart):
+            class outer(State.Compound):
+                a = State(initial=True)
+                b = State(final=True)
+                a.to(b, event=shared)
+
+            foo = shared
+
+        sm = await sm_runner.start(Order)
+        await sm_runner.send(sm, "foo")
+        assert "b" in sm.configuration_values
+
+    async def test_without_a_name(self, sm_runner):
+        finish = Event()
+
+        class Order(StateChart):
+            class outer(State.Compound):
+                a = State(initial=True)
+                b = State(final=True)
+                a.to(b, event=[finish, "leave"])
+
+        for event in (finish, "leave"):
+            sm = await sm_runner.start(Order)
+            await sm_runner.send(sm, event)
+            assert "b" in sm.configuration_values

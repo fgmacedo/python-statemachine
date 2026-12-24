@@ -116,6 +116,20 @@ class Declaration(NamedTuple):
         return "other"
 
 
+def name_events(declarations: "Sequence[Declaration]") -> None:
+    """Give each `Event` declared without an id the ids of its names, in the transitions that
+    received it as a parameter."""
+    names: dict[Event, list[Event]] = {}
+    for declared in declarations:
+        if isinstance(declared.value, Event) and not declared.value._has_real_id:
+            names.setdefault(declared.value, []).extend(declared.events)
+    if not names:
+        return
+    for transition in (t for declared in declarations for t in declared.all_transitions):
+        for event in [e for e in transition.events if e in names]:
+            transition.events._replace(event, names[event])
+
+
 def read_declarations(attrs: "Mapping[str, Any]") -> list[Declaration]:
     return attrs.declarations if isinstance(attrs, ClassBody) else _read_entries(attrs.items())
 

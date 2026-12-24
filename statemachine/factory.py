@@ -671,10 +671,12 @@ class StateMachineMetaclass(type):
 
     def _update_event_references(cls):
         for old_event, new_events in cls._events_to_update.items():
-            for state in cls.states:
+            for state in iterate_states(cls.states):
                 for transition in state.transitions:
                     if old_event in transition._events:
                         if not new_events:
+                            if state.parent:
+                                continue
                             raise InvalidDefinition(
                                 _("An event in the '{}' has no id.").format(transition)
                             )
