@@ -82,7 +82,7 @@ class CallbackSpec:
         self.priority = priority
 
         self.may_contain_boolean_expression = False
-        if isinstance(func, str) or not (callable(func) or isinstance(func, property)):
+        if type(func) is str or not (callable(func) or isinstance(func, property)):
             self.reference = SpecReference.NAME
             self.attr_name: str = func
             self.may_contain_boolean_expression = group is CallbackGroup.COND and not is_convention
