@@ -13,7 +13,6 @@ from .callbacks import CallbackSpecList
 from .class_body import ClassBody
 from .class_body import Declaration
 from .class_body import check_rebound_names
-from .class_body import declared_transitions
 from .class_body import read_declarations
 from .event import Event
 from .exceptions import InvalidDefinition
@@ -56,60 +55,46 @@ def _warn_state_names(
         hint = _("Use sm.states[{!r}].").format(name)
         if compound and hides_attribute:
             attribute = _("an attribute of every state")
-            warn_clash(kept_message(subject, name, hint, repr(compound.id), attribute))
+            warn_clash(chart, kept_message(subject, name, hint, repr(compound.id), attribute))
         if name in LIBRARY_NAMES:
-            if name in chart._state_shortcuts:
-                warn_clash(replaced_message(subject, name))
+            on_instances = name in chart._state_shortcuts and name not in chart._events
+            if on_instances or isinstance(getattr_static(chart, name, None), State):
+                warn_clash(chart, replaced_message(subject, name))
             else:
-                warn_clash(kept_message(subject, name, hint, chart.__name__))
+                warn_clash(chart, kept_message(subject, name, hint, chart.__name__))
 
 
-def _declared_library_names(
+def _warn_event_names(
     chart: "StateMachineMetaclass",
-    declarations: "Sequence[Declaration]",
-    added_to_inherited: "Sequence[Event]",
-) -> dict[str, Event]:
-    """The events of the class body that ask for a library name, by that name."""
-    events: dict[str, Event] = {}
-    if not LIBRARY_NAMES.isdisjoint(chart._events):
-        events.update((event.id, event) for event in added_to_inherited)
-        for transition in declared_transitions(declarations):
-            # An event only on the transition of a history state is not one of the chart.
-            events.update((e.id, e) for e in transition.events if e.id in chart._events)
-    for declared in declarations:
-        events.update((event.id, event) for event in declared.events)
-        if declared.events and declared.name not in declared.events:
-            events[declared.name] = declared.value
-    return {name: event for name, event in events.items() if name in LIBRARY_NAMES}
-
-
-def _replace_library_names(
-    chart: "StateMachineMetaclass",
-    bases: "tuple[type, ...]",
     declarations: "Sequence[Declaration]",
     added_to_inherited: "Sequence[Event]",
 ) -> None:
-    """Bind the events that take a library name, and warn about the ones of this class body."""
-    for base in bases:
-        for name in LIBRARY_NAMES.intersection(getattr(base, "_events", ())):
-            if isinstance(getattr(base, name, None), Event):
-                setattr(chart, name, chart._events[name])
-
-    clashes = _declared_library_names(chart, declarations, added_to_inherited)
-    for name, event in clashes.items():
-        if may_replace(name, event):
-            setattr(chart, name, chart._events.get(name, event))
-
+    ids: dict[str, str] = {}
+    if not LIBRARY_NAMES.isdisjoint(chart._events):
+        ids.update((event.id, event.id) for event in added_to_inherited)
+        for transition in (t for d in declarations for t in d.all_transitions):
+            # An event only on the transition of a history state is not one of the chart.
+            ids.update(
+                (e.id, e.id)
+                for e in transition.events
+                if e.id in chart._events and not e._id_is_data
+            )
+    for declared in declarations:
+        for event in declared.events:
+            if not event._id_is_data:
+                ids[declared.name] = ids[event.id] = event.id
     send_is_an_event = isinstance(getattr_static(chart, "send", None), Event)
-    for name, event in clashes.items():
+    for name, event_id in ids.items():
+        if name not in LIBRARY_NAMES:
+            continue
         subject = _("Event {!r} of {}").format(name, chart.__name__)
-        if may_replace(name, event):
-            warn_clash(replaced_message(subject, name))
+        if isinstance(getattr_static(chart, name, None), Event):
+            warn_clash(chart, replaced_message(subject, name))
         else:
-            hint = _("Use sm.send({!r}).").format(event.id)
+            hint = _("Use sm.send({!r}).").format(event_id)
             if send_is_an_event:
                 hint = _("Rename the event 'send' to reach it by id.")
-            warn_clash(kept_message(subject, name, hint, chart.__name__))
+            warn_clash(chart, kept_message(subject, name, hint, chart.__name__))
 
 
 def _warn_discarded_attributes(
@@ -122,18 +107,34 @@ def _warn_discarded_attributes(
         if name in chart._events:
             if callable(declared.value) and vars(chart)[name] is not declared.value:
                 warn_clash(
+                    chart,
                     _(
                         "The method {name!r} of {chart} is discarded because {name!r} is an "
                         "event. To run it when the event fires, name it on_{name}."
-                    ).format(name=name, chart=chart.__name__)
+                    ).format(name=name, chart=chart.__name__),
                 )
         elif name in ("name", "id"):
             warn_clash(
+                chart,
                 _(
                     "The attribute {key!r} in the body of {chart} has no effect: the library sets "
                     "it from the class name. Rename it."
-                ).format(key=name, chart=chart.__name__)
+                ).format(key=name, chart=chart.__name__),
             )
+
+
+def _hides_attribute(chart: "StateMachineMetaclass", name: str) -> bool:
+    """Whether a state set as ``name`` on the class would hide anything but a step."""
+    is_step = name in vars(StateMachineMetaclass) and name not in LIBRARY_NAMES
+    if is_step:
+        return any(name in vars(base) for base in chart.__mro__)
+    return hasattr(chart, name)
+
+
+def _is_inherited(chart: "StateMachineMetaclass", state: State) -> bool:
+    return any(
+        vars(base).get("states_map", {}).get(state.value) is state for base in chart.__mro__[1:]
+    )
 
 
 def _check_reserved_name(
@@ -146,13 +147,12 @@ def _check_reserved_name(
         )
 
 
-def _check_rebound_names(chart: "StateMachineMetaclass", attrs: dict[str, Any]) -> None:
+def _check_rebound_names(chart: "StateMachineMetaclass", body: ClassBody) -> None:
     for state in iterate_states(chart.states):
         if state._unchecked_body:
             check_rebound_names(state._unchecked_body)
             state._unchecked_body = None
-    if isinstance(attrs, ClassBody):
-        check_rebound_names(attrs)
+    check_rebound_names(body)
 
 
 def _check_state_keys(
@@ -200,7 +200,7 @@ def _check_state_keys(
                 )
             )
 
-    for transition in declared_transitions(declarations):
+    for transition in (t for d in declarations for t in d.all_transitions):
         for target in transition.targets:
             if isinstance(target, State) and (target._is_registered or target.value in by_value):
                 continue
@@ -234,10 +234,11 @@ def _warn_guards_that_are_events(chart: "StateMachineMetaclass", bases: tuple[ty
             inherited |= _guards_that_are_events(base)
     for name in sorted(_guards_that_are_events(chart) - inherited):
         warn_clash(
+            chart,
             _(
                 "The guard {name!r} of {chart} is also an event: evaluating the guard may send "
                 "the event. Rename one of them."
-            ).format(name=name, chart=chart.__name__)
+            ).format(name=name, chart=chart.__name__),
         )
 
 
@@ -250,7 +251,11 @@ def chart_root(chart: "StateMachineMetaclass") -> State:
 
 
 class StateMachineMetaclass(type):
-    "Metaclass for constructing StateMachine classes"
+    """Metaclass for constructing StateMachine classes.
+
+    The steps are called as ``type(cls).step(cls)``: a lookup through the class would find a
+    state, event or method of the user with the same name first.
+    """
 
     @classmethod
     def __prepare__(  # type: ignore[override]
@@ -269,7 +274,7 @@ class StateMachineMetaclass(type):
     state raise ``InvalidDefinition``."""
 
     def __new__(mcs, name: str, bases: tuple[type], attrs: dict[str, Any], /, **kwargs: Any):
-        clashes = read_declarations((k, v) for k, v in attrs.items() if k in LIBRARY_NAMES)
+        clashes = read_declarations({k: v for k, v in attrs.items() if k in LIBRARY_NAMES})
         kept = {
             declared.name
             for declared in clashes
@@ -296,13 +301,9 @@ class StateMachineMetaclass(type):
                 for key, value in attrs.items()
                 if key != "__statechart__" and not (key in ("name", "id") and type(value) is str)
             }
-        declarations = read_declarations(attrs.items())
-        added_to_inherited: list[Event] = []
-        data: "Sequence[dict[str, Any]]" = ()
-        if isinstance(attrs, ClassBody):
-            added_to_inherited = attrs.events_added_to_inherited()
-            data = attrs.data
-        data_declarations = [d for entries in data for d in read_declarations(entries.items())]
+        body = attrs if isinstance(attrs, ClassBody) else ClassBody(name)
+        if body is not attrs:
+            body.update(attrs)
         registry.register(cls)
         cls.name = cls.__name__
         cls.id = cls.name.lower()
@@ -322,25 +323,27 @@ class StateMachineMetaclass(type):
         cls._specs.grouper(CallbackGroup.PREPARE).add(
             "prepare_event", priority=CallbackPriority.GENERIC, is_convention=True
         )
-        type(cls)._warn_deprecated_attributes(bases, attrs)
+        type(cls)._warn_deprecated_attributes(bases, body)
         type(cls).add_inherited(cls, bases)
-        for entries in (attrs, *data):
-            type(cls).add_from_attributes(cls, entries)
-        plain_attrs = {d.name: d.value for d in declarations if not (d.states or d.events)}
-        type(cls)._collect_class_listeners(cls, plain_attrs, bases)
+        added_to_inherited = body.events_added_to_inherited()
+        for event in added_to_inherited:
+            if event.id in LIBRARY_NAMES and event in cls._events:
+                type(cls).add_event(cls, event)
+        type(cls).add_from_attributes(cls, body)
+        type(cls)._collect_class_listeners(cls, body, bases)
         type(cls)._update_event_references(cls)
-        _check_reserved_name(cls, declarations, root.id)
+        _check_reserved_name(cls, body.declarations, root.id)
         cls.__statechart__ = root
-        _check_rebound_names(cls, attrs)
-        _warn_state_names(cls, declarations)
-        _replace_library_names(cls, bases, declarations, added_to_inherited)
-        if not data:
-            _warn_discarded_attributes(cls, declarations)
+        _check_rebound_names(cls, body)
+        _warn_state_names(cls, body.declarations)
+        _warn_event_names(cls, body.declarations, added_to_inherited)
+        if not body.data:
+            _warn_discarded_attributes(cls, body.declarations)
 
         if not cls.states:
             return
 
-        _check_state_keys(cls, [*declarations, *data_declarations])
+        _check_state_keys(cls, body.declarations)
         type(cls)._initials_by_document_order(cls, list(cls.states), root)
 
         initials = [s for s in cls.states if s.initial]
@@ -364,8 +367,8 @@ class StateMachineMetaclass(type):
 
         type(cls)._check(cls)
         type(cls)._setup(cls)
-        type(cls)._unpack_builders_callbacks(cls)
-        if not data:
+        type(cls)._unpack_builders_callbacks(cls, body)
+        if not body.data:
             _warn_guards_that_are_events(cls, bases)
         type(cls)._expand_docstring(cls)
 
@@ -416,7 +419,7 @@ class StateMachineMetaclass(type):
         return formatter.render(cls, fmt)  # type: ignore[arg-type]
 
     def _initials_by_document_order(  # noqa: C901
-        cls, states: list[State], parent: State, order: int = 1
+        cls, states: list[State], parent: "State | None" = None, order: int = 1
     ):
         """Set initial state by document order if no explicit initial state is set"""
         initials: list[State] = []
@@ -432,6 +435,9 @@ class StateMachineMetaclass(type):
             initials = [s for s in states if not s.is_history][:1]
             for initial in initials:
                 initial._initial = True
+
+        if not parent:
+            return
 
         # If parent already has a multi-target initial transition (e.g., from SCXML initial
         # attribute targeting multiple parallel regions), don't create default initial transitions.
@@ -450,7 +456,7 @@ class StateMachineMetaclass(type):
             if not any(t for t in parent.transitions if t.initial and t.target == state):
                 parent.to(state, initial=True)  # pragma: no cover
 
-    def _unpack_builders_callbacks(cls):
+    def _unpack_builders_callbacks(cls, attrs: dict[str, Any]):
         """Bind on the chart each callback name that a single nested body declares.
 
         A name that is already taken stays in the bodies that declare it, where only the
@@ -487,12 +493,13 @@ class StateMachineMetaclass(type):
                 state._scoped_callbacks[name] = func
                 if name in on_instances:
                     warn_clash(
+                        cls,
                         kept_message(
                             _("The function {!r} in the body of {!r}").format(name, state.id),
                             name,
                             _("Only the states inside {!r} find it by name.").format(state.id),
                             owner=cls.__name__,
-                        )
+                        ),
                     )
 
     def _check(cls):
@@ -598,6 +605,8 @@ class StateMachineMetaclass(type):
         Listeners declared on parent classes are prepended (MRO order),
         unless the child sets ``listeners_inherit = False``.
         """
+        # An event or state named `listeners` is not a declaration of listeners.
+        attrs = {d.name: d.value for d in read_declarations(attrs) if not (d.states or d.events)}
         class_listeners: list[Any] = []
         if attrs.get("listeners_inherit", True):
             for base in reversed(bases):
@@ -620,10 +629,12 @@ class StateMachineMetaclass(type):
 
             events = getattr(base, "_events", {})
             for event in events.values():
-                type(cls).add_event(cls, event=Event(id=event.id, name=event.name))
+                inherited = Event(id=event.id, name=event.name)
+                inherited._id_is_data = not isinstance(getattr(base, event.id, None), Event)
+                type(cls).add_event(cls, event=inherited)
 
     def add_from_attributes(cls, attrs):
-        for declared in read_declarations(attrs.items()):
+        for declared in read_declarations(attrs):
             for state_id, state in declared.states.items():
                 type(cls).add_state(cls, state_id, state)
 
@@ -638,21 +649,25 @@ class StateMachineMetaclass(type):
                     event._transitions = declared.transitions
                 type(cls).add_event(cls, event=event, old_event=old_event)
             # Ensure the event is accessible by the Python attribute name
-            if old_event is not None and declared.name not in {*declared.events, *LIBRARY_NAMES}:
-                setattr(cls, declared.name, declared.events[-1])
+            if old_event is not None and declared.name not in declared.events:
+                if has_shortcut(cls, declared.name, event):
+                    setattr(cls, declared.name, event)
 
     def add_state(cls, id, state: State):
         state._set_id(id)
         cls.states_map[state.value] = state
-        if has_shortcut(cls, id, state, id_is_data=state._id_is_data):
+        if has_shortcut(cls, id, state):
             cls._state_shortcuts.add(id)
         if not state.parent:
             cls.states.append(state)
-            if id in cls._state_shortcuts and not hasattr(cls, id):
+            if id in cls._state_shortcuts and not _hides_attribute(cls, id):
                 setattr(cls, id, state)
 
         # also register all events associated directly with transitions
         for event in state.transitions.unique_events:
+            if event.id in LIBRARY_NAMES and _is_inherited(cls, state):
+                # A sibling class may have added it. The names of the base come from its events.
+                event = event._as_data()
             type(cls).add_event(cls, event)
 
         for substate in state.states:
@@ -671,10 +686,15 @@ class StateMachineMetaclass(type):
         if transitions is not None:
             transitions._on_event_defined(event=event, states=list(cls.states))
 
-        if event not in cls._events:
+        is_new = event not in cls._events
+        if is_new:
             cls._events[event.id] = event
-            if event.id not in LIBRARY_NAMES:
-                setattr(cls, event.id, event)
+        elif event.id in LIBRARY_NAMES:
+            # A class body may ask for a name that an inherited or document event left alone.
+            bound = vars(cls).get(event.id)
+            is_new = not (isinstance(bound, Event) and bound._has_real_id)
+        if is_new and has_shortcut(cls, event.id, event):
+            setattr(cls, event.id, cls._events[event.id])
 
         if old_event is not None:
             cls._events_to_update.setdefault(old_event, []).append(event)

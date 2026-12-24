@@ -1,5 +1,6 @@
 import copy
 import pickle
+import re
 import sys
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -7,6 +8,7 @@ from enum import Enum
 from inspect import getattr_static
 from inspect import isawaitable
 from threading import Barrier
+from types import FunctionType
 
 import pytest
 from statemachine.contrib.diagram import DotGraphMachine
@@ -37,27 +39,14 @@ AVAILABLE_BY_ID = LIBRARY_NAMES - {"__statechart__"}
 """``__statechart__`` is reserved: see ``TestReservedName`` in ``test_root_state.py``."""
 
 
-BUILD_STEPS = {
-    "_STATECHART_RE",
-    "_check",
-    "_check_disconnected_state",
-    "_check_final_states",
-    "_check_initial_state",
-    "_check_reachable_final_states",
-    "_check_trap_states",
-    "_collect_class_listeners",
-    "_expand_docstring",
-    "_initials_by_document_order",
-    "_setup",
-    "_unpack_builders_callbacks",
-    "_update_event_references",
-    "_warn_deprecated_attributes",
-    "add_event",
-    "add_from_attributes",
-    "add_inherited",
-    "add_state",
-}
-"""Free names: the library looks the steps up on the metaclass, never on the class."""
+def _build_steps():
+    """Free names: the library looks the steps up on the metaclass, never on the class."""
+    return {
+        name
+        for name, value in vars(type(StateChart)).items()
+        if isinstance(value, (FunctionType, staticmethod, re.Pattern))
+        and name not in LIBRARY_NAMES
+    }
 
 
 def _is_written_in_the_library(name, value):
@@ -218,7 +207,7 @@ def test_the_set_of_library_names_is_frozen():
     names |= _defined_by_the_library(Probe) | set(vars(Probe()))
     names.add("listeners")  # Only read from the class body.
 
-    assert names - {"only"} - BUILD_STEPS == LIBRARY_NAMES
+    assert names - {"only"} - _build_steps() == LIBRARY_NAMES
     assert REPLACEABLE_BY_STATE | REPLACEABLE_BY_EVENT <= LIBRARY_NAMES
 
 
@@ -453,6 +442,106 @@ class TestEvents:
         sm = chart()
         sm.dispatch()
         assert sm.configuration_values == {"zz"}
+
+    @pytest.mark.parametrize("name", sorted(REPLACEABLE_BY_EVENT))
+    @pytest.mark.parametrize("rival", ["same body", "later state", "base", "document"])
+    async def test_alias_fires_its_own_event_next_to_an_event_with_its_name(
+        self, sm_runner, name, rival
+    ):
+        base, body = StateChart, {}
+        a, b, c = State(initial=True), State(), State(final=True)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", NameClashWarning)
+            if rival == "document":
+                base = create_machine_class_from_definition(
+                    "Base",
+                    states={
+                        "a": {"initial": True, "on": {name: [{"target": "b"}]}},
+                        "b": {"on": {"k": [{"target": "c"}]}},
+                        "c": {"final": True},
+                    },
+                )
+                a, b, c = base.states
+            elif rival == "base":
+                attrs = {"a": a, "b": b, "c": c, name: a.to(b), "k": b.to(c)}
+                base = type(StateChart)("Base", (StateChart,), attrs)
+            else:
+                a.to(b, event="walk")
+                b.to(c, event=name)
+                body = {"a": a, "b": b, "c": c}
+        body[name] = Event(a.to(c), id="go")
+        if rival == "later state":
+            d = body["d"] = State()
+            a.to(d, event="wander")
+            d.to(c, event=name)
+
+        with pytest.warns(NameClashWarning, match=f"Event {name!r} of Order replaces"):
+            chart = type(StateChart)("Order", (base,), body)
+        assert vars(chart)[name] is chart.go
+        sm = await sm_runner.start(chart)
+        await resolved(getattr(sm, name)())
+        assert values(sm) == {"c"}
+
+    def test_event_without_id_over_an_event_of_a_document(self):
+        document = create_machine_class_from_definition(
+            "Document",
+            states={"a": {"initial": True, "on": {"raise_": [{"target": "b"}]}}, "b": {}},
+            validate_trap_states=False,
+        )
+        with pytest.warns(NameClashWarning, match="Event 'raise_' of Order replaces"):
+
+            class Order(document):
+                x = State(final=True)
+                raise_ = Event(document.states_map["b"].to(x), name="Raise")
+
+        assert Order.raise_ is Order._events["raise_"]
+        sm = Order()
+        sm.raise_()
+        sm.raise_()
+        assert sm.configuration_values == {"x"}
+
+    @pytest.mark.parametrize(
+        "name", ["current_state", "is_terminated", "allowed_events", "active_listeners", "raise_"]
+    )
+    def test_nested_state_and_event_that_share_a_name(self, name):
+        with pytest.warns(NameClashWarning) as caught:
+
+            class Order(StateChart):
+                a = State(initial=True)
+
+                class outer(State.Compound):
+                    i = State(initial=True)
+                    target = locals()[name] = State(final=True)
+                    go = i.to(target)
+                    del target
+
+                a.to(outer, event=name)
+
+        assert [str(w.message) for w in caught] == [
+            f"State {name!r} of Order has the name of a library attribute, so Order gets no "
+            f"{name!r} shortcut. Use sm.states[{name!r}].",
+            f"Event {name!r} of Order replaces the library attribute {name!r}. "
+            "Rename it if you need the attribute.",
+        ]
+        sm = Order()
+        assert isinstance(getattr(sm, name), Event)
+        getattr(sm, name)()
+        assert values(sm) == {"outer", "i"}
+
+    def test_state_over_an_event_of_a_document(self):
+        document = create_machine_class_from_definition(
+            "Document",
+            states={"a": {"initial": True, "on": {"raise_": [{"target": "b"}]}}, "b": {}},
+            validate_trap_states=False,
+        )
+        with pytest.warns(NameClashWarning, match="State 'raise_' of Order replaces") as caught:
+
+            class Order(document):
+                raise_ = State(final=True)
+                go = document.states_map["b"].to(raise_)
+
+        assert len(caught) == 1
+        assert Order().raise_ == Order.states["raise_"]
 
     def test_decorated_function(self):
         with pytest.warns(NameClashWarning, match="no 'configuration' shortcut"):

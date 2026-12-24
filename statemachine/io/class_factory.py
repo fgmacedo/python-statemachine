@@ -19,6 +19,7 @@ from typing import TypedDict
 from typing import cast
 
 from ..class_body import ClassBody
+from ..event import Event
 from ..factory import StateMachineMetaclass
 from ..library_names import LIBRARY_NAMES
 from ..state import HistoryState
@@ -83,6 +84,10 @@ class StateDefinition(BaseStateKwargs, total=False):
     transitions: TransitionsList
 
 
+def _document_events(ids: "str | None") -> "list[Event] | None":
+    return None if ids is None else [Event(id=id)._as_data() for id in ids.split(" ")]
+
+
 def _parse_history(
     states: Mapping[str, "HistoryKwargs |HistoryDefinition"],
 ) -> tuple[dict[str, HistoryState], dict[str, dict]]:
@@ -99,7 +104,8 @@ def _parse_history(
             events_definitions[state_id] = transition_defs
 
         state_definition = cast(HistoryKwargs, state_definition)
-        states_instances[state_id] = HistoryState(**state_definition)
+        states_instances[state_id] = history = HistoryState(**state_definition)
+        history._id_is_data = True
 
     return (states_instances, events_definitions)
 
@@ -195,7 +201,7 @@ def create_machine_class_from_definition(
                     transition_event_name = event_name
 
                 transition_kwargs = {
-                    "event": transition_event_name,
+                    "event": _document_events(transition_event_name),
                     "internal": transition_data.get("internal"),
                     "initial": transition_data.get("initial"),
                     "validators": transition_data.get("validators"),

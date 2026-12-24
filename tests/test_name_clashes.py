@@ -1,4 +1,5 @@
 import warnings
+from enum import Enum
 from inspect import isawaitable
 from types import FunctionType
 
@@ -11,6 +12,7 @@ from statemachine.states import States
 from statemachine import Event
 from statemachine import State
 from statemachine import StateChart
+from statemachine import class_body
 
 
 def build(name=None, value=None, bases=(StateChart,)):
@@ -141,6 +143,240 @@ class TestStepsCalledOnTheClass:
         Empty.add_from_attributes({"b": b, "c": c, "walk": b.to(c)})
         assert [state.id for state in Empty.states] == ["a", "z", "b", "c"]
         assert [event.id for event in Empty.events] == ["go", "walk"]
+
+    @pytest.mark.parametrize("name", ["raise_", "name"])
+    async def test_an_event_replaces_a_library_attribute(self, sm_runner, name):
+        chart = build()
+        chart.add_event(Event(chart.a.to(chart.z), id=name))
+        assert vars(chart)[name] is chart._events[name]
+        sm = await sm_runner.start(chart)
+        await sm_runner.send(sm, name)
+        assert set(StateChart.configuration_values.fget(sm)) == {"z"}
+
+    def test_a_kept_library_attribute_stays(self):
+        chart = build()
+        chart.add_event(Event(id="configuration"))
+        assert isinstance(chart.configuration, property)
+        assert "configuration" in [event.id for event in chart.events]
+
+    def test_add_state_with_library_names(self):
+        chart = build()
+        extra = State()
+        extra.to(chart.a, event="is_terminated")
+        chart.add_state("raise_", extra)
+        assert isinstance(chart.is_terminated, Event)
+        assert chart().raise_ == extra
+
+    @pytest.mark.filterwarnings("ignore::statemachine.exceptions.NameClashWarning")
+    def test_add_inherited_with_library_names(self):
+        a, z = State(initial=True), State(final=True)
+        attrs = {"a": a, "z": z, "raise_": a.to(z), "configuration": a.to(z)}
+        base = StateMachineMetaclass("Base", (StateChart,), attrs)
+
+        class Empty(StateChart): ...
+
+        Empty.add_inherited((base,))
+        assert isinstance(Empty.raise_, Event)
+        assert isinstance(Empty.configuration, property)
+
+    def test_add_from_attributes_with_library_names(self):
+        chart = build()
+        go = chart.a.to(chart.z)
+        chart.add_from_attributes({"raise_": go, "name": Event(go, id="other")})
+        assert chart.raise_ is chart._events["raise_"]
+        assert chart.name is chart.other
+
+    def test_initials_without_a_parent(self):
+        chart = build()
+        extra = State()
+        chart._initials_by_document_order([extra])
+        assert extra.initial
+
+
+@pytest.mark.filterwarnings("error::statemachine.exceptions.NameClashWarning")
+@pytest.mark.parametrize("name", BUILD_STEPS)
+@pytest.mark.parametrize("source", ["states", "enum", "document"])
+async def test_state_named_like_a_step_is_on_the_class(sm_runner, name, source):
+    if source == "document":
+        base = create_machine_class_from_definition(
+            "Base",
+            states={"a": {"initial": True, "on": {"go": [{"target": name}]}}, name: {}},
+            validate_trap_states=False,
+        )
+    else:
+        if source == "enum":
+            steps = Enum("Steps", ["a", name])
+            states = States.from_enum(steps, initial=steps["a"])
+        else:
+            states = States({"a": State(initial=True), name: State()})
+        a, target = states
+        body = {"_": states, "go": a.to(target), "validate_trap_states": False}
+        base = StateMachineMetaclass("Base", (StateChart,), body)
+
+    step = getattr(base, name)
+    assert step is base.states_map[step.value]
+
+    class Order(base):
+        x = State(final=True)
+        end = step.to(x)
+
+    assert getattr(Order, name) is step
+    sm = await sm_runner.start(Order)
+    await sm_runner.send(sm, "go")
+    assert getattr(sm, name).is_active
+    await sm_runner.send(sm, "end")
+    assert set(sm.configuration_values) == {"x"}
+
+
+def test_method_named_like_a_step_is_not_replaced_by_a_state():
+    a, target = State(initial=True), State(final=True)
+    states = States({"a": a, "_check": target})
+
+    class Order(StateChart):
+        _ = states
+        go = a.to(target)
+
+        def _check(self):
+            return "mine"
+
+    assert Order._check(None) == "mine"
+
+
+class TestSubMetaclass:
+    @pytest.fixture()
+    def base(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", NameClashWarning)
+
+            class Base(StateChart):
+                a = State(initial=True)
+                z = State(final=True)
+                raise_ = a.to(z)
+                go = a.to(z)
+
+        return Base
+
+    def test_that_skips_an_inherited_event(self, base):
+        class Meta(StateMachineMetaclass):
+            def add_event(cls, event, old_event=None):
+                if event.id != "raise_":
+                    super().add_event(event, old_event)
+
+        class Order(base, metaclass=Meta): ...
+
+        assert [event.id for event in Order.events] == ["go"]
+
+    def test_that_skips_a_base(self, base):
+        class Meta(StateMachineMetaclass):
+            def add_inherited(cls, bases):
+                super().add_inherited([b for b in bases if b is not base])
+
+        class Order(base, metaclass=Meta):
+            x = State(initial=True)
+            y = State(final=True)
+            walk = x.to(y)
+
+        assert [event.id for event in Order.events] == ["walk"]
+
+    @pytest.mark.parametrize("in_place", [True, False])
+    def test_that_changes_the_attributes(self, in_place):
+        class Meta(StateMachineMetaclass):
+            def add_from_attributes(cls, attrs):
+                if "a" in attrs:
+                    attrs = attrs if in_place else dict(attrs)
+                    attrs["raise_"] = attrs["a"].to(attrs["z"])
+                    attrs["name"] = Event(attrs["a"].to(attrs["z"]), id="other")
+                    attrs["fire"] = attrs["a"].to(attrs["z"])
+                super().add_from_attributes(attrs)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", NameClashWarning)
+
+            class Order(StateChart, metaclass=Meta):
+                a = State(initial=True)
+                z = State(final=True)
+                go = a.to(z)
+
+        assert [event.id for event in Order.events] == ["go", "raise_", "other", "fire"]
+        assert Order.raise_ is Order._events["raise_"]
+        assert Order.name is Order.other
+
+    def test_that_overrides_private_steps(self):
+        seen = []
+
+        class Meta(StateMachineMetaclass):
+            def _collect_class_listeners(cls, attrs, bases):
+                seen.append(attrs)
+                super()._collect_class_listeners(attrs, bases)
+
+            def _unpack_builders_callbacks(cls, attrs):
+                seen.append(attrs)
+                super()._unpack_builders_callbacks(attrs)
+
+        class Order(StateChart, metaclass=Meta):
+            a = State(initial=True)
+            z = State(final=True)
+            go = a.to(z)
+
+        assert len(seen) == 2
+        assert all({"a", "z", "go"} <= attrs.keys() for attrs in seen)
+
+    def test_the_warning_points_at_the_class_statement(self):
+        class Meta(StateMachineMetaclass):
+            def __init__(cls, name, bases, attrs):
+                super().__init__(name, bases, attrs)
+
+            def _unpack_builders_callbacks(cls, attrs):
+                super()._unpack_builders_callbacks(attrs)
+
+        def declare():
+            class Order(StateChart, metaclass=Meta):
+                class outer(State.Compound):
+                    a = State(initial=True)
+
+                    def send(self): ...
+
+                raise_ = State(final=True)
+                go = outer.to(raise_)
+
+        with pytest.warns(NameClashWarning) as caught:
+            declare()
+
+        line = declare.__code__.co_firstlineno + 1
+        assert [(w.filename, w.lineno) for w in caught] == [(__file__, line)] * 2
+
+
+def test_a_document_is_read_in_one_call(monkeypatch):
+    calls = []
+
+    def add_from_attributes(cls, attrs):
+        calls.append(cls.__name__)
+        original(cls, attrs)
+
+    original = StateMachineMetaclass.add_from_attributes
+    monkeypatch.setattr(StateMachineMetaclass, "add_from_attributes", add_from_attributes)
+    states = {"a": {"initial": True, "on": {"go": [{"target": "z"}]}}, "z": {"final": True}}
+    chart = create_machine_class_from_definition("Order", states=states)
+    assert calls == ["Order"]
+    assert [event.id for event in chart.events] == ["go"]
+
+
+def test_a_class_body_is_read_once(monkeypatch):
+    reads = []
+
+    def read_events(name, *args):
+        reads.append(name)
+        return original(name, *args)
+
+    original = class_body._read_events
+    monkeypatch.setattr(class_body, "_read_events", read_events)
+
+    class Order(StateChart):
+        a = State(initial=True)
+        z = State(final=True)
+        go = a.to(z)
+
+    assert [name for name in reads if not name.startswith("__")] == ["a", "z", "go"]
 
 
 def test_no_step_is_looked_up_on_the_class():

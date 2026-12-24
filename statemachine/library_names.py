@@ -1,7 +1,9 @@
 """Names the library uses on a chart, and what a state or event may do to them."""
 
+import sys
 import warnings
 from inspect import getattr_static
+from types import FrameType
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -107,24 +109,31 @@ def may_replace(name: str, item: "State | Event") -> bool:
     return name in (REPLACEABLE_BY_EVENT if isinstance(item, Event) else REPLACEABLE_BY_STATE)
 
 
-def has_shortcut(
-    chart: "StateMachineMetaclass", name: str, item: "State | Event", id_is_data: bool = False
-) -> bool:
+def has_shortcut(chart: "StateMachineMetaclass", name: str, item: "State | Event") -> bool:
     """Whether a state or event of ``chart`` is also reachable as the attribute ``name``."""
     if name not in LIBRARY_NAMES:
         return True
-    if id_is_data or not may_replace(name, item):
+    if item._id_is_data or not may_replace(name, item):
         return False
     # The attribute of a state is set on the instance, where a property of the class hides it.
     return isinstance(item, Event) or not isinstance(getattr_static(chart, name, None), property)
 
 
-def warn_clash(message: str) -> None:
-    """Emit a ``NameClashWarning`` at the class statement.
+def warn_clash(chart: "StateMachineMetaclass", message: str) -> None:
+    """Emit a ``NameClashWarning`` at the class statement of ``chart``.
 
-    Must be called by a function that the metaclass ``__init__`` calls.
+    That is the caller of the outermost metaclass method that is building the class, which a
+    metaclass of the user may have overridden.
     """
-    warnings.warn(message, NameClashWarning, stacklevel=4)
+    stacklevel = depth = 1
+    frame: "FrameType | None" = sys._getframe()
+    while frame:
+        code = frame.f_code
+        depth += 1
+        if code.co_argcount and frame.f_locals.get(code.co_varnames[0]) is chart:
+            stacklevel = depth
+        frame = frame.f_back
+    warnings.warn(message, NameClashWarning, stacklevel=stacklevel)
 
 
 def kept_message(

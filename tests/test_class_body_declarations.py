@@ -16,7 +16,7 @@ from statemachine import StateMachine
 
 
 def declared(name, value):
-    (declaration,) = read_declarations([(name, value)])
+    (declaration,) = read_declarations({name: value})
     return declaration
 
 
@@ -99,6 +99,24 @@ class TestDeclaredEvents:
         declaration = declared("key", value)
         assert declaration.events == []
         assert list(declaration.transitions) == []
+
+
+class TestDeclaration:
+    def test_kind(self):
+        a, b = State(), State()
+        kinds = [declared("key", value).kind for value in (a, a.to(b), len, 42)]
+        assert kinds == ["state", "event", "function", "other"]
+
+    def test_all_transitions(self):
+        class outer(State.Compound):
+            a = State(initial=True)
+            b = State()
+            go = a.to(b)
+
+        leave = outer.to(State())
+        inner = [t for t in outer.states[0].transitions if not t.initial]
+        assert declared("outer", outer).all_transitions == [*leave, *inner]
+        assert declared("leave", leave).all_transitions == [*leave]
 
 
 async def test_event_from_a_single_transition(sm_runner):

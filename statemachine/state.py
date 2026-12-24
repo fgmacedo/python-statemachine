@@ -82,7 +82,7 @@ class NestedStateFactory(type):
         states: list[State] = []
         history: list[HistoryState] = []
         callbacks = {}
-        for declared in read_declarations(attrs.items()):
+        for declared in read_declarations(attrs):
             for state_id, state in declared.states.items():
                 state._set_id(state_id)
                 if isinstance(state, HistoryState):

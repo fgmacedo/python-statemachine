@@ -215,6 +215,4 @@ State 'model' of Quote has the name of a library attribute, so Quote gets no 'mo
 ```
 
 The warning is reported at the class statement, so the `module` argument of
-`filterwarnings()` limits the filter to the charts of one module. The exception is a chart whose
-metaclass overrides `__init__`: the warning is then reported where that method calls
-`super().__init__()`.
+`filterwarnings()` limits the filter to the charts of one module.
