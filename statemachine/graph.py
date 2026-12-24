@@ -19,8 +19,8 @@ def _connected_states(state: "State") -> "list[State]":
     return connected
 
 
-def visit_connected_states(*starting_states: "State"):
-    visit = deque["State"](starting_states)
+def visit_connected_states(state: "State"):
+    visit = deque["State"]([state])
     already_visited = set()
     while visit:
         state = visit.popleft()
@@ -55,21 +55,27 @@ def iterate_states(states: Iterable["State"]):
             yield from iterate_states(state.history)
 
 
-def states_without_path_to_final_states(states: Iterable["State"]) -> "list[State]":
+def states_without_path_to_final_states(states: Iterable["State"]):
     states = list(states)
-    sources: dict[State, list[State]] = {}
-    reach_final: "list[State]" = []
-    for state in visit_connected_states(*states):
-        if state.final:
-            reach_final.append(state)
+    # By identity, because a history state equals a state with the same id in another body.
+    visited: dict[int, State] = {}
+    sources: dict[int, list[State]] = {}
+    visit = deque(states)
+    while visit:
+        state = visit.popleft()
+        if id(state) in visited:
+            continue
+        visited[id(state)] = state
         for connected in _connected_states(state):
-            sources.setdefault(connected, []).append(state)
+            sources.setdefault(id(connected), []).append(state)
+            visit.append(connected)
 
     # Walk the graph backwards, from the final states, only once.
-    with_path = set(reach_final)
-    while reach_final:
-        for source in sources.get(reach_final.pop(), ()):
-            if source not in with_path:
-                with_path.add(source)
-                reach_final.append(source)
-    return [state for state in states if state not in with_path]
+    visit.extend(state for state in visited.values() if state.final)
+    with_path = set(map(id, visit))
+    while visit:
+        for source in sources.get(id(visit.popleft()), ()):
+            if id(source) not in with_path:
+                with_path.add(id(source))
+                visit.append(source)
+    return (state for state in states if id(state) not in with_path)
