@@ -50,8 +50,8 @@ BUILD_STEPS = [
 
 @pytest.mark.filterwarnings("error::statemachine.exceptions.NameClashWarning")
 @pytest.mark.parametrize("name", BUILD_STEPS)
-class TestNamesOfTheStepsThatBuildAChart:
-    """The steps are not looked up on the chart, so every one of these names is free."""
+class TestNamesOfTheStepsThatBuildAStatechart:
+    """The steps are not looked up on the statechart, so every one of these names is free."""
 
     async def test_state(self, sm_runner, name):
         a, target, z = State(initial=True), State(), State(final=True)

@@ -31,7 +31,7 @@ class AttrNotFound(InvalidDefinition):
 
 
 class NameClashWarning(UserWarning):
-    """A name in a chart's class body clashes with another meaning of the same name."""
+    """A name in a statechart's class body clashes with another meaning of the same name."""
 
 
 class TransitionNotAllowed(StateMachineError):

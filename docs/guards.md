@@ -237,7 +237,7 @@ helping you catch typos early.
 ```
 
 ```{warning}
-A name in a condition that is also an event of the chart sends that event each time the
+A name in a condition that is also an event of the statechart sends that event each time the
 condition is evaluated. The class definition warns about it, see {ref}`library-names`.
 ```
 

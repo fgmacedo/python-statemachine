@@ -98,8 +98,8 @@ class Priority(Event):
         return f"{self.level}:{self.id}"
 
 
-def chart_with(event, **definition):
-    """A chart whose only transition has ``event`` as the value in the definition."""
+def statechart_with(event, **definition):
+    """A statechart whose only transition has ``event`` as the value in the definition."""
     return create_machine_class_from_definition(
         "Order",
         states={
@@ -112,7 +112,7 @@ def chart_with(event, **definition):
 
 class TestEventObjectsInADefinition:
     async def test_delay(self, sm_runner):
-        chart = chart_with(Event("timeout", delay=20))
+        chart = statechart_with(Event("timeout", delay=20))
         assert chart.timeout.delay == 20
         sm = await sm_runner.start(chart)
         assert sm.timeout.delay == 20
@@ -121,20 +121,20 @@ class TestEventObjectsInADefinition:
         assert sm.configuration_values == {"b"}
 
     def test_name_and_internal(self):
-        chart = chart_with(Event("go", name="Go!", internal=True))
+        chart = statechart_with(Event("go", name="Go!", internal=True))
         assert (chart.go.name, chart.go.internal) == ("Go!", True)
 
     @pytest.mark.parametrize("name", ["go", "raise_"])
     def test_subclass_of_event(self, name):
         event = Priority(name, level=5)
-        chart = chart_with(event)
+        chart = statechart_with(event)
         assert chart._events[name] is event
         (transition,) = chart.a.transitions
         assert list(transition.events) == [event]
         assert isinstance(getattr(chart, name), Event) is (name == "go")
 
     async def test_list_of_events(self, sm_runner):
-        chart = chart_with(["go", "run"])
+        chart = statechart_with(["go", "run"])
         assert [event.id for event in chart.events] == ["go", "run"]
         sm = await sm_runner.start(chart)
         await sm_runner.send(sm, "run")
@@ -142,7 +142,7 @@ class TestEventObjectsInADefinition:
 
     def test_event_without_id_that_is_also_an_attribute(self):
         event = Event(name="N")
-        chart = chart_with(event, go=event)
+        chart = statechart_with(event, go=event)
         assert [(event.id, event.name) for event in chart.events] == [("go", "N")]
         (transition,) = chart.a.transitions
         assert [event.id for event in transition.events] == ["go"]
@@ -209,7 +209,7 @@ class TestEventReusedInAClassBody:
         "reuse", [lambda e: e, copy.copy, copy.deepcopy, lambda e: pickle.loads(pickle.dumps(e))]
     )
     def test_event_of_a_document(self, reuse):
-        document = chart_with("raise_")
+        document = statechart_with("raise_")
         assert not isinstance(document.raise_, Event)
         self.declare(reuse(document.events[0]))
         self.declare(reuse(document.a.transitions[0].events._items[0]))

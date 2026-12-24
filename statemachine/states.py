@@ -70,7 +70,7 @@ class States:
         for state in self:
             for nested in iterate_states([state]):
                 if nested.id == index:
-                    return state._on_same_chart(nested)
+                    return state._on_same_machine(nested)
         raise KeyError(index)
 
     def __iter__(self):

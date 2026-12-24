@@ -187,7 +187,7 @@ The `donedata` parameter can only be used on states marked as `final=True`:
 
 ### States with the same key
 
-The chart finds a state by its `value`, which defaults to the state's id. Two states with the
+The statechart finds a state by its `value`, which defaults to the state's id. Two states with the
 same value, at any depth, are rejected:
 
 ```py
@@ -212,7 +212,7 @@ Children of sibling compounds may share an id when each one has its own `value`.
 
 ### Transitions to an undeclared state
 
-The target of a transition must be a state declared in a chart:
+The target of a transition must be a state declared in a statechart:
 
 ```py
 >>> try:
@@ -232,8 +232,8 @@ The target of the transition leave from Home to Road is not a state of 'Bad'. As
 
 A class body keeps only the last value bound to a name. When a second binding takes the name
 of an event, its transitions would be left without an event and fire on their own as soon as
-the chart starts. When it takes the name of a state, its transitions would lead to a state the
-chart does not have. Both are rejected, in the chart's body and in nested bodies:
+the machine starts. When it takes the name of a state, its transitions would lead to a state the
+statechart does not have. Both are rejected, in the statechart's body and in nested bodies:
 
 ```py
 >>> try:
@@ -300,7 +300,7 @@ The method 'finish' of LoudJob is discarded because 'finish' is an event. To run
 ### `prepare_event` in more than one body
 
 Each nested body has {ref}`its own callback names <nested-callback-names>`, so two bodies may
-declare the same one. `prepare_event()` is the exception: it runs for every event of the chart,
+declare the same one. `prepare_event()` is the exception: it runs for every event of the statechart,
 whatever the active states are, so only one body can declare it:
 
 ```py
@@ -320,7 +320,7 @@ whatever the active states are, so only one body can declare it:
 ...                     return {"region": "battle"}
 ... except InvalidDefinition as e:
 ...     print(e)
-Callback 'prepare_event' is declared in more than one body: quest, battle. It runs for every event of the chart, so declare it only once.
+Callback 'prepare_event' is declared in more than one body: quest, battle. It runs for every event of the statechart, so declare it only once.
 
 ```
 

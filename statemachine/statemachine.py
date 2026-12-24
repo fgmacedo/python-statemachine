@@ -47,12 +47,12 @@ TModel = TypeVar("TModel")
 
 
 def _body_scopes(
-    machine: "StateChart", chart: Listener, others: "tuple[Listener, ...]"
+    machine: "StateChart", own: Listener, others: "tuple[Listener, ...]"
 ) -> "dict[int, Listeners]":
     """Map ``id(state)`` to the listeners for callbacks owned by that state.
 
     A name declared in a nested body hides the same name in the bodies around it and in the
-    chart. Empty when no body has names of its own.
+    machine. Empty when no body has names of its own.
     """
     bodies = {
         id(state): Listener.from_functions(state._scoped_callbacks, machine, str(id(state)))
@@ -66,10 +66,10 @@ def _body_scopes(
     by_identity = tuple(body.without(body.all_attrs) for body in bodies.values())
     chains: dict[int, tuple[Listener, ...]] = {}
     scopes: dict[int, Listeners] = {
-        id(None): Listeners.from_listeners((chart, *by_identity, *others))
+        id(None): Listeners.from_listeners((own, *by_identity, *others))
     }
     for state in iterate_states(type(machine).states):
-        chain = chains.get(id(state.parent), (chart,))
+        chain = chains.get(id(state.parent), (own,))
         body = bodies.get(id(state))
         if body:
             chain = (body, *(outer.without(body.all_attrs) for outer in chain))
@@ -373,14 +373,14 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
     def _register_callbacks(self, listeners: list[object]):
         self._listeners.update({id(listener): listener for listener in listeners})
-        chart = Listener.from_obj(self, skip_attrs=self._protected_attrs)
+        own = Listener.from_obj(self, skip_attrs=self._protected_attrs)
         others = (
             Listener.from_obj(self.model, skip_attrs={self.state_field}),
             *(Listener.from_obj(listener) for listener in listeners),
         )
         self._add_listener(
-            Listeners.from_listeners((chart, *others)),
-            scopes=_body_scopes(self, chart, others),
+            Listeners.from_listeners((own, *others)),
+            scopes=_body_scopes(self, own, others),
         )
 
         check_callbacks = self._callbacks.check

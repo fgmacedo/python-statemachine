@@ -1,4 +1,4 @@
-"""Every way of creating a chart class gives the class that ``type`` would."""
+"""Every way of creating a statechart class gives the class that ``type`` would."""
 
 import pickle
 import types

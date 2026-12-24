@@ -224,7 +224,7 @@ class State:
     """Whether the id came as data instead of being written in a class body."""
 
     _is_registered = False
-    """Whether some chart has the state."""
+    """Whether some statechart has the state."""
 
     def __init__(
         self,
@@ -252,11 +252,11 @@ class State:
         self.is_active = False
         self._id: str = ""
         self._callbacks: dict[str, Any] = _callbacks or {}
-        """Callables declared in the state's body, until the chart class takes them."""
+        """Callables declared in the state's body, until the statechart class takes them."""
         self._scoped_callbacks: dict[str, Any] = {}
         """Callables of the state's body that only the states inside it find by name."""
         self._unchecked_body: ClassBody | None = None
-        """Class body of the state, until the chart that has the state checks its names."""
+        """Class body of the state, until the statechart that has the state checks its names."""
         self.parent: "State | None" = None
         self.transitions = TransitionList()
         self._specs = CallbackSpecList()
@@ -380,11 +380,11 @@ class State:
         return state in self.ancestors()
 
     def _keeps_callback(self, name: str) -> bool:
-        """Whether the state's body, or one around it, has ``name`` out of the chart's reach."""
+        """Whether the state's body, or one around it, has ``name`` out of the class's reach."""
         return any(name in state._scoped_callbacks for state in (self, *self.ancestors()))
 
-    def _on_same_chart(self, state: "State") -> "State":
-        """Return ``state`` as seen from where this one lives: a chart class or a machine."""
+    def _on_same_machine(self, state: "State") -> "State":
+        """Return ``state`` as seen from where this one lives: a statechart class or a machine."""
         return state
 
 
@@ -411,11 +411,11 @@ class InstanceState(State):
     def __getattr__(self, name: str):
         value = getattr(self._state, name)
         if isinstance(value, State):
-            value = self._on_same_chart(value)
+            value = self._on_same_machine(value)
         self.__dict__[name] = value
         return value
 
-    def _on_same_chart(self, state: State) -> State:
+    def _on_same_machine(self, state: State) -> State:
         return self._instance_states.get(state.value, state)
 
     def __eq__(self, other):

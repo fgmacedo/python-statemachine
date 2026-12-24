@@ -65,7 +65,7 @@ def _defined_by_the_library(owner):
     }
 
 
-def chart_with_state(name, base=StateChart):
+def statechart_with_state(name, base=StateChart):
     with pytest.warns(NameClashWarning) as caught:
         chart = type(base)(
             "Order",
@@ -81,7 +81,7 @@ def chart_with_state(name, base=StateChart):
     return chart, [str(w.message) for w in caught if w.category is NameClashWarning]
 
 
-def chart_with_event(name, base=StateChart, **attrs):
+def statechart_with_event(name, base=StateChart, **attrs):
     aa, zz = State(initial=True), State(final=True)
     with pytest.warns(NameClashWarning) as caught:
         chart = type(base)("Order", (base,), {"aa": aa, "zz": zz, name: aa.to(zz), **attrs})
@@ -116,7 +116,7 @@ async def resolved(value):
 
 
 def read_from(sm, name):
-    """Read a library attribute that the chart may have replaced, as its user has to do."""
+    """Read a library attribute that the statechart may have replaced, as its user has to do."""
     value = getattr_static(StateChart, name)
     return value.fget(sm) if isinstance(value, property) else value.__get__(sm)
 
@@ -222,7 +222,7 @@ def test_class_only_names_are_not_on_an_instance():
 class TestStates:
     @pytest.mark.parametrize("name", sorted(AVAILABLE_BY_ID - REPLACEABLE_BY_STATE))
     async def test_without_shortcut_works_by_id(self, name, sm_runner):
-        chart, messages = chart_with_state(name)
+        chart, messages = statechart_with_state(name)
         sm = await sm_runner.start(chart)
         await sm_runner.send(sm, "go")
 
@@ -235,7 +235,7 @@ class TestStates:
 
     @pytest.mark.parametrize("name", sorted(REPLACEABLE_BY_STATE))
     def test_replaceable_keeps_its_shortcut(self, name):
-        chart, messages = chart_with_state(name)
+        chart, messages = statechart_with_state(name)
         sm = chart()
         StateChart.send(sm, "go")
 
@@ -247,18 +247,18 @@ class TestStates:
     @pytest.mark.parametrize("base", [StateChart, StateMachine])
     @pytest.mark.parametrize("name", sorted(REPLACEABLE_BY_STATE))
     async def test_replaceable_works(self, sm_runner, name, base):
-        chart, _ = chart_with_state(name, base=base)
+        chart, _ = statechart_with_state(name, base=base)
         await assert_works(sm_runner, chart, [("go", name), ("finish", "zz")])
 
     def test_replaced_attribute_message(self):
-        _, messages = chart_with_state("name")
+        _, messages = statechart_with_state("name")
         assert messages == [
             "State 'name' of Order replaces the library attribute 'name'. "
             "Rename it if you need the attribute."
         ]
 
     def test_replaced_setting_is_read_as_enabled(self):
-        chart, _ = chart_with_state("allow_event_without_transition", base=StateMachine)
+        chart, _ = statechart_with_state("allow_event_without_transition", base=StateMachine)
         assert chart().send("unknown") is None
 
     def test_nested(self):
@@ -298,7 +298,7 @@ class TestStates:
         assert sm.configuration_values == {"configuration"}
 
     def test_assigning_over_a_replaced_name_is_an_error(self):
-        chart, _ = chart_with_state("cancel_event")
+        chart, _ = statechart_with_state("cancel_event")
         with pytest.raises(StateMachineError, match="State overriding is not allowed"):
             chart().cancel_event = 1
 
@@ -310,7 +310,7 @@ class TestStates:
             Order().first = 1
 
     def test_assigning_to_an_unbound_name_reaches_the_library(self):
-        chart, _ = chart_with_state("model")
+        chart, _ = statechart_with_state("model")
         sm = chart()
         sm.model = model = object()
         assert sm.model is model
@@ -335,7 +335,7 @@ with warnings.catch_warnings():
 class TestEvents:
     @pytest.mark.parametrize("name", sorted(AVAILABLE_BY_ID - REPLACEABLE_BY_EVENT))
     async def test_without_shortcut_works_by_id(self, name, sm_runner):
-        chart, messages = chart_with_event(name)
+        chart, messages = statechart_with_event(name)
 
         sm = await sm_runner.start(chart)
         await sm_runner.send(sm, name)
@@ -349,7 +349,7 @@ class TestEvents:
 
     @pytest.mark.parametrize("name", sorted(REPLACEABLE_BY_EVENT))
     def test_replaceable_keeps_its_shortcut(self, name):
-        chart, messages = chart_with_event(name)
+        chart, messages = statechart_with_event(name)
         sm = chart()
         getattr(sm, name)()
 
@@ -360,11 +360,11 @@ class TestEvents:
     @pytest.mark.parametrize("base", [StateChart, StateMachine])
     @pytest.mark.parametrize("name", sorted(REPLACEABLE_BY_EVENT))
     async def test_replaceable_works(self, sm_runner, name, base):
-        chart, _ = chart_with_event(name, base=base)
+        chart, _ = statechart_with_event(name, base=base)
         await assert_works(sm_runner, chart, [(name, "zz")])
 
     def test_replaced_attribute_message(self):
-        _, messages = chart_with_event("send")
+        _, messages = statechart_with_event("send")
         assert messages == [
             "Event 'send' of Order replaces the library attribute 'send'. "
             "Rename it if you need the attribute."
@@ -421,7 +421,7 @@ class TestEvents:
         class Base(StateChart):
             listeners = [Recorder]
 
-        chart, _ = chart_with_event("listeners", base=Base)
+        chart, _ = statechart_with_event("listeners", base=Base)
         (listener,) = chart().active_listeners
         assert isinstance(listener, Recorder)
 
@@ -852,7 +852,7 @@ class TestInheritance:
             sm.send("configuration")
             assert sm.configuration_values == {"zz"}
 
-    def test_subclass_of_a_document_chart_gets_no_shortcut(self):
+    def test_subclass_of_a_document_statechart_gets_no_shortcut(self):
         document = create_machine_class_from_definition(
             "Document",
             states={"a": {"initial": True, "on": {"name": [{"target": "id"}]}}, "id": {}},
@@ -871,7 +871,7 @@ class TestInheritance:
         ("name", "outcome"),
         [("name", "replaces the library"), ("model", "gets no 'model' shortcut")],
     )
-    def test_transition_of_the_body_names_an_event_of_a_document_chart(self, name, outcome):
+    def test_transition_of_the_body_names_an_event_of_a_document_statechart(self, name, outcome):
         document = create_machine_class_from_definition(
             "Document",
             states={"a": {"initial": True, "on": {name: [{"target": "b"}]}}, "b": {}},
@@ -898,7 +898,7 @@ class TestInheritance:
         assert isinstance(chart().name, Event)
 
     @pytest.mark.parametrize("name", ["raise_", "send", "is_terminated", "name"])
-    def test_body_redeclares_an_event_of_a_document_chart(self, name):
+    def test_body_redeclares_an_event_of_a_document_statechart(self, name):
         document = create_machine_class_from_definition(
             "Document",
             states={"a": {"initial": True, "on": {name: [{"target": "b"}]}}, "b": {}},

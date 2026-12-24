@@ -58,7 +58,7 @@ True
 
 ```
 
-The value identifies the state, so it must be unique in the chart, at any depth. It defaults to
+The value identifies the state, so it must be unique in the statechart, at any depth. It defaults to
 the state's id, which is the name of the attribute. See {ref}`repeated-state-keys`.
 
 
@@ -254,12 +254,12 @@ of the transition that led to the history state run exactly once.
 
 ```
 
-A history state can also be declared at the top level of the chart. The chart itself is never
-exited, so it records nothing there: a transition to it always takes its default transition,
-which it must declare. Without one, the chart is rejected because the history state has no
+A history state can also be declared at the top level of the statechart. The statechart itself is
+never exited, so it records nothing there: a transition to it always takes its default transition,
+which it must declare. Without one, the statechart is rejected because the history state has no
 outgoing transition. Setting `validate_trap_states = False` accepts it, along with
-`validate_final_reachability = False` if the chart has a final state; a transition to the
-history state then enters the chart's initial state. A history state is never picked as the
+`validate_final_reachability = False` if the statechart has a final state; a transition to the
+history state then enters the statechart's initial state. A history state is never picked as the
 initial state, even when it is declared first.
 
 

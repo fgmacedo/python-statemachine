@@ -45,7 +45,7 @@ class TestConventionIgnoresData:
 
         assert await sm_runner.send(sm, "hold") is None
 
-    async def test_on_the_chart(self, sm_runner):
+    async def test_on_the_statechart(self, sm_runner):
         class DataDesk(Desk):
             on_hold = False
             prepare_event = {"ignored": True}

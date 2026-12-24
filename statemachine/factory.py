@@ -37,13 +37,11 @@ def _same_callable(func: Any, other: Any) -> bool:
     return type(func) is type(other) and func == other
 
 
-def _is_chart_root(value: Any) -> bool:
+def _is_root_state(value: Any) -> bool:
     return isinstance(value, State) and isinstance(value.value, StateMachineMetaclass)
 
 
-def _warn_state_names(
-    chart: "StateMachineMetaclass", declarations: "Iterable[Declaration]"
-) -> None:
+def _warn_state_names(cls: "StateMachineMetaclass", declarations: "Iterable[Declaration]") -> None:
     for state in iterate_states(s for d in declarations for s in d.states.values()):
         name, compound = state.id, state.parent
         if state._id_is_data or not name:
@@ -51,100 +49,98 @@ def _warn_state_names(
         hides_attribute = compound and getattr(compound, name, state) is not state
         if not hides_attribute and name not in LIBRARY_NAMES:
             continue
-        subject = _("State {!r} of {}").format(name, chart.__name__)
+        subject = _("State {!r} of {}").format(name, cls.__name__)
         hint = _("Use sm.states[{!r}].").format(name)
         if compound and hides_attribute:
             attribute = _("an attribute of every state")
             warn_clash(kept_message(subject, name, hint, repr(compound.id), attribute))
         if name in LIBRARY_NAMES:
-            on_instances = name in chart._state_shortcuts and name not in chart._events
-            if on_instances or getattr_static(chart, name, None) is state:
+            on_instances = name in cls._state_shortcuts and name not in cls._events
+            if on_instances or getattr_static(cls, name, None) is state:
                 warn_clash(replaced_message(subject, name))
             else:
-                warn_clash(kept_message(subject, name, hint, chart.__name__))
+                warn_clash(kept_message(subject, name, hint, cls.__name__))
 
 
-def _warn_event_names(chart: "StateMachineMetaclass", body: ClassBody) -> None:
-    if LIBRARY_NAMES.isdisjoint((*chart._events, *body)):
+def _warn_event_names(cls: "StateMachineMetaclass", body: ClassBody) -> None:
+    if LIBRARY_NAMES.isdisjoint((*cls._events, *body)):
         return
-    send_is_an_event = isinstance(getattr_static(chart, "send", None), Event)
+    send_is_an_event = isinstance(getattr_static(cls, "send", None), Event)
     for name, event_id in body.event_names().items():
-        subject = _("Event {!r} of {}").format(name, chart.__name__)
-        if isinstance(getattr_static(chart, name, None), Event):
+        subject = _("Event {!r} of {}").format(name, cls.__name__)
+        if isinstance(getattr_static(cls, name, None), Event):
             warn_clash(replaced_message(subject, name))
         else:
             hint = _("Use sm.send({!r}).").format(event_id)
             if send_is_an_event:
                 hint = _("Rename the event 'send' to reach it by id.")
-            warn_clash(kept_message(subject, name, hint, chart.__name__))
+            warn_clash(kept_message(subject, name, hint, cls.__name__))
 
 
 def _warn_discarded_attributes(
-    chart: "StateMachineMetaclass", declarations: "Sequence[Declaration]"
+    cls: "StateMachineMetaclass", declarations: "Sequence[Declaration]"
 ) -> None:
     for declared in declarations:
         name = declared.name
         if declared.states or declared.events:
             continue
-        if name in chart._events:
-            if callable(declared.value) and vars(chart)[name] is not declared.value:
+        if name in cls._events:
+            if callable(declared.value) and vars(cls)[name] is not declared.value:
                 warn_clash(
                     _(
-                        "The method {name!r} of {chart} is discarded because {name!r} is an "
+                        "The method {name!r} of {cls} is discarded because {name!r} is an "
                         "event. To run it when the event fires, name it on_{name}."
-                    ).format(name=name, chart=chart.__name__),
+                    ).format(name=name, cls=cls.__name__),
                 )
         elif name in ("name", "id"):
             warn_clash(
                 _(
-                    "The attribute {key!r} in the body of {chart} has no effect: the library sets "
+                    "The attribute {key!r} in the body of {cls} has no effect: the library sets "
                     "it from the class name. Rename it."
-                ).format(key=name, chart=chart.__name__),
+                ).format(key=name, cls=cls.__name__),
             )
 
 
-def _hides_attribute(chart: "StateMachineMetaclass", name: str) -> bool:
+def _hides_attribute(cls: "StateMachineMetaclass", name: str) -> bool:
     """Whether a state set as ``name`` on the class would hide anything but a step."""
     is_step = name in vars(StateMachineMetaclass) and name not in LIBRARY_NAMES
     if is_step:
-        return any(name in vars(base) for base in chart.__mro__)
-    return hasattr(chart, name)
+        return any(name in vars(base) for base in cls.__mro__)
+    return hasattr(cls, name)
 
 
 def _check_reserved_name(
-    chart: "StateMachineMetaclass", declarations: "Sequence[Declaration]", reserved: str
+    cls: "StateMachineMetaclass", declarations: "Sequence[Declaration]", reserved: str
 ) -> None:
     names = {d.name for d in declarations}
-    if reserved in names.union(chart._events, (s.id for s in iterate_states(chart.states))):
+    if reserved in names.union(cls._events, (s.id for s in iterate_states(cls.states))):
         raise InvalidDefinition(
-            _("The name '{}' is reserved. Rename it in '{}'.").format(reserved, chart.__name__)
+            _("The name '{}' is reserved. Rename it in '{}'.").format(reserved, cls.__name__)
         )
 
 
-def _check_rebound_names(chart: "StateMachineMetaclass", body: ClassBody) -> None:
-    for state in iterate_states(chart.states):
+def _check_rebound_names(cls: "StateMachineMetaclass", body: ClassBody) -> None:
+    for state in iterate_states(cls.states):
         if state._unchecked_body:
             check_rebound_names(state._unchecked_body)
             state._unchecked_body = None
     check_rebound_names(body)
 
 
-def _check_state_keys(
-    chart: "StateMachineMetaclass", declarations: "Sequence[Declaration]"
-) -> None:
-    """Reject two states with one key, and transitions to states that no chart registered."""
+def _check_state_keys(cls: "StateMachineMetaclass", declarations: "Sequence[Declaration]") -> None:
+    """Reject two states with one key, and transitions to states that no statechart registered."""
 
     def place(state: State) -> str:
-        return state.parent.id if state.parent else chart.__name__
+        return state.parent.id if state.parent else cls.__name__
 
-    # A subclass may declare again a state it inherits, which leaves `chart.states`.
+    # A subclass may declare again a state it inherits, which leaves `cls.states`.
     own_states = (
         state
         for declared in declarations
         for state in declared.states.values()
         if not state.parent
     )
-    top_level = {id(state): state for state in (*chart.states, *own_states)}
+    top_level = {id(state): state for state in (*cls.states, *own_states)}
     by_value: dict[Any, State] = {}
     histories: dict[str, State] = {}
     for state in iterate_states(top_level.values()):
@@ -182,13 +178,13 @@ def _check_state_keys(
                 _(
                     "The target of the {} is not a state of '{}'. "
                     "Assign it to a name in the class body."
-                ).format(transition, chart.__name__)
+                ).format(transition, cls.__name__)
             )
 
 
-def _guards_that_are_events(chart: "StateMachineMetaclass") -> set[str]:
+def _guards_that_are_events(cls: "StateMachineMetaclass") -> set[str]:
     names: set[str] = set()
-    for state in iterate_states(chart.states):
+    for state in iterate_states(cls.states):
         body = state.parent
         for transition in state.transitions:
             for spec in transition._specs:
@@ -198,29 +194,29 @@ def _guards_that_are_events(chart: "StateMachineMetaclass") -> set[str]:
                         for name in names_in_boolean_expr(spec.attr_name)
                         if not (body and body._keeps_callback(name))
                     )
-    return {name for name in names if isinstance(getattr(chart, name, None), Event)}
+    return {name for name in names if isinstance(getattr(cls, name, None), Event)}
 
 
-def _warn_guards_that_are_events(chart: "StateMachineMetaclass", bases: tuple[type]) -> None:
+def _warn_guards_that_are_events(cls: "StateMachineMetaclass", bases: tuple[type]) -> None:
     inherited: set[str] = set()
     for base in bases:
         if isinstance(base, StateMachineMetaclass):
             inherited |= _guards_that_are_events(base)
-    for name in sorted(_guards_that_are_events(chart) - inherited):
+    for name in sorted(_guards_that_are_events(cls) - inherited):
         warn_clash(
             _(
-                "The guard {name!r} of {chart} is also an event: evaluating the guard may send "
+                "The guard {name!r} of {cls} is also an event: evaluating the guard may send "
                 "the event. Rename one of them."
-            ).format(name=name, chart=chart.__name__),
+            ).format(name=name, cls=cls.__name__),
         )
 
 
-def chart_root(chart: "StateMachineMetaclass") -> State:
-    """The compound state whose body is the chart's class body.
+def root_state(cls: "StateMachineMetaclass") -> State:
+    """The compound state whose body is the class body of the statechart.
 
     Its id is reserved, so it never equals a user state, and it is not part of the configuration.
     """
-    return chart.__statechart__
+    return cls.__statechart__
 
 
 class StateMachineMetaclass(type):
@@ -268,7 +264,7 @@ class StateMachineMetaclass(type):
         attrs: dict[str, Any],
     ) -> None:
         super().__init__(name, bases, attrs)
-        if _is_chart_root(attrs.get("__statechart__")):
+        if _is_root_state(attrs.get("__statechart__")):
             # `dataclass(slots=True)`, for one, builds the class again from its `__dict__`.
             attrs = {
                 key: value
@@ -431,7 +427,7 @@ class StateMachineMetaclass(type):
                 parent.to(state, initial=True)  # pragma: no cover
 
     def _unpack_builders_callbacks(cls, attrs: dict[str, Any]):
-        """Bind on the chart each callback name that a single nested body declares.
+        """Bind on the class each callback name that a single nested body declares.
 
         A name that is already taken stays in the bodies that declare it, where only the
         states inside find it.
@@ -460,7 +456,7 @@ class StateMachineMetaclass(type):
                 raise InvalidDefinition(
                     _(
                         "Callback 'prepare_event' is declared in more than one body: {}. "
-                        "It runs for every event of the chart, so declare it only once."
+                        "It runs for every event of the statechart, so declare it only once."
                     ).format(", ".join(bodies))
                 )
             for state, func in owners:

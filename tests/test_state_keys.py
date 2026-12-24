@@ -217,7 +217,7 @@ class TestUnregisteredTarget:
 
         assert "back" in [event.id for event in Trip.events]
 
-    async def test_compound_shared_by_two_charts(self, sm_runner):
+    async def test_compound_shared_by_two_statecharts(self, sm_runner):
         class P(State.Compound):
             idle = State(initial=True)
 
@@ -239,7 +239,7 @@ class TestUnregisteredTarget:
         await sm_runner.send(sm, "leave")
         assert sm.configuration_values == {"q"}
 
-    async def test_target_with_the_value_of_a_state_of_the_chart(self, sm_runner):
+    async def test_target_with_the_value_of_a_state_of_the_statechart(self, sm_runner):
         class C(StateChart):
             a = State(initial=True)
             z = State(final=True)
@@ -250,7 +250,7 @@ class TestUnregisteredTarget:
         await sm_runner.send(sm, "again")
         assert set(sm.configuration_values) == {"z"}
 
-    def test_history_state_of_another_chart(self):
+    def test_history_state_of_another_statechart(self):
         class P(State.Compound):
             idle = State(initial=True)
 
@@ -271,7 +271,7 @@ class TestUnregisteredTarget:
 
         assert [state.id for state in C.states] == ["p", "r"]
 
-    def test_shared_compound_does_not_hide_a_target_that_no_chart_has(self):
+    def test_shared_compound_does_not_hide_a_target_that_no_statechart_has(self):
         class P(State.Compound):
             idle = State(initial=True)
 

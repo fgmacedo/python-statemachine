@@ -16,7 +16,7 @@ says who owns which name, and what happens when two of them meet.
 In short:
 
 1. Every state and event is found by id, whatever its name is.
-2. A state or event may be named like a library attribute. The chart works, and the class
+2. A state or event may be named like a library attribute. The statechart works, and the class
    definition warns.
 3. The library calls the callbacks described in [](actions.md), and the names you pass
    yourself, as in `cond="is_ready"`.
@@ -91,7 +91,7 @@ An event named `send` is the one case without a spelling by id: `sm.send(...)` t
 event, so rename it to send any other event by id.
 
 The name `__statechart__` is reserved: a state or event at any level, or an attribute of the
-chart, with this name raises `InvalidDefinition`.
+statechart, with this name raises `InvalidDefinition`.
 
 Ids that arrive as data never warn and never replace a library attribute. This covers SCXML,
 JSON and YAML documents, `create_machine_class_from_definition()` and `States.from_enum()`.
@@ -135,12 +135,12 @@ Any other name is free, private ones included:
 
 A method with the name of a `StateChart` attribute overrides it, as in any Python class.
 
-A method declared in a nested body is shared with the whole chart, unless another body, a state,
-an event or the library has the name. A helper named `send` is then found by name only from the
-states of its body, and `sm.send()` still sends events. See {ref}`nested-callback-names`.
+A method declared in a nested body is shared with the whole statechart, unless another body, a
+state, an event or the library has the name. A helper named `send` is then found by name only from
+the states of its body, and `sm.send()` still sends events. See {ref}`nested-callback-names`.
 
-A nested `__str__`, or another special method that `StateChart` has, does not change the chart, and
-emits the warning. Declare it in the chart's class body.
+A nested `__str__`, or another special method that `StateChart` has, does not change the statechart,
+and emits the warning. Declare it in the statechart's class body.
 
 
 ## Other clashes that warn
@@ -175,7 +175,7 @@ The guard 'ready' of Shipping is also an event: evaluating the guard may send th
 ```
 
 A name used twice in one class body can also be an error. When the second use would leave the
-chart wrong, as in `go = a.to(b)` followed by `def go(self)`, the class raises
+statechart wrong, as in `go = a.to(b)` followed by `def go(self)`, the class raises
 `InvalidDefinition`. See {ref}`rebound-names`, and {ref}`repeated-state-keys` for two states
 with one id.
 
@@ -184,7 +184,7 @@ with one id.
 
 ## Silence the warning, or make it an error
 
-`NameClashWarning` is a `UserWarning`, so the standard filters apply. For one chart, wrap its
+`NameClashWarning` is a `UserWarning`, so the standard filters apply. For one statechart, wrap its
 class statement:
 
 ```py
@@ -197,7 +197,7 @@ class statement:
 
 ```
 
-For the whole program, filter the category once, before the charts are imported. Use `"ignore"`
+For the whole program, filter the category once, before the statecharts are imported. Use `"ignore"`
 to silence it, or `"error"` to reject every clash:
 
 ```py
@@ -214,7 +214,7 @@ State 'model' of Quote has the name of a library attribute, so Quote gets no 'mo
 
 ```
 
-The warning is reported at the class statement, so the `module` argument of
-`filterwarnings()` limits the filter to the charts of one module. The exception is a chart whose
-metaclass overrides `__init__` or a step of the class creation: the warning is then reported at
-the line of the metaclass that calls the library, as in `super().__init__(...)`.
+The warning is reported at the class statement, so the `module` argument of `filterwarnings()`
+limits the filter to the statecharts of one module. The exception is a statechart whose metaclass
+overrides `__init__` or a step of the class creation: the warning is then reported at the line of
+the metaclass that calls the library, as in `super().__init__(...)`.

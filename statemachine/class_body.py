@@ -1,4 +1,4 @@
-"""Reading of class bodies, the same for a chart and for a compound state."""
+"""Reading of class bodies, the same for a statechart and for a compound state."""
 
 from collections.abc import Iterable
 from collections.abc import Iterator
@@ -34,7 +34,7 @@ def _library_events(
 ) -> "Iterator[tuple[Transition, Event]]":
     """Pair each event that has a library name with each of the ``transitions`` it triggers.
 
-    The transitions of a history state are left out: they declare no event of the chart.
+    The transitions of a history state are left out: they declare no event of the statechart.
     """
     return (
         (transition, event)
@@ -219,7 +219,7 @@ def _needs_event(transition: Transition) -> bool:
 def check_rebound_names(body: ClassBody) -> None:
     """Reject a state or event replaced in its class body while its transitions still need it.
 
-    Must run when the whole chart is read: a replaced value may have another name in this body
+    Must run when the whole statechart is read: a replaced value may have another name in this body
     or in an outer one.
     """
     if not body.replaced:

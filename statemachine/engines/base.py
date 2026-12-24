@@ -19,7 +19,7 @@ from ..event_data import EventData
 from ..event_data import TriggerData
 from ..exceptions import InvalidDefinition
 from ..exceptions import TransitionNotAllowed
-from ..factory import chart_root
+from ..factory import root_state
 from ..invoke import InvokeManager
 from ..orderedset import OrderedSet
 from ..state import HistoryState
@@ -148,7 +148,7 @@ class BaseEngine:
         self.external_queue = EventQueue()
         self.internal_queue = EventQueue()
         self._sentinel = object()
-        self._root = chart_root(type(sm))
+        self._root = root_state(type(sm))
         self.running = True
         self._processing = Lock()
         self._cache: dict = {}  # Cache for _get_args_kwargs results

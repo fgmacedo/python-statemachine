@@ -271,7 +271,7 @@ class TestHistoryDefaultEntry:
 @pytest.mark.parametrize("base", [StateChart, StateMachine])
 @pytest.mark.parametrize("kind", ["shallow", "deep"])
 class TestTopLevelHistory:
-    """The chart is never exited, so a history of its own always stands for its default."""
+    """The statechart is never exited, so a history of its own always stands for its default."""
 
     async def test_without_default_enters_the_initial_state(self, sm_runner, base, kind):
         class Road(base):
@@ -399,7 +399,7 @@ class TestTopLevelHistory:
             await sm_runner.send(sm, "leave")
 
 
-def test_chart_with_only_a_history_state_has_no_initial_state():
+def test_statechart_with_only_a_history_state_has_no_initial_state():
     with pytest.raises(InvalidDefinition, match="one and only one initial state"):
 
         class Road(StateChart):

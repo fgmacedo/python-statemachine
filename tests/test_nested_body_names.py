@@ -16,7 +16,7 @@ pytestmark = pytest.mark.timeout(5)
 
 
 class War(StateChart):
-    """The same names in two regions and in the chart, each reached a different way."""
+    """The same names in two regions and in the statechart, each reached a different way."""
 
     class war(State.Parallel):
         class quest(State.Compound):
@@ -87,7 +87,7 @@ class TestEachBodyHasItsOwnNames:
         await sm_runner.send(sm, "force")
         assert sm.calls == ["battle", "battle enters won"]
 
-    async def test_transition_of_the_chart_finds_the_name_of_the_chart(self, sm_runner):
+    async def test_transition_of_the_statechart_finds_the_name_of_the_statechart(self, sm_runner):
         sm = await sm_runner.start(War)
         sm.calls.clear()
         await sm_runner.send(sm, "treaty")
@@ -180,7 +180,7 @@ class TestEachBodyHasItsOwnNames:
         await sm_runner.send(sm, "go")
         assert calls == ["body", "model", "init", "late"]
 
-    async def test_function_named_as_a_method_of_the_chart(self, sm_runner):
+    async def test_function_named_as_a_method_of_the_statechart(self, sm_runner):
         class Journey(StateChart):
             class shire(State.Compound):
                 bag_end = State(initial=True)
@@ -224,7 +224,7 @@ class TestEachBodyHasItsOwnNames:
         assert await sm_runner.send(sm, "go") == "Journey"
 
     @pytest.mark.parametrize("name", ["kick", "limit"])
-    async def test_name_of_an_event_or_plain_value_of_the_chart(self, sm_runner, name):
+    async def test_name_of_an_event_or_plain_value_of_the_statechart(self, sm_runner, name):
         class Gate(StateChart):
             class gate(State.Compound):
                 closed = State(initial=True)
@@ -325,7 +325,7 @@ class TestLibraryNames:
         assert await sm_runner.send(sm, "go") == "body"
 
     @pytest.mark.parametrize("nested", [True, False])
-    async def test_name_of_another_state_of_the_chart(self, sm_runner, nested):
+    async def test_name_of_another_state_of_the_statechart(self, sm_runner, nested):
         class Alarms(StateChart):
             class night(State.Compound):
                 if nested:
@@ -353,7 +353,7 @@ class TestLibraryNames:
 
 
 class TestNameOfASingleBody:
-    """Declared in one body only, a name belongs to the whole chart, as in earlier versions."""
+    """Declared in one body only, a name belongs to the whole statechart, as before."""
 
     @pytest.fixture()
     def Journey(self):
@@ -374,7 +374,7 @@ class TestNameOfASingleBody:
 
         return Journey
 
-    async def test_visible_to_the_whole_chart(self, sm_runner, Journey):
+    async def test_visible_to_the_whole_statechart(self, sm_runner, Journey):
         sm = await sm_runner.start(Journey)
         assert sm.pack() == "shire"
         assert await sm_runner.send(sm, "leave") == "shire"
@@ -465,7 +465,7 @@ class TestInheritance:
 class TestPrepareEvent:
     MESSAGE = (
         "Callback 'prepare_event' is declared in more than one body: {}. "
-        "It runs for every event of the chart, so declare it only once."
+        "It runs for every event of the statechart, so declare it only once."
     )
 
     def test_in_two_nested_bodies(self):
@@ -486,7 +486,7 @@ class TestPrepareEvent:
 
         assert str(exc_info.value) == self.MESSAGE.format("left, right")
 
-    def test_in_a_nested_body_and_the_chart(self):
+    def test_in_a_nested_body_and_the_statechart(self):
         with pytest.raises(InvalidDefinition) as exc_info:
 
             class Journey(StateChart):

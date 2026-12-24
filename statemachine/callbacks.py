@@ -176,7 +176,7 @@ class CallbackSpecList:
         ``self`` not defined.
 
         The implemented solution is to resolve the collision giving the func a reference method.
-        To update It's callback when the name is resolved while the chart class is created.
+        To update It's callback when the name is resolved while the statechart class is created.
         If the ``func`` is bounded It will be used directly, if not, it's ref will be replaced
         by the given attr name, and the dynamic name is resolved when the machine is created.
 

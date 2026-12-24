@@ -298,7 +298,7 @@ class TestReboundState:
 
         assert [state.id for state in Door.states] == ["open", "closed"]
 
-    def test_temporary_names_in_a_nested_body_for_objects_the_chart_names(self):
+    def test_temporary_names_in_a_nested_body_for_objects_the_statechart_names(self):
         road = State()
         leave = road.to(road)
 

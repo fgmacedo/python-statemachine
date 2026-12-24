@@ -1,4 +1,4 @@
-"""Names the library uses on a chart, and what a state or event may do to them."""
+"""Names the library uses on a statechart, and what a state or event may do to them."""
 
 import os
 import sys
@@ -112,16 +112,16 @@ def may_replace(name: str, item: "State | Event") -> bool:
     return name in (REPLACEABLE_BY_EVENT if isinstance(item, Event) else REPLACEABLE_BY_STATE)
 
 
-def has_shortcut(chart: "StateMachineMetaclass", name: str, item: "State | Event") -> bool:
-    """Whether a state or event of ``chart`` is also reachable as the attribute ``name``."""
+def has_shortcut(cls: "StateMachineMetaclass", name: str, item: "State | Event") -> bool:
+    """Whether a state or event of ``cls`` is also reachable as the attribute ``name``."""
     if name not in LIBRARY_NAMES:
         return True
     if not may_replace(name, item):
         return False
     if isinstance(item, Event):
-        return name not in chart._unbound_events
+        return name not in cls._unbound_events
     # The attribute of a state is set on the instance, where a property of the class hides it.
-    return not item._id_is_data and not isinstance(getattr_static(chart, name, None), property)
+    return not item._id_is_data and not isinstance(getattr_static(cls, name, None), property)
 
 
 def warn_clash(message: str) -> None:

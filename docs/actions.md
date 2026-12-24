@@ -615,11 +615,11 @@ transition without modifying the state machine class.
 A `State.Compound` or `State.Parallel` body can declare callbacks next to its states. Who sees
 them depends on how many bodies declare the name:
 
-- **A name declared in a single body is visible to the whole chart.** Any state or transition
+- **A name declared in a single body is visible to the whole statechart.** Any state or transition
   can use it, and other methods can call it as `self.name()`.
 - **When more than one body declares the name, each body sees its own.** The search starts at
   the body that declares the state, or the source state of the transition, and goes outwards, up
-  to the chart's class body: the nearest declaration wins. A compound or parallel state also
+  to the statechart's class body: the nearest declaration wins. A compound or parallel state also
   searches its own body first for its own actions, such as `on_enter_<state>()`.
 
 {ref}`Model <models>` and {ref}`listener <listeners>` callbacks run in addition, as always.
@@ -647,7 +647,7 @@ them depends on how many bodies declare the name:
 ...     treaty = war.to(peace, on="report")
 ...
 ...     def report(self):
-...         print("chart")
+...         print("statechart")
 
 >>> sm = War()
 >>> _ = sm.send("go")
@@ -655,12 +655,12 @@ quest
 battle
 
 >>> sm.send("treaty")
-chart
+statechart
 
 ```
 
 The same rule applies to the generic callbacks, so what they cover changes when a second body
-declares them. Here `on_enter_state()` is declared once and runs for every state of the chart,
+declares them. Here `on_enter_state()` is declared once and runs for every state of the statechart,
 including `peace`:
 
 ```py
@@ -719,15 +719,15 @@ feast: toast
 
 ```
 
-Attribute access does not follow the search: `self.report()` in `War` always calls the method of
-the chart's class body, and raises an `AttributeError` when only nested bodies declare the name.
+Attribute access does not follow the search: `self.report()` in `War` always calls the method of the
+statechart's class body, and raises an `AttributeError` when only nested bodies declare the name.
 Give a helper that you call through `self` a name of its own.
 
-In a subclass, a name that the base chart declares only once is replaced by a new declaration,
+In a subclass, a name that the base class declares only once is replaced by a new declaration,
 in the subclass's class body or in a nested body that it adds. This is how a method is
-overridden, and it applies to the states of the base chart too.
+overridden, and it applies to the states of the base class too.
 
-A nested body never replaces an attribute of `StateChart`, or a state or event of the chart. A
+A nested body never replaces an attribute of `StateChart`, or a state or event of the statechart. A
 helper named `send` in a nested body can be used by name in that body, and `sm.send()` still
 sends events. The class definition warns about a helper named like an attribute of `StateChart`,
 see {ref}`library-names`.
