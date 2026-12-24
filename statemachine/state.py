@@ -302,14 +302,12 @@ class State:
         return self._hash
 
     def _add_convention_callbacks(self):
-        self.enter.add("on_enter_state", priority=CallbackPriority.GENERIC, is_convention=True)
-        self.enter.add(f"on_enter_{self.id}", priority=CallbackPriority.NAMING, is_convention=True)
-        self.exit.add("on_exit_state", priority=CallbackPriority.GENERIC, is_convention=True)
-        self.exit.add(f"on_exit_{self.id}", priority=CallbackPriority.NAMING, is_convention=True)
-        self.invoke.add("on_invoke_state", priority=CallbackPriority.GENERIC, is_convention=True)
-        self.invoke.add(
-            f"on_invoke_{self.id}", priority=CallbackPriority.NAMING, is_convention=True
-        )
+        self.enter.add_convention("on_enter_state", CallbackPriority.GENERIC)
+        self.enter.add_convention(f"on_enter_{self.id}")
+        self.exit.add_convention("on_exit_state", CallbackPriority.GENERIC)
+        self.exit.add_convention(f"on_exit_{self.id}")
+        self.invoke.add_convention("on_invoke_state", CallbackPriority.GENERIC)
+        self.invoke.add_convention(f"on_invoke_{self.id}")
 
     def _on_event_defined(self, event: str, transition: Transition, states: list["State"]):
         """Called by statemachine factory when an event is defined having a transition

@@ -125,6 +125,20 @@ class SpecListGrouper:
         self.list.add(callbacks, group=self.group, **kwargs)
         return self
 
+    def add_convention(
+        self,
+        name: str,
+        priority: CallbackPriority = CallbackPriority.NAMING,
+        cond: "Callable | None" = None,
+    ):
+        """Look for a method called ``name`` on the machine, the model and the listeners."""
+        # The states of a base class already have their conventions.
+        if name not in self.list.conventional_specs:
+            self.list._add(
+                CallbackSpec(name, self.group, is_convention=True, cond=cond, priority=priority),
+                self.group,
+            )
+
     def __call__(self, callback):
         return self.list._add_unbounded_callback(callback, group=self.group)
 

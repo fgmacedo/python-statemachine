@@ -126,39 +126,19 @@ class Transition:
         return f"transition {self.event!s} from {self.source!s} to {self.target!s}"
 
     def _add_convention_callbacks(self):
-        before = self.before.add
-        on = self.on.add
-        after = self.after.add
+        before = self.before.add_convention
+        on = self.on.add_convention
+        after = self.after.add_convention
 
-        before("before_transition", priority=CallbackPriority.GENERIC, is_convention=True)
-        on("on_transition", priority=CallbackPriority.GENERIC, is_convention=True)
+        before("before_transition", CallbackPriority.GENERIC)
+        on("on_transition", CallbackPriority.GENERIC)
 
         for event in self._events:
-            same_event_cond = event.is_same_event
-            before(
-                f"before_{event}",
-                priority=CallbackPriority.NAMING,
-                is_convention=True,
-                cond=same_event_cond,
-            )
-            on(
-                f"on_{event}",
-                priority=CallbackPriority.NAMING,
-                is_convention=True,
-                cond=same_event_cond,
-            )
-            after(
-                f"after_{event}",
-                priority=CallbackPriority.NAMING,
-                is_convention=True,
-                cond=same_event_cond,
-            )
+            before(f"before_{event}", cond=event.is_same_event)
+            on(f"on_{event}", cond=event.is_same_event)
+            after(f"after_{event}", cond=event.is_same_event)
 
-        after(
-            "after_transition",
-            priority=CallbackPriority.AFTER,
-            is_convention=True,
-        )
+        after("after_transition", CallbackPriority.AFTER)
 
     def match(self, event: str):
         return self._events.match(event)
