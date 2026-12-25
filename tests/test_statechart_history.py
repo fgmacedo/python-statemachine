@@ -124,6 +124,7 @@ def _build_traced_machine(kind, with_default=False):
             other = State()
             h = HistoryState(type=kind)
             sideways = nested.to(other)
+            recall = other.to(h)
             if with_default:
                 h.to(other, on="default_effect")
 
@@ -156,6 +157,23 @@ def _build_traced_machine(kind, with_default=False):
 @pytest.mark.timeout(5)
 @pytest.mark.parametrize("kind", ["shallow", "deep"])
 class TestHistoryDefaultEntry:
+    async def test_child_to_empty_history_reenters_exited_parent(self, sm_runner, kind):
+        sm = await sm_runner.start(_build_traced_machine(kind))
+        await sm_runner.send(sm, "enter")
+        await sm_runner.send(sm, "sideways")
+        sm.trace.clear()
+
+        await sm_runner.send(sm, "recall")
+
+        assert sm.trace == ["exit:other", "exit:region", "enter:region", "enter:other"]
+        assert set(sm.configuration_values) == {"region", "other"}
+
+        # History now points to the child, so this time the parent stays active.
+        sm.trace.clear()
+        await sm_runner.send(sm, "recall")
+        assert sm.trace == ["exit:other", "enter:other"]
+        assert set(sm.configuration_values) == {"region", "other"}
+
     async def test_no_stored_value_and_no_default_enters_parent_by_default(self, sm_runner, kind):
         sm = await sm_runner.start(_build_traced_machine(kind))
         sm.trace.clear()
