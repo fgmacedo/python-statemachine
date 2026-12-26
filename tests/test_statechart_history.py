@@ -111,6 +111,111 @@ class TestHistoryStates:
         assert "gollum" in sm.configuration_values
 
 
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize("kind", ["shallow", "deep"])
+@pytest.mark.parametrize(
+    ("clear_history", "expected_leaf"),
+    [(False, "completed"), (True, "ready")],
+    ids=["default", "clear-on-final"],
+)
+async def test_reenter_history_after_completion(sm_runner, kind, clear_history, expected_leaf):
+    class Review(StateChart):
+        if clear_history:
+            clear_history_on_final = True
+
+        class region(State.Compound):
+            draft = State(initial=True)
+            ready = State()
+            reviewing = State()
+            completed = State(final=True)
+            recall = HistoryState(type=kind)
+            recall.to(ready)
+
+            submit = draft.to(reviewing) | ready.to(reviewing)
+            finish = reviewing.to(completed)
+
+        outside = State()
+        leave = region.to(outside)
+        back = outside.to(region.recall)
+
+        def on_enter_completed(self):
+            self.history_at_completion = self.history_values.get("recall")
+
+    sm = await sm_runner.start(Review)
+    await sm_runner.send(sm, "submit")
+    await sm_runner.send(sm, "leave")
+    await sm_runner.send(sm, "back")
+    assert {"region", "reviewing"} == set(sm.configuration_values)
+    saved_history = sm.history_values["recall"]
+    assert [state.id for state in saved_history] == ["reviewing"]
+
+    await sm_runner.send(sm, "finish")
+    assert {"region", "completed"} == set(sm.configuration_values)
+    expected_history = None if clear_history else saved_history
+    assert sm.history_values.get("recall") == expected_history
+    assert sm.history_at_completion == expected_history
+
+    await sm_runner.send(sm, "leave")
+    await sm_runner.send(sm, "back")
+    assert {"region", expected_leaf} == set(sm.configuration_values)
+
+
+@pytest.mark.timeout(5)
+async def test_parallel_history_clears_only_when_its_owner_completes(sm_runner):
+    class Review(StateChart):
+        clear_history_on_final = True
+
+        class workflow(State.Compound):
+            class review(State.Parallel):
+                review_recall = HistoryState(type="deep")
+
+                class legal(State.Compound):
+                    checking = State(initial=True)
+                    legal_done = State(final=True)
+                    approve_legal = checking.to(legal_done)
+
+                class finance(State.Compound):
+                    draft = State(initial=True)
+                    submitted = State()
+                    finance_done = State(final=True)
+                    finance_recall = HistoryState(type="deep")
+                    finance_recall.to(draft)
+                    submit = draft.to(submitted)
+                    resume_finance = submitted.to(finance_recall)
+                    approve_finance = submitted.to(finance_done)
+
+        outside = State()
+        leave = workflow.to(outside)
+        back = outside.to(workflow.review.review_recall)
+
+    sm = await sm_runner.start(Review)
+    await sm_runner.send(sm, "submit")
+    await sm_runner.send(sm, "leave")
+    await sm_runner.send(sm, "back")
+    assert "submitted" in sm.configuration_values
+
+    await sm_runner.send(sm, "approve_legal")
+    assert [state.id for state in sm.history_values["finance_recall"]] == ["submitted"]
+    assert {state.id for state in sm.history_values["review_recall"]} == {
+        "legal",
+        "checking",
+        "finance",
+        "submitted",
+    }
+    await sm_runner.send(sm, "resume_finance")
+    assert {"legal_done", "submitted"} <= set(sm.configuration_values)
+
+    await sm_runner.send(sm, "approve_finance")
+    assert {"legal_done", "finance_done"} <= set(sm.configuration_values)
+    assert sm.history_values == {}
+
+    await sm_runner.send(sm, "leave")
+    await sm_runner.send(sm, "back")
+    assert {"workflow", "review", "legal", "checking", "finance", "draft"} == set(
+        sm.configuration_values
+    )
+
+
 def _build_traced_machine(kind, with_default=False):
     class Traced(StateChart):
         outside = State(initial=True)

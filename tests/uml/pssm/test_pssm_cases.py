@@ -149,6 +149,7 @@ def build_machine(case: dict, recorder: TraceRecorder):
     """
     cls = load(json.dumps(case), format="json", trusted=False, validate=True)
     cls.catch_errors_as_events = False
+    cls.clear_history_on_final = True
     original_send = cls.send
 
     def send(self, event, *args, **kwargs):

@@ -223,6 +223,10 @@ of the transition that led to the history state run exactly once.
 
 ```
 
+By default, history can restore a final state. Set `clear_history_on_final = True`
+on the statechart class to clear a region's history when it completes. The next
+transition to that history then follows its default, just as on the first visit.
+Leaving an unfinished region still records its history.
 
 ```{seealso}
 See {ref}`querying-configuration` for how to inspect which states are currently

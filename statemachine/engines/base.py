@@ -459,6 +459,8 @@ class BaseEngine:
         # Update history
         for info in ordered_states:
             state = info.state
+            if self.sm.clear_history_on_final and state.history and self.is_in_final_state(state):
+                continue
             for history in state.history:
                 if history.type.is_deep:
                     history_value = [s for s in self.sm.configuration if s.is_descendant(state)]
@@ -539,9 +541,15 @@ class BaseEngine:
         return ordered_states, states_for_default_entry, default_history_content, new_configuration
 
     def _add_state_to_configuration(self, target: State):
-        """Add a state to the configuration if not using atomic updates."""
+        """Enter a state and clear completed regions' history before entry callbacks."""
         if not self.sm.atomic_configuration_update:
             self.sm._config.add(target)
+
+        if target.final and self.sm.clear_history_on_final:
+            for region in target.ancestors():
+                if region.history and self.is_in_final_state(region):
+                    for history in region.history:
+                        self.sm.history_values.pop(history.id, None)
 
     def stop(self):
         """Stop this engine externally (e.g. when a parent cancels a child invocation)."""
