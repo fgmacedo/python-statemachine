@@ -1,4 +1,4 @@
-"""An instance whose ``__call__`` is ``async def`` is a coroutine function for the engines."""
+"""Callables that return a coroutine without being an ``async def`` function themselves."""
 
 import functools
 import inspect
@@ -47,6 +47,23 @@ async def async_function(user=None):
     """Never awaited."""
 
 
+def sync_function(user=None):
+    """Only its signature is used."""
+
+
+def run_to_completion(func):
+    """Makes a sync function out of an async one that never suspends."""
+
+    @functools.wraps(func)
+    def wrapper(user=None):
+        try:
+            func().send(None)
+        except StopIteration as result:
+            return result.value
+
+    return wrapper
+
+
 class AsyncMeta(type):
     async def __call__(cls):
         """Never awaited."""
@@ -77,6 +94,12 @@ class BoundByADescriptor:
     __call__ = Bind()
 
 
+class ClassWithWrapped:
+    """Calling it returns an instance."""
+
+    __wrapped__ = async_function
+
+
 def with_own_call_attribute():
     instance = SyncCall()
     instance.__call__ = async_function  # type: ignore[method-assign]
@@ -101,6 +124,17 @@ def with_own_call_attribute():
         (functools.partial(async_function), True),
         (functools.update_wrapper(functools.partial(AsyncCall()), async_function), True),
         (MadeByAsyncMeta, True),
+        (staticmethod(async_function), True),
+        (functools.lru_cache(async_function), True),
+        (functools.lru_cache(staticmethod(async_function)), True),
+        (functools.lru_cache(functools.partial(async_function)), True),
+        (functools.partial(functools.lru_cache(async_function)), True),
+        (MethodType(functools.lru_cache(async_function), 1), True),
+        (staticmethod(sync_function), False),
+        (functools.lru_cache(sync_function), False),
+        (run_to_completion(async_function), False),
+        (functools.lru_cache(run_to_completion(async_function)), False),
+        (ClassWithWrapped, False),
         (SyncCall(), False),
         (functools.partial(SyncCall()), False),
         (functools.update_wrapper(SyncCall(), async_function), False),
@@ -115,7 +149,7 @@ def test_is_coroutine(func, expected):
         assert SignatureAdapter.from_callable(func).is_coroutine is expected
 
 
-WRAPPERS = [lambda func: func, functools.partial]
+WRAPPERS = [lambda func: func, functools.partial, staticmethod, functools.lru_cache]
 
 
 def by_reference(callback, group):
@@ -133,8 +167,25 @@ def by_name(callback, group):
     return cls
 
 
+def by_name_on_the_model(callback, group):
+    class Model:
+        """Holds the callback and the state."""
+
+    model = Model()
+    model.callback = callback
+    return functools.partial(by_reference("callback", group), model)
+
+
+def test_function_that_runs_the_coroutine_stays_sync():
+    sm = by_reference(run_to_completion(AsyncCall(False)), "cond")()
+    sm.send("go")
+
+    assert not isinstance(sm._engine, AsyncEngine)
+    assert sm.configuration_values == {"a"}
+
+
 @pytest.mark.parametrize("wrap", WRAPPERS)
-@pytest.mark.parametrize("make", [by_reference, by_name])
+@pytest.mark.parametrize("make", [by_reference, by_name, by_name_on_the_model])
 class TestStatechart:
     @pytest.mark.parametrize(
         ("group", "result", "expected"),

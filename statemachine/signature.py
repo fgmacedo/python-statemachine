@@ -99,7 +99,12 @@ def _returns_coroutine(method) -> bool:
         return True
     call = _call_method(method)
     if call is None or isinstance(call, MethodWrapperType):
-        return False
+        # `staticmethod` and `lru_cache` objects only call what they wrap. A function has code of
+        # its own, which may run the coroutine of the wrapped one and return a plain value.
+        if isinstance(method, type) or hasattr(method, "__code__"):
+            return False
+        wrapped = getattr(method, "__wrapped__", None)
+        return wrapped is not None and _returns_coroutine(wrapped)
     return _returns_coroutine(call)
 
 

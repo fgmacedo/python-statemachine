@@ -198,7 +198,8 @@ instantiated, based on the registered callbacks:
 **Outer scope** is the context where the state machine instance is created.
 **Async callbacks** means at least one `async def` callback or condition is
 declared on the machine, its model, or its listeners. An instance of a class with an
-`async def __call__` counts as one.
+`async def __call__` counts as one, and so does a `staticmethod` object or a
+`functools.lru_cache` over an `async def` function.
 
 ```{note}
 All callbacks run on the same thread they are called from. Mixing
