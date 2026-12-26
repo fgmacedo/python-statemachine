@@ -6,6 +6,7 @@ import inspect
 import sys
 import threading
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from types import MethodType
 
 import pytest
@@ -503,14 +504,15 @@ class TestInstancesThatShareTheirCallMethod:
             def __get__(self, instance, owner):
                 """Its presence changes how `inspect` reads the instance."""
 
+        descriptor = Descriptor()
         SignatureAdapter.from_callable(Greeter())
         try:
-            expected = inspected(Descriptor())
+            expected = inspected(descriptor)
         except ValueError:
             with pytest.raises(ValueError, match="signature"):
-                SignatureAdapter.from_callable(Descriptor())
+                SignatureAdapter.from_callable(descriptor)
         else:  # pragma: no cover
-            assert adapted(Descriptor()) == expected
+            assert adapted(descriptor) == expected
 
     @pytest.mark.skipif(not hasattr(inspect, "markcoroutinefunction"), reason="Python 3.12+")
     @pytest.mark.parametrize("order", [(False, True), (True, False)], ids=["sync", "async"])
@@ -590,28 +592,25 @@ class TestCacheDoesNotKeepObjectsAlive:
 
 
 def test_concurrent_use_while_functions_are_dropped():
-    errors = []
     barrier = threading.Barrier(8)
 
     def shared(a):
         """Only its signature is used."""
 
-    def worker(index):
-        try:
-            barrier.wait(timeout=5)
-            for i in range(300):
-                name = f"p{index}_{i}"
-                func = eval(f"lambda {name}: {name}")
-                assert list(SignatureAdapter.from_callable(func).parameters) == [name]
-                assert list(SignatureAdapter.from_callable(shared).parameters) == ["a"]
-        except BaseException as err:  # pragma: no cover
-            errors.append(err)
+    def wrong_adapters(index):
+        barrier.wait(timeout=5)
+        wrong = []
+        for i in range(300):
+            name = f"p{index}_{i}"
+            func = eval(f"lambda {name}: {name}")
+            for callback, expected in ((func, [name]), (shared, ["a"])):
+                parameters = list(SignatureAdapter.from_callable(callback).parameters)
+                if parameters != expected:  # pragma: no cover
+                    wrong.append((expected, parameters))
+        return wrong
 
-    threads = [threading.Thread(target=worker, args=(index,)) for index in range(8)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=30)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(wrong_adapters, index) for index in range(8)]
+        results = [future.result(timeout=30) for future in futures]
 
-    assert errors == []
-    assert not any(thread.is_alive() for thread in threads)
+    assert results == [[]] * 8
