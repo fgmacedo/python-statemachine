@@ -114,6 +114,61 @@ async def test_user_methods_named_prepare(sm_runner):
     assert await sm_runner.send(sm, "finish") == (1, "public helper", "private helper")
 
 
+async def test_callback_named_prepare_on_the_model(sm_runner):
+    class Order:
+        def __init__(self):
+            self.paid = True
+
+        def prepare(self):
+            return self.paid
+
+    class Workflow(StateChart):
+        ready = State(initial=True)
+        done = State(final=True)
+
+        finish = ready.to(done, cond="prepare")
+
+    sm = await sm_runner.start(Workflow, model=Order())
+    await sm_runner.send(sm, "finish")
+
+    assert sm.done.is_active
+
+
+async def test_nested_state_named_prepare(sm_runner):
+    class Workflow(StateChart):
+        class kitchen(State.Compound):
+            prepare = State(initial=True)
+            cook = State(final=True)
+
+            start = prepare.to(cook)
+
+        done = State(final=True)
+        done_state_kitchen = kitchen.to(done)
+
+        def prepare_event(self):
+            return {"heat": 180}
+
+        def on_start(self, heat):
+            return heat
+
+    sm = await sm_runner.start(Workflow)
+
+    assert "prepare" in sm.configuration_values
+    assert await sm_runner.send(sm, "start") == 180
+    assert sm.done.is_active
+
+
+def test_unknown_callback_named_prepare_is_reported_by_name():
+    class Workflow(StateChart):
+        ready = State(initial=True)
+        done = State(final=True)
+
+        finish = ready.to(done, on="prepare")
+
+    with pytest.raises(exceptions.InvalidDefinition, match="'prepare'"):
+        Workflow()
+
+
 def test_machine_should_activate_initial_state(mocker):
     spy = mocker.Mock()
 
