@@ -67,7 +67,7 @@ def _defined_by_the_library(owner):
 
 def statechart_with_state(name, base=StateChart):
     with pytest.warns(NameClashWarning) as caught:
-        chart = type(base)(
+        statechart = type(base)(
             "Order",
             (base,),
             {
@@ -78,14 +78,14 @@ def statechart_with_state(name, base=StateChart):
                 "finish": state.to(zz),
             },
         )
-    return chart, [str(w.message) for w in caught if w.category is NameClashWarning]
+    return statechart, [str(w.message) for w in caught if w.category is NameClashWarning]
 
 
 def statechart_with_event(name, base=StateChart, **attrs):
     aa, zz = State(initial=True), State(final=True)
     with pytest.warns(NameClashWarning) as caught:
-        chart = type(base)("Order", (base,), {"aa": aa, "zz": zz, name: aa.to(zz), **attrs})
-    return chart, [str(w.message) for w in caught if w.category is NameClashWarning]
+        statechart = type(base)("Order", (base,), {"aa": aa, "zz": zz, name: aa.to(zz), **attrs})
+    return statechart, [str(w.message) for w in caught if w.category is NameClashWarning]
 
 
 def subclass_with_transition(base, source, name, spelling):
@@ -121,23 +121,23 @@ def read_from(sm, name):
     return value.fget(sm) if isinstance(value, property) else value.__get__(sm)
 
 
-async def assert_works(sm_runner, chart, path):
+async def assert_works(sm_runner, statechart, path):
     """Walk ``path``, pairs of event and state id, and use the whole public API at each step."""
 
     def read(name):
         return read_from(sm, name)
 
-    sm = await sm_runner.start(chart)
+    sm = await sm_runner.start(statechart)
     for event, target in [*path, (None, None)]:
         active = {state.id for state in sm.states if state.is_active}
         assert (
             active == {state.id for state in sm.configuration} == set(read("configuration_values"))
         )
-        for state in chart.states:
+        for state in statechart.states:
             assert sm.states[state.id].is_active is (state.id in active)
             shortcut = vars(sm).get(state.id)
             assert not isinstance(shortcut, State) or shortcut.is_active is (state.id in active)
-        assert DotGraphMachine(sm)().get_name() == chart.__name__
+        assert DotGraphMachine(sm)().get_name() == statechart.__name__
         assert format(sm, "mermaid")
         if event is None:
             break
@@ -147,24 +147,26 @@ async def assert_works(sm_runner, chart, path):
         assert {state.id for state in sm.configuration} == {target}
     assert read("is_terminated")
 
-    await assert_delay_works(sm_runner, chart, *path[0])
+    await assert_delay_works(sm_runner, statechart, *path[0])
     for duplicate in (copy.deepcopy, lambda sm: pickle.loads(pickle.dumps(sm))):
-        await assert_copy_works(sm_runner, chart, path, duplicate)
+        await assert_copy_works(sm_runner, statechart, path, duplicate)
     for bind_events in (False, True):
-        await assert_mixin_works(chart, *path[0], bind_events)
+        await assert_mixin_works(statechart, *path[0], bind_events)
 
 
-async def assert_delay_works(sm_runner, chart, event, target):
-    sm = await sm_runner.start(chart)
+async def assert_delay_works(sm_runner, statechart, event, target):
+    sm = await sm_runner.start(statechart)
     await resolved(read_from(sm, "send")(event, delay=1))
     assert values(sm) == {target}
 
 
-async def assert_copy_works(sm_runner, chart, path, duplicate):
-    original = await sm_runner.start(chart, listeners=[Recorder()])
+async def assert_copy_works(sm_runner, statechart, path, duplicate):
+    original = await sm_runner.start(statechart, listeners=[Recorder()])
     # Pickle finds the class by name in its module.
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(sys.modules[chart.__module__], chart.__name__, chart, raising=False)
+        patch.setattr(
+            sys.modules[statechart.__module__], statechart.__name__, statechart, raising=False
+        )
         sm = duplicate(original)
     await resolved(read_from(sm, "activate_initial_state")())
     for event, _target in path:
@@ -177,9 +179,9 @@ async def assert_copy_works(sm_runner, chart, path, duplicate):
     assert values(original) == {"aa"}
 
 
-async def assert_mixin_works(chart, event, target, bind_events):
+async def assert_mixin_works(statechart, event, target, bind_events):
     class Order(MachineMixin):
-        state_machine_name = f"{chart.__module__}.{chart.__name__}"
+        state_machine_name = f"{statechart.__module__}.{statechart.__name__}"
         bind_events_as_methods = bind_events
         state = None
 
@@ -222,8 +224,8 @@ def test_class_only_names_are_not_on_an_instance():
 class TestStates:
     @pytest.mark.parametrize("name", sorted(AVAILABLE_BY_ID - REPLACEABLE_BY_STATE))
     async def test_without_shortcut_works_by_id(self, name, sm_runner):
-        chart, messages = statechart_with_state(name)
-        sm = await sm_runner.start(chart)
+        statechart, messages = statechart_with_state(name)
+        sm = await sm_runner.start(statechart)
         await sm_runner.send(sm, "go")
 
         assert values(sm) == {name}
@@ -235,20 +237,20 @@ class TestStates:
 
     @pytest.mark.parametrize("name", sorted(REPLACEABLE_BY_STATE))
     def test_replaceable_keeps_its_shortcut(self, name):
-        chart, messages = statechart_with_state(name)
-        sm = chart()
+        statechart, messages = statechart_with_state(name)
+        sm = statechart()
         StateChart.send(sm, "go")
 
         assert values(sm) == {name}
-        assert getattr(sm, name) == chart.states_map[name]
+        assert getattr(sm, name) == statechart.states_map[name]
         assert len(messages) == 1
         assert f"State {name!r} of Order replaces the library" in messages[0]
 
     @pytest.mark.parametrize("base", [StateChart, StateMachine])
     @pytest.mark.parametrize("name", sorted(REPLACEABLE_BY_STATE))
     async def test_replaceable_works(self, sm_runner, name, base):
-        chart, _ = statechart_with_state(name, base=base)
-        await assert_works(sm_runner, chart, [("go", name), ("finish", "zz")])
+        statechart, _ = statechart_with_state(name, base=base)
+        await assert_works(sm_runner, statechart, [("go", name), ("finish", "zz")])
 
     def test_replaced_attribute_message(self):
         _, messages = statechart_with_state("name")
@@ -258,8 +260,8 @@ class TestStates:
         ]
 
     def test_replaced_setting_is_read_as_enabled(self):
-        chart, _ = statechart_with_state("allow_event_without_transition", base=StateMachine)
-        assert chart().send("unknown") is None
+        statechart, _ = statechart_with_state("allow_event_without_transition", base=StateMachine)
+        assert statechart().send("unknown") is None
 
     def test_nested(self):
         with pytest.warns(NameClashWarning) as caught:
@@ -298,9 +300,9 @@ class TestStates:
         assert sm.configuration_values == {"configuration"}
 
     def test_assigning_over_a_replaced_name_is_an_error(self):
-        chart, _ = statechart_with_state("cancel_event")
+        statechart, _ = statechart_with_state("cancel_event")
         with pytest.raises(StateMachineError, match="State overriding is not allowed"):
-            chart().cancel_event = 1
+            statechart().cancel_event = 1
 
     def test_assigning_over_the_value_of_a_state_is_an_error(self):
         class Order(StateChart):
@@ -310,8 +312,8 @@ class TestStates:
             Order().first = 1
 
     def test_assigning_to_an_unbound_name_reaches_the_library(self):
-        chart, _ = statechart_with_state("model")
-        sm = chart()
+        statechart, _ = statechart_with_state("model")
+        sm = statechart()
         sm.model = model = object()
         assert sm.model is model
 
@@ -335,13 +337,13 @@ with warnings.catch_warnings():
 class TestEvents:
     @pytest.mark.parametrize("name", sorted(AVAILABLE_BY_ID - REPLACEABLE_BY_EVENT))
     async def test_without_shortcut_works_by_id(self, name, sm_runner):
-        chart, messages = statechart_with_event(name)
+        statechart, messages = statechart_with_event(name)
 
-        sm = await sm_runner.start(chart)
+        sm = await sm_runner.start(statechart)
         await sm_runner.send(sm, name)
 
         assert values(sm) == {"zz"}
-        assert not isinstance(vars(chart).get(name), Event)
+        assert not isinstance(vars(statechart).get(name), Event)
         assert messages == [
             f"Event {name!r} of Order has the name of a library attribute, so Order gets no "
             f"{name!r} shortcut. Use sm.send({name!r})."
@@ -349,8 +351,8 @@ class TestEvents:
 
     @pytest.mark.parametrize("name", sorted(REPLACEABLE_BY_EVENT))
     def test_replaceable_keeps_its_shortcut(self, name):
-        chart, messages = statechart_with_event(name)
-        sm = chart()
+        statechart, messages = statechart_with_event(name)
+        sm = statechart()
         getattr(sm, name)()
 
         assert values(sm) == {"zz"}
@@ -360,8 +362,8 @@ class TestEvents:
     @pytest.mark.parametrize("base", [StateChart, StateMachine])
     @pytest.mark.parametrize("name", sorted(REPLACEABLE_BY_EVENT))
     async def test_replaceable_works(self, sm_runner, name, base):
-        chart, _ = statechart_with_event(name, base=base)
-        await assert_works(sm_runner, chart, [(name, "zz")])
+        statechart, _ = statechart_with_event(name, base=base)
+        await assert_works(sm_runner, statechart, [(name, "zz")])
 
     def test_replaced_attribute_message(self):
         _, messages = statechart_with_event("send")
@@ -388,12 +390,12 @@ class TestEvents:
         aa, zz = State(initial=True), State(final=True)
         go = aa.to(zz)
         with pytest.warns(NameClashWarning, match="Event 'listeners' of Order replaces"):
-            chart = type(StateChart)(
+            statechart = type(StateChart)(
                 "Order",
                 (StateChart,),
                 {"aa": aa, "zz": zz, "listeners": Event(go) if as_event_object else go},
             )
-        sm = chart()
+        sm = statechart()
         assert sm.active_listeners == []
         sm.listeners()
         assert sm.configuration_values == {"zz"}
@@ -408,8 +410,8 @@ class TestEvents:
         base, body = StateChart, {"a": a, "b": b}
         if inherited:
             base, body = type(StateChart)("Base", (StateChart,), body), {}
-        chart = type(StateChart)("Order", (base,), {**body, "listeners": (Recorder,)})
-        sm = chart()
+        statechart = type(StateChart)("Order", (base,), {**body, "listeners": (Recorder,)})
+        sm = statechart()
         (listener,) = sm.active_listeners
         assert isinstance(listener, Recorder)
         sm.listeners()
@@ -421,8 +423,8 @@ class TestEvents:
         class Base(StateChart):
             listeners = [Recorder]
 
-        chart, _ = statechart_with_event("listeners", base=Base)
-        (listener,) = chart().active_listeners
+        statechart, _ = statechart_with_event("listeners", base=Base)
+        (listener,) = statechart().active_listeners
         assert isinstance(listener, Recorder)
 
     @pytest.mark.parametrize(
@@ -435,11 +437,11 @@ class TestEvents:
     def test_attribute_name_of_an_event_with_its_own_id(self, name, hint):
         aa, zz = State(initial=True), State(final=True)
         with pytest.warns(NameClashWarning, match=hint):
-            chart = type(StateChart)(
+            statechart = type(StateChart)(
                 "Order", (StateChart,), {"aa": aa, "zz": zz, name: Event(aa.to(zz), id="dispatch")}
             )
-        assert isinstance(vars(chart).get(name), Event) is (name == "raise_")
-        sm = chart()
+        assert isinstance(vars(statechart).get(name), Event) is (name == "raise_")
+        sm = statechart()
         sm.dispatch()
         assert sm.configuration_values == {"zz"}
 
@@ -477,13 +479,13 @@ class TestEvents:
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            chart = type(StateChart)("Order", (base,), body)
+            statechart = type(StateChart)("Order", (base,), body)
         clashes = [str(w.message) for w in caught if w.category is NameClashWarning]
         assert [message.split(" the library")[0] for message in clashes] == (
             [] if rival == "base" else [f"Event {name!r} of Order replaces"]
         )
-        assert vars(chart)[name] is chart.go
-        sm = await sm_runner.start(chart)
+        assert vars(statechart)[name] is statechart.go
+        sm = await sm_runner.start(statechart)
         await resolved(getattr(sm, name)())
         assert values(sm) == {"c"}
 
@@ -509,9 +511,9 @@ class TestEvents:
         body["a"] = a
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            chart = type(base)("Order", (base,), body)
+            statechart = type(base)("Order", (base,), body)
         assert len(caught) == (0 if from_document else 1)
-        assert isinstance(getattr(chart(), name), Event) is not from_document
+        assert isinstance(getattr(statechart(), name), Event) is not from_document
 
     def test_state_named_initial_state_in_a_subclass(self, base):
         with pytest.warns(NameClashWarning, match="gets no 'initial_state' shortcut") as caught:
@@ -654,14 +656,14 @@ class TestEvents:
 
         source = Base.outer.states[0] if nested else Base.a
         with pytest.warns(NameClashWarning) as caught:
-            chart = subclass_with_transition(Base, source, name, spelling)
+            statechart = subclass_with_transition(Base, source, name, spelling)
         assert len(caught) == 1
         replaces = name in REPLACEABLE_BY_EVENT
         outcome = "replaces the library" if replaces else f"gets no {name!r} shortcut"
         assert f"Event {name!r} of Order" in str(caught[0].message)
         assert outcome in str(caught[0].message)
 
-        sm = await sm_runner.start(chart)
+        sm = await sm_runner.start(statechart)
         assert isinstance(getattr(sm, name), Event) is replaces
         if nested:
             await sm_runner.send(sm, "enter")
@@ -670,7 +672,7 @@ class TestEvents:
 
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            derived = type(Base)("Derived", (chart,), {})
+            derived = type(Base)("Derived", (statechart,), {})
         assert isinstance(getattr(derived(), name), Event) is replaces
 
     @pytest.mark.parametrize("name", ["name", "model"])
@@ -815,8 +817,8 @@ class TestEvents:
             return Order
 
         with pytest.warns(NameClashWarning), ThreadPoolExecutor(2) as pool:
-            charts = list(pool.map(declare, range(2)))
-        assert [isinstance(chart.raise_, Event) for chart in charts] == [True, True]
+            statecharts = list(pool.map(declare, range(2)))
+        assert [isinstance(statechart.raise_, Event) for statechart in statecharts] == [True, True]
 
     @pytest.mark.parametrize("case", ["finished base", "direct call", "copied body", "sibling"])
     async def test_event_on_a_shared_state_replaces_the_library_attribute(self, sm_runner, case):
@@ -987,8 +989,8 @@ class TestInheritance:
             class Again(Derived):
                 pass
 
-        for chart in (Derived, Again):
-            sm = chart()
+        for statechart in (Derived, Again):
+            sm = statechart()
             sm.name()
             assert sm.configuration_values == {"model"}
             sm.send("configuration")
@@ -1037,10 +1039,10 @@ class TestInheritance:
         source = document.states_map["b"]
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            chart = subclass_with_transition(document, source, "name", spelling)
+            statechart = subclass_with_transition(document, source, "name", spelling)
         is_assigned = spelling == "event and name"
         assert len(caught) == is_assigned
-        assert isinstance(chart().name, Event) is is_assigned
+        assert isinstance(statechart().name, Event) is is_assigned
 
     @pytest.mark.parametrize("name", ["raise_", "send", "is_terminated", "name"])
     def test_body_redeclares_an_event_of_a_document_statechart(self, name):
@@ -1051,10 +1053,10 @@ class TestInheritance:
         )
         c = State(final=True)
         with pytest.warns(NameClashWarning, match=f"Event '{name}' of Order replaces"):
-            chart = type(document)(
+            statechart = type(document)(
                 "Order", (document,), {"c": c, name: document.states_map["b"].to(c)}
             )
-        sm = chart()
+        sm = statechart()
         getattr(sm, name)()
         assert values(sm) == {"b"}
         getattr(sm, name)()
@@ -1065,33 +1067,33 @@ class TestInheritance:
 class TestIdsThatArriveAsData:
     @pytest.mark.parametrize("name", sorted(AVAILABLE_BY_ID))
     async def test_state(self, name, sm_runner):
-        chart = create_machine_class_from_definition(
+        statechart = create_machine_class_from_definition(
             "Order",
             states={"aa": {"initial": True, "on": {"go": [{"target": name}]}}, name: {}},
             validate_trap_states=False,
         )
-        sm = await sm_runner.start(chart)
+        sm = await sm_runner.start(statechart)
         await sm_runner.send(sm, "go")
         assert sm.configuration_values == {name}
         assert not isinstance(vars(sm).get(name), State)
-        assert vars(chart).get(name) is not chart.states_map[name]
+        assert vars(statechart).get(name) is not statechart.states_map[name]
 
     @pytest.mark.parametrize("name", sorted(AVAILABLE_BY_ID))
     async def test_event(self, name, sm_runner):
-        chart = create_machine_class_from_definition(
+        statechart = create_machine_class_from_definition(
             "Order",
             states={
                 "aa": {"initial": True, "on": {name: [{"target": "zz"}]}},
                 "zz": {"final": True},
             },
         )
-        sm = await sm_runner.start(chart)
+        sm = await sm_runner.start(statechart)
         await sm_runner.send(sm, name)
         assert sm.configuration_values == {"zz"}
-        assert not isinstance(vars(chart).get(name), Event)
+        assert not isinstance(vars(statechart).get(name), Event)
 
     def test_nested_state_and_history(self):
-        chart = create_machine_class_from_definition(
+        statechart = create_machine_class_from_definition(
             "Order",
             states={
                 "outer": {
@@ -1103,7 +1105,7 @@ class TestIdsThatArriveAsData:
             },
             validate_trap_states=False,
         )
-        sm = chart()
+        sm = statechart()
         assert sm.name == "Order"
         assert callable(sm.raise_)
         sm.send("again")
@@ -1139,32 +1141,32 @@ class TestIdsThatArriveAsData:
         assert Order().send("go") is None
 
     def test_a_state_and_an_event_may_share_an_id(self):
-        chart = create_machine_class_from_definition(
+        statechart = create_machine_class_from_definition(
             "Order",
             states={"go": {"initial": True, "on": {"go": [{"target": "b"}]}}, "b": {}},
             validate_trap_states=False,
         )
-        sm = chart()
+        sm = statechart()
         assert sm.configuration_values == {"go"}
         sm.send("go")
         assert sm.configuration_values == {"b"}
 
     @pytest.mark.parametrize("value", [5, lambda self: None])
     def test_an_id_replaces_any_other_value_of_the_definition(self, value):
-        chart = create_machine_class_from_definition(
+        statechart = create_machine_class_from_definition(
             "Order",
             states={"a": {"initial": True, "on": {"go": [{"target": "b"}]}}, "b": {"final": True}},
             b=value,
             go=value,
         )
-        assert chart.b is chart.states["b"]
-        assert isinstance(chart.go, Event)
-        sm = chart()
+        assert statechart.b is statechart.states["b"]
+        assert isinstance(statechart.go, Event)
+        sm = statechart()
         sm.go()
         assert sm.b.is_active
 
     def test_an_id_does_not_replace_an_option_of_the_definition(self):
-        chart = create_machine_class_from_definition(
+        statechart = create_machine_class_from_definition(
             "Order",
             states={
                 "aa": {"initial": True, "on": {"go": [{"target": "validate_trap_states"}]}},
@@ -1172,14 +1174,14 @@ class TestIdsThatArriveAsData:
             },
             validate_trap_states=False,
         )
-        assert chart.validate_trap_states is False
+        assert statechart.validate_trap_states is False
 
 
 class TestInternalCallersOfSend:
     """An event named ``send`` replaces ``sm.send``, and the library must not trigger it."""
 
     @pytest.fixture()
-    def chart(self):
+    def statechart(self):
         class Recorder(StateChart):
             def __init__(self):
                 self.sent = []
@@ -1202,13 +1204,13 @@ class TestInternalCallersOfSend:
 
         return Order
 
-    def test_shortcut_is_the_event(self, chart):
-        sm = chart()
+    def test_shortcut_is_the_event(self, statechart):
+        sm = statechart()
         sm.send()
         assert sm.configuration_values == {"zz"}
 
-    def test_raise_uses_the_overridden_method(self, chart):
-        sm = chart()
+    def test_raise_uses_the_overridden_method(self, statechart):
+        sm = statechart()
         sm.raise_("other")
         assert sm.sent == ["other"]
         assert sm.configuration_values == {"bb"}

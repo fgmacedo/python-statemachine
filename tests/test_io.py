@@ -112,43 +112,43 @@ def statechart_with(event, **definition):
 
 class TestEventObjectsInADefinition:
     async def test_delay(self, sm_runner):
-        chart = statechart_with(Event("timeout", delay=20))
-        assert chart.timeout.delay == 20
-        sm = await sm_runner.start(chart)
+        statechart = statechart_with(Event("timeout", delay=20))
+        assert statechart.timeout.delay == 20
+        sm = await sm_runner.start(statechart)
         assert sm.timeout.delay == 20
         sm.timeout.put()
         await sm_runner.processing_loop(sm)
         assert sm.configuration_values == {"b"}
 
     def test_name_and_internal(self):
-        chart = statechart_with(Event("go", name="Go!", internal=True))
-        assert (chart.go.name, chart.go.internal) == ("Go!", True)
+        statechart = statechart_with(Event("go", name="Go!", internal=True))
+        assert (statechart.go.name, statechart.go.internal) == ("Go!", True)
 
     @pytest.mark.parametrize("name", ["go", "raise_"])
     def test_subclass_of_event(self, name):
         event = Priority(name, level=5)
-        chart = statechart_with(event)
-        assert chart._events[name] is event
-        (transition,) = chart.a.transitions
+        statechart = statechart_with(event)
+        assert statechart._events[name] is event
+        (transition,) = statechart.a.transitions
         assert list(transition.events) == [event]
-        assert isinstance(getattr(chart, name), Event) is (name == "go")
+        assert isinstance(getattr(statechart, name), Event) is (name == "go")
 
     async def test_list_of_events(self, sm_runner):
-        chart = statechart_with(["go", "run"])
-        assert [event.id for event in chart.events] == ["go", "run"]
-        sm = await sm_runner.start(chart)
+        statechart = statechart_with(["go", "run"])
+        assert [event.id for event in statechart.events] == ["go", "run"]
+        sm = await sm_runner.start(statechart)
         await sm_runner.send(sm, "run")
         assert sm.configuration_values == {"b"}
 
     def test_event_without_id_that_is_also_an_attribute(self):
         event = Event(name="N")
-        chart = statechart_with(event, go=event)
-        assert [(event.id, event.name) for event in chart.events] == [("go", "N")]
-        (transition,) = chart.a.transitions
+        statechart = statechart_with(event, go=event)
+        assert [(event.id, event.name) for event in statechart.events] == [("go", "N")]
+        (transition,) = statechart.a.transitions
         assert [event.id for event in transition.events] == ["go"]
 
     async def test_empty_event_on_an_initial_transition(self, sm_runner):
-        chart = create_machine_class_from_definition(
+        statechart = create_machine_class_from_definition(
             "Order",
             states={
                 "a": {
@@ -160,13 +160,13 @@ class TestEventObjectsInADefinition:
             validate_trap_states=False,
             validate_disconnected_states=False,
         )
-        sm = await sm_runner.start(chart)
+        sm = await sm_runner.start(statechart)
         assert "j" in sm.configuration_values
 
 
 @pytest.mark.parametrize("name", ["send", "name"])
 async def test_event_of_a_history_state_leaves_the_library_attribute(sm_runner, name):
-    chart = create_machine_class_from_definition(
+    statechart = create_machine_class_from_definition(
         "Order",
         states={
             "c": {
@@ -180,9 +180,9 @@ async def test_event_of_a_history_state_leaves_the_library_attribute(sm_runner, 
         validate_trap_states=False,
     )
 
-    class Special(chart): ...
+    class Special(statechart): ...
 
-    for cls in (chart, Special):
+    for cls in (statechart, Special):
         assert not isinstance(getattr(cls, name), Event)
         sm = await sm_runner.start(cls)
         await sm_runner.send(sm, "out")

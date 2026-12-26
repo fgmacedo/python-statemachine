@@ -39,29 +39,29 @@ ByMetaclass = StateMachineMetaclass("ByMetaclass", (Base,), {})
 with pytest.warns(UserWarning, match="no 'model' shortcut"):
     WithClash = StateMachineMetaclass("WithClash", (StateChart,), _body())
 
-CHARTS = [Statement, ByType, ByMetaclass, WithClash]
+STATECHARTS = [Statement, ByType, ByMetaclass, WithClash]
 
 
-@pytest.mark.parametrize("chart", CHARTS, ids=lambda chart: chart.__name__)
+@pytest.mark.parametrize("statechart", STATECHARTS, ids=lambda statechart: statechart.__name__)
 class TestModule:
-    def test_module_is_the_caller(self, chart):
-        assert chart.__module__ == __name__
+    def test_module_is_the_caller(self, statechart):
+        assert statechart.__module__ == __name__
 
-    def test_registry(self, chart):
-        assert get_machine_cls(f"{__name__}.{chart.__name__}") is chart
+    def test_registry(self, statechart):
+        assert get_machine_cls(f"{__name__}.{statechart.__name__}") is statechart
 
-    def test_pickle(self, chart):
-        sm = chart()
+    def test_pickle(self, statechart):
+        sm = statechart()
         sm.send("go")
         assert pickle.loads(pickle.dumps(sm)).configuration_values == {"b"}
 
-    def test_machine_mixin(self, chart):
+    def test_machine_mixin(self, statechart):
         class Order(MachineMixin):
-            state_machine_name = f"{__name__}.{chart.__name__}"
+            state_machine_name = f"{__name__}.{statechart.__name__}"
             state = None
 
         order = Order()
-        assert type(order.statemachine) is chart
+        assert type(order.statemachine) is statechart
 
 
 def test_module_of_a_sub_metaclass_with_its_own_new():
@@ -86,15 +86,15 @@ def test_new_class_has_the_module_that_python_gives_it():
 
 
 def test_definition_has_the_module_of_the_class_factory():
-    chart = create_machine_class_from_definition(
+    statechart = create_machine_class_from_definition(
         "Order", states={"a": {"initial": True, "final": True}}
     )
-    assert chart.__module__ == "statemachine.io.class_factory"
+    assert statechart.__module__ == "statemachine.io.class_factory"
 
 
 def test_caller_without_a_name_and_no_bases():
-    chart = eval('Meta("Order", (), {})', {"Meta": StateMachineMetaclass, "__name__": ""})
-    assert chart.__module__ == StateMachineMetaclass.__module__
+    statechart = eval('Meta("Order", (), {})', {"Meta": StateMachineMetaclass, "__name__": ""})
+    assert statechart.__module__ == StateMachineMetaclass.__module__
 
 
 class TestClassKeywords:

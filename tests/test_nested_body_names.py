@@ -65,7 +65,7 @@ class War(StateChart):
         super().__init__(*args, **kwargs)
 
     def log(self):
-        self.calls.append("chart")
+        self.calls.append("statechart")
 
 
 class TestEachBodyHasItsOwnNames:
@@ -91,7 +91,7 @@ class TestEachBodyHasItsOwnNames:
         sm = await sm_runner.start(War)
         sm.calls.clear()
         await sm_runner.send(sm, "treaty")
-        assert sorted(sm.calls) == ["battle", "chart", "quest"]
+        assert sorted(sm.calls) == ["battle", "quest", "statechart"]
 
     async def test_inner_body_hides_the_enclosing_one(self, sm_runner):
         class Journey(StateChart):
@@ -118,14 +118,14 @@ class TestEachBodyHasItsOwnNames:
             leave = moria.to(road, on="mark")
 
             def mark(self):
-                return "chart"
+                return "statechart"
 
             def only_moria(self):
-                return "chart"
+                return "statechart"
 
         sm = await sm_runner.start(Journey)
         results = [await sm_runner.send(sm, e) for e in ("cross", "back", "escape", "leave")]
-        assert results == ["halls", "moria", "moria", "chart"]
+        assert results == ["halls", "moria", "moria", "statechart"]
 
     async def test_convention_of_a_state_declared_in_its_own_body(self, sm_runner):
         calls = []
@@ -144,10 +144,10 @@ class TestEachBodyHasItsOwnNames:
             leave = shire.to(road)
 
             def on_enter_shire(self):
-                calls.append("chart")
+                calls.append("statechart")
 
             def note(self):
-                calls.append("chart")
+                calls.append("statechart")
 
         sm = await sm_runner.start(Journey)
         await sm_runner.send(sm, "leave")
@@ -173,7 +173,7 @@ class TestEachBodyHasItsOwnNames:
                     calls.append("body")
 
             def on_enter_end(self):
-                calls.append("chart")
+                calls.append("statechart")
 
         sm = await sm_runner.start(Quest, model=Observer("model"), listeners=[Observer("init")])
         sm.add_listener(Observer("late"))
@@ -192,10 +192,10 @@ class TestEachBodyHasItsOwnNames:
                     return ("shire", self.ready())
 
             def ready(self):
-                return "chart"
+                return "statechart"
 
         sm = await sm_runner.start(Journey)
-        assert await sm_runner.send(sm, "visit_pub") == ("shire", "chart")
+        assert await sm_runner.send(sm, "visit_pub") == ("shire", "statechart")
 
     async def test_function_used_by_a_transition_of_an_outer_state(self, sm_runner):
         outside = State(initial=True)
@@ -408,8 +408,8 @@ class TestInheritance:
             def log(self):
                 self.calls.append("campaign")
 
-        for chart, outer in [(Campaign, "campaign"), (War, "chart")]:
-            sm = await sm_runner.start(chart)
+        for statechart, outer in [(Campaign, "campaign"), (War, "statechart")]:
+            sm = await sm_runner.start(statechart)
             sm.calls.clear()
             await sm_runner.send(sm, "go")
             await sm_runner.send(sm, "treaty")

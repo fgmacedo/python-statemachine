@@ -77,8 +77,8 @@ class TestNamesOfTheStepsThatBuildAStatechart:
 
     async def test_event(self, sm_runner, name):
         a, z = State(initial=True), State(final=True)
-        chart = StateMachineMetaclass("Order", (StateChart,), {"a": a, "z": z, name: a.to(z)})
-        sm = await sm_runner.start(chart)
+        statechart = StateMachineMetaclass("Order", (StateChart,), {"a": a, "z": z, name: a.to(z)})
+        sm = await sm_runner.start(statechart)
         result = getattr(sm, name)()
         if isawaitable(result):
             await result
@@ -102,8 +102,8 @@ class TestNamesOfTheStepsThatBuildAStatechart:
         class Base(StateChart): ...
 
         setattr(Base, name, method)
-        for chart in (build(name, method), build(bases=(Base,))):
-            sm = await sm_runner.start(chart)
+        for statechart in (build(name, method), build(bases=(Base,))):
+            sm = await sm_runner.start(statechart)
             assert getattr(sm, name)("a") == "ab"
 
     async def test_helper_of_a_nested_body(self, sm_runner, name):
@@ -129,15 +129,15 @@ class TestNamesOfTheStepsThatBuildAStatechart:
 
 class TestStepsCalledOnTheClass:
     def test_add_state_and_add_event(self):
-        chart = build()
+        statechart = build()
         extra = State()
-        extra.to(chart.a, event="back")
-        chart.add_state("extra", extra)
-        assert chart.states["extra"] is extra
-        assert chart.extra is extra
-        assert chart.back.id == "back"
-        chart.add_event(Event(id="more"))
-        assert isinstance(chart.more, Event)
+        extra.to(statechart.a, event="back")
+        statechart.add_state("extra", extra)
+        assert statechart.states["extra"] is extra
+        assert statechart.extra is extra
+        assert statechart.back.id == "back"
+        statechart.add_event(Event(id="more"))
+        assert isinstance(statechart.more, Event)
 
     def test_add_inherited_and_add_from_attributes(self):
         class Empty(StateChart): ...
@@ -150,26 +150,26 @@ class TestStepsCalledOnTheClass:
 
     @pytest.mark.parametrize("name", ["raise_", "name"])
     async def test_an_event_replaces_a_library_attribute(self, sm_runner, name):
-        chart = build()
-        chart.add_event(Event(chart.a.to(chart.z), id=name))
-        assert vars(chart)[name] is chart._events[name]
-        sm = await sm_runner.start(chart)
+        statechart = build()
+        statechart.add_event(Event(statechart.a.to(statechart.z), id=name))
+        assert vars(statechart)[name] is statechart._events[name]
+        sm = await sm_runner.start(statechart)
         await sm_runner.send(sm, name)
         assert set(StateChart.configuration_values.fget(sm)) == {"z"}
 
     def test_a_kept_library_attribute_stays(self):
-        chart = build()
-        chart.add_event(Event(id="configuration"))
-        assert isinstance(chart.configuration, property)
-        assert "configuration" in [event.id for event in chart.events]
+        statechart = build()
+        statechart.add_event(Event(id="configuration"))
+        assert isinstance(statechart.configuration, property)
+        assert "configuration" in [event.id for event in statechart.events]
 
     def test_add_state_with_library_names(self):
-        chart = build()
+        statechart = build()
         extra = State()
-        extra.to(chart.a, event="is_terminated")
-        chart.add_state("raise_", extra)
-        assert isinstance(chart.is_terminated, Event)
-        assert chart().raise_ == extra
+        extra.to(statechart.a, event="is_terminated")
+        statechart.add_state("raise_", extra)
+        assert isinstance(statechart.is_terminated, Event)
+        assert statechart().raise_ == extra
 
     @pytest.mark.filterwarnings("ignore::statemachine.exceptions.NameClashWarning")
     def test_add_inherited_with_library_names(self):
@@ -184,16 +184,16 @@ class TestStepsCalledOnTheClass:
         assert isinstance(Empty.configuration, property)
 
     def test_add_from_attributes_with_library_names(self):
-        chart = build()
-        go = chart.a.to(chart.z)
-        chart.add_from_attributes({"raise_": go, "name": Event(go, id="other")})
-        assert chart.raise_ is chart._events["raise_"]
-        assert chart.name is chart.other
+        statechart = build()
+        go = statechart.a.to(statechart.z)
+        statechart.add_from_attributes({"raise_": go, "name": Event(go, id="other")})
+        assert statechart.raise_ is statechart._events["raise_"]
+        assert statechart.name is statechart.other
 
     def test_initials_without_a_parent(self):
-        chart = build()
+        statechart = build()
         extra = State()
-        chart._initials_by_document_order([extra])
+        statechart._initials_by_document_order([extra])
         assert extra.initial
 
 
@@ -502,9 +502,9 @@ def test_a_document_is_read_in_one_call(monkeypatch):
     original = StateMachineMetaclass.add_from_attributes
     monkeypatch.setattr(StateMachineMetaclass, "add_from_attributes", add_from_attributes)
     states = {"a": {"initial": True, "on": {"go": [{"target": "z"}]}}, "z": {"final": True}}
-    chart = create_machine_class_from_definition("Order", states=states)
+    statechart = create_machine_class_from_definition("Order", states=states)
     assert calls == ["Order"]
-    assert [event.id for event in chart.events] == ["go"]
+    assert [event.id for event in statechart.events] == ["go"]
 
 
 def test_a_class_body_is_read_once(monkeypatch):
@@ -527,7 +527,7 @@ def test_a_class_body_is_read_once(monkeypatch):
 
 def test_no_step_is_looked_up_on_the_class():
     def fail(*args, **kwargs):
-        raise AssertionError("a method of the chart was called as a step")
+        raise AssertionError("a method of the statechart was called as a step")
 
     steps = {
         name
@@ -536,9 +536,9 @@ def test_no_step_is_looked_up_on_the_class():
     }
     a, z = State(initial=True), State(final=True)
     base = StateMachineMetaclass("Base", (StateChart,), dict.fromkeys(steps, fail))
-    chart = StateMachineMetaclass("Order", (base,), {"a": a, "z": z, "go": a.to(z)})
+    statechart = StateMachineMetaclass("Order", (base,), {"a": a, "z": z, "go": a.to(z)})
     assert {"_check", "_warn_deprecated_attributes", "add_state"} <= steps
-    assert [state.id for state in chart.states] == ["a", "z"]
+    assert [state.id for state in statechart.states] == ["a", "z"]
 
 
 async def test_sub_metaclass_that_overrides_steps(sm_runner):
@@ -576,10 +576,10 @@ async def test_sub_metaclass_that_overrides_steps(sm_runner):
         ("add_event", "go"),
         ("_check",),
     ]
-    for chart in (Order, Special):
-        mine = [call[1:] for call in calls if call[0] == chart.__name__]
+    for statechart in (Order, Special):
+        mine = [call[1:] for call in calls if call[0] == statechart.__name__]
         assert list(dict.fromkeys(mine)) == list(dict.fromkeys(build))
-        sm = await sm_runner.start(chart)
+        sm = await sm_runner.start(statechart)
         await sm_runner.send(sm, "go")
         assert sm.add_state.is_active
         assert sm._check() == "mine"
@@ -668,8 +668,8 @@ class TestOverwrittenAttribute:
     @pytest.mark.parametrize(("key", "actual"), [("name", "Order"), ("id", "order")])
     def test_plain_value(self, key, actual):
         with pytest.warns(NameClashWarning) as caught:
-            chart = build(key, "mine")
-        assert getattr(chart, key) == actual
+            statechart = build(key, "mine")
+        assert getattr(statechart, key) == actual
         assert [str(w.message) for w in caught] == [
             f"The attribute {key!r} in the body of Order has no effect: the library sets it "
             "from the class name. Rename it."
@@ -787,7 +787,7 @@ class TestGuardThatIsAnEvent:
 
     @pytest.mark.filterwarnings("error")
     def test_definition_as_data_does_not_warn(self):
-        chart = create_machine_class_from_definition(
+        statechart = create_machine_class_from_definition(
             "Order",
             id="ignored",
             states={
@@ -801,4 +801,4 @@ class TestGuardThatIsAnEvent:
                 "z": {"final": True},
             },
         )
-        assert chart.id == "order"
+        assert statechart.id == "order"

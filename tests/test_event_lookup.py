@@ -17,7 +17,7 @@ async def settle(result):
     return await result if isawaitable(result) else result
 
 
-def build_chart(event_id):
+def build_statechart(event_id):
     start = State(initial=True)
     end = State(final=True)
 
@@ -25,7 +25,7 @@ def build_chart(event_id):
         return event.id, event.name
 
     return type(StateChart)(
-        "Chart",
+        "Task",
         (StateChart,),
         {
             "start": start,
@@ -40,13 +40,13 @@ def build_chart(event_id):
 @pytest.mark.parametrize("event_id", SHADOWED_BY_THE_LIBRARY)
 class TestEventNamedLikeLibraryAttribute:
     async def test_send(self, sm_runner, event_id):
-        sm = await sm_runner.start(build_chart(event_id))
+        sm = await sm_runner.start(build_statechart(event_id))
 
         assert await sm_runner.send(sm, event_id) == (event_id, "Declared name")
         assert sm.configuration_values == {"end"}
 
     async def test_queries(self, sm_runner, event_id):
-        sm = await sm_runner.start(build_chart(event_id))
+        sm = await sm_runner.start(build_statechart(event_id))
         declared = [(event_id, "Declared name")]
 
         assert [(e.id, e.name) for e in sm.events] == declared
@@ -54,7 +54,7 @@ class TestEventNamedLikeLibraryAttribute:
         assert [(e.id, e.name) for e in await settle(sm.enabled_events())] == declared
 
     async def test_queries_return_bound_events(self, sm_runner, event_id):
-        sm = await sm_runner.start(build_chart(event_id))
+        sm = await sm_runner.start(build_statechart(event_id))
 
         [event] = sm.allowed_events
         await settle(event())
@@ -65,7 +65,7 @@ class TestEventNamedLikeLibraryAttribute:
         class Target:
             pass
 
-        sm = await sm_runner.start(build_chart(event_id))
+        sm = await sm_runner.start(build_statechart(event_id))
         target = Target()
         sm.bind_events_to(target)
 
@@ -77,7 +77,7 @@ class TestEventNamedLikeLibraryAttribute:
 @pytest.mark.filterwarnings("ignore::statemachine.exceptions.NameClashWarning")
 async def test_event_named_send(sm_runner):
     """The attribute is the event, so only the calls that do not go through it are checked."""
-    sm = await sm_runner.start(build_chart("send"))
+    sm = await sm_runner.start(build_statechart("send"))
 
     assert [e.id for e in sm.events] == ["send"]
     assert [e.id for e in sm.allowed_events] == ["send"]
@@ -146,7 +146,7 @@ async def test_send_string_enum_member_uses_the_declaration(sm_runner):
 
 
 async def test_send_rejects_an_id_that_is_not_a_string(sm_runner):
-    sm = await sm_runner.start(build_chart("go"))
+    sm = await sm_runner.start(build_statechart("go"))
 
     with pytest.raises(TypeError):
         await sm_runner.send(sm, None)

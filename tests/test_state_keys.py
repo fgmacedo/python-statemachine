@@ -404,11 +404,11 @@ class TestChildNamedLikeAStateAttribute:
 
     @pytest.mark.filterwarnings("error")
     def test_no_warning_for_ids_from_data(self):
-        chart = create_machine_class_from_definition(
+        statechart = create_machine_class_from_definition(
             "Trip",
             states={"shire": {"initial": True, "states": {"exit": {"initial": True}}}},
         )
-        assert chart().states["exit"].is_active
+        assert statechart().states["exit"].is_active
 
     @pytest.mark.filterwarnings("error")
     def test_no_warning_outside_a_class_body(self):
@@ -429,7 +429,7 @@ class TestDefinitionAsData:
             create_machine_class_from_definition("Trip", states=states)
 
     async def test_same_id_with_distinct_values_keeps_each_source(self, sm_runner):
-        chart = create_machine_class_from_definition(
+        statechart = create_machine_class_from_definition(
             "Trip",
             states={
                 "left": {
@@ -453,14 +453,14 @@ class TestDefinitionAsData:
                 },
             },
         )
-        sm = await sm_runner.start(chart)
+        sm = await sm_runner.start(statechart)
         await sm_runner.send(sm, "go")
         assert set(sm.configuration_values) == {"right", "right.idle"}
         await sm_runner.send(sm, "back")
         assert set(sm.configuration_values) == {"left", "left.idle"}
 
     async def test_child_with_the_id_of_a_top_level_state_and_its_own_value(self, sm_runner):
-        chart = create_machine_class_from_definition(
+        statechart = create_machine_class_from_definition(
             "Trip",
             states={
                 "a": {"initial": True, "value": 1, "on": {"go": [{"target": "b"}]}},
@@ -472,7 +472,7 @@ class TestDefinitionAsData:
                 },
             },
         )
-        sm = await sm_runner.start(chart)
+        sm = await sm_runner.start(statechart)
         assert set(sm.configuration_values) == {1}
         await sm_runner.send(sm, "go")
         assert set(sm.configuration_values) == {"b", 2}
@@ -480,14 +480,14 @@ class TestDefinitionAsData:
         assert set(sm.configuration_values) == {"b", "c"}
 
     async def test_state_and_event_with_one_id(self, sm_runner):
-        chart = create_machine_class_from_definition(
+        statechart = create_machine_class_from_definition(
             "Trip",
             states={
                 "a": {"initial": True, "on": {"b": [{"target": "b"}]}},
                 "b": {"final": True},
             },
         )
-        sm = await sm_runner.start(chart)
+        sm = await sm_runner.start(statechart)
         await sm_runner.send(sm, "b")
         assert set(sm.configuration_values) == {"b"}
         assert sm.states["b"].is_active

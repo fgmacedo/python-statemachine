@@ -485,13 +485,13 @@ class TestVisitConditionFalse:
 
 @pytest.mark.parametrize("not_a_callback", [5, True])
 def test_callback_that_is_neither_a_name_nor_callable(not_a_callback):
-    class Chart(StateChart):
+    class InvalidCallback(StateChart):
         a = State(initial=True)
         b = State(final=True)
         go = a.to(b, on=not_a_callback)
 
     with pytest.raises(InvalidDefinition, match=f"Did not found name '{not_a_callback}'"):
-        Chart()
+        InvalidCallback()
 
 
 def test_event_as_a_callback_is_not_taken_as_a_name():
