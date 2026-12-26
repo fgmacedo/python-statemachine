@@ -1,4 +1,5 @@
 import inspect
+import itertools
 from functools import partial
 
 import pytest
@@ -290,3 +291,47 @@ class TestCachedBindExpected:
         # 2nd call: cache hit, same behavior
         result2 = wrapped("other", "more", event="ev2", key="b")
         assert result2 == ("ev2", ("more",), {"key": "b"})
+
+    def test_positional_only_ignores_a_keyword_of_the_same_name(self):
+        wrapped = callable_method(lambda event, /, **kwargs: (event, kwargs))
+
+        for _ in range(2):
+            assert wrapped("content", event="go", a=1) == ("content", {"event": "go", "a": 1})
+
+
+def every_signature():
+    """Lambdas with up to two parameters of each kind, that return what they receive."""
+    for positional_only, regular, keyword_only in itertools.product(range(3), repeat=3):
+        for has_args, has_kwargs, has_defaults in itertools.product((False, True), repeat=3):
+            default = "=None" if has_defaults else ""
+            first = [f"p{i}" for i in range(positional_only)]
+            second = [f"r{i}" for i in range(regular)]
+            last = [f"k{i}" for i in range(keyword_only)]
+            parameters = [f"{name}{default}" for name in first]
+            parameters += ["/"] if first else []
+            parameters += [f"{name}{default}" for name in second]
+            parameters += ["*args"] if has_args else ["*"] if last else []
+            parameters += [f"{name}{default}" for name in last]
+            parameters += ["**kwargs"] if has_kwargs else []
+            yield f"lambda {', '.join(parameters)}: locals()", first + second + last
+
+
+@pytest.mark.parametrize(("source", "names"), list(every_signature()))
+def test_second_call_binds_as_the_first(source, names):
+    def outcome(func, args, kwargs):
+        try:
+            return func(*args, **kwargs)
+        except TypeError as err:
+            return str(err)
+
+    func = eval(source)
+    names = [*names, "args"]
+    for count in range(len(names) + 1):
+        args = tuple(range(count))
+        for size in range(len(names) + 1):
+            for keys in itertools.combinations(names, size):
+                kwargs = {key: f"{key} as keyword" for key in keys}
+                SignatureAdapter.from_callable.clear_cache()
+                wrapped = callable_method(func)
+                first = outcome(wrapped, args, kwargs)
+                assert outcome(wrapped, args, kwargs) == first, (source, args, kwargs)

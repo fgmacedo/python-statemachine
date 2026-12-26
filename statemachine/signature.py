@@ -11,10 +11,26 @@ from types import FunctionType
 from types import MethodType
 from types import MethodWrapperType
 from typing import Any
+from typing import NamedTuple
 from weakref import WeakKeyDictionary
 
 BindCacheKey = tuple[int, frozenset[str]]
-BindTemplate = tuple[tuple[str, ...], str | None, str | None]  # noqa: UP007
+
+
+class BindTemplate(NamedTuple):
+    """Where each argument comes from, for calls with the same number of positional arguments
+    and the same keywords.
+    """
+
+    from_args: tuple[tuple[str, int], ...]
+    """Parameter name and position of its value."""
+
+    from_kwargs: tuple[str, ...]
+
+    var_positional: tuple[str, int] | None
+    """Name of the ``*args`` parameter and position of its first value."""
+
+    var_keyword: str | None
 
 
 _PLACEHOLDER = getattr(functools, "Placeholder", object())
@@ -167,31 +183,18 @@ class SignatureAdapter(Signature):
         kwargs: dict[str, Any],
         template: BindTemplate,
     ) -> BoundArguments:
-        param_names, kwargs_param_name, var_positional_name = template
-        arguments: dict[str, Any] = {}
-        past_var_positional = False
+        from_args, from_kwargs, var_positional, var_keyword = template
+        arguments: dict[str, Any] = {name: args[index] for name, index in from_args}
 
-        for i, name in enumerate(param_names):
-            if name == var_positional_name:
-                # Collect all remaining positional args into a tuple
-                arguments[name] = args[i:]
-                past_var_positional = True
-            elif past_var_positional:
-                # After *args, remaining params are keyword-only
-                arguments[name] = kwargs.get(name)
-            elif i < len(args):
-                # Match _full_bind: if param is also in kwargs, kwargs wins
-                # (POSITIONAL_OR_KEYWORD params prefer kwargs over positional args)
-                if name in kwargs:
-                    arguments[name] = kwargs[name]
-                else:
-                    arguments[name] = args[i]
-            else:
-                arguments[name] = kwargs.get(name)
+        if var_positional is not None:
+            name, start = var_positional
+            arguments[name] = args[start:]
 
-        if kwargs_param_name is not None:
-            matched = set(param_names)
-            arguments[kwargs_param_name] = {k: v for k, v in kwargs.items() if k not in matched}
+        for name in from_kwargs:
+            arguments[name] = kwargs.pop(name)
+
+        if var_keyword is not None:
+            arguments[var_keyword] = kwargs
 
         return BoundArguments(self, arguments)  # type: ignore[arg-type]
 
@@ -208,20 +211,21 @@ class SignatureAdapter(Signature):
         Adapted from the internal `inspect.Signature._bind`.
         """
         arguments: dict[str, Any] = {}
-        param_names_used: list[str] = []
+        from_args: list[tuple[str, int]] = []
+        from_kwargs: list[str] = []
 
         parameters = iter(self.parameters.values())
-        arg_vals = iter(args)
+        arg_vals = iter(enumerate(args))
         parameters_ex: Any = ()
         kwargs_param = None
         kwargs_param_name: str | None = None
-        var_positional_name: str | None = None
+        var_positional: tuple[str, int] | None = None
 
         while True:
             # Let's iterate through the positional arguments and corresponding
             # parameters
             try:
-                arg_val = next(arg_vals)
+                index, arg_val = next(arg_vals)
             except StopIteration:
                 # No more positional arguments
                 try:
@@ -271,18 +275,16 @@ class SignatureAdapter(Signature):
                         # We have an '*args'-like argument, let's fill it with
                         # all positional arguments we have left and move on to
                         # the next phase
-                        values = [arg_val]
-                        values.extend(arg_vals)
-                        arguments[param.name] = tuple(values)
-                        param_names_used.append(param.name)
-                        var_positional_name = param.name
+                        arguments[param.name] = args[index:]
+                        var_positional = (param.name, index)
                         break
 
                     if param.name in kwargs and param.kind != Parameter.POSITIONAL_ONLY:
                         arguments[param.name] = kwargs.pop(param.name)
+                        from_kwargs.append(param.name)
                     else:
                         arguments[param.name] = arg_val
-                    param_names_used.append(param.name)
+                        from_args.append((param.name, index))
 
         # Now, we iterate through the remaining parameters to process
         # keyword arguments
@@ -309,7 +311,7 @@ class SignatureAdapter(Signature):
                 pass
             else:
                 arguments[param_name] = arg_val
-                param_names_used.append(param_name)
+                from_kwargs.append(param_name)
 
         if kwargs:
             if kwargs_param is not None:
@@ -320,7 +322,8 @@ class SignatureAdapter(Signature):
                 # 'ignoring we got an unexpected keyword argument'
                 pass
 
-        template: BindTemplate = (tuple(param_names_used), kwargs_param_name, var_positional_name)
-        self._bind_cache[cache_key] = template
+        self._bind_cache[cache_key] = BindTemplate(
+            tuple(from_args), tuple(from_kwargs), var_positional, kwargs_param_name
+        )
 
         return BoundArguments(self, arguments)  # type: ignore[arg-type]
