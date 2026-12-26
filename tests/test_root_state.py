@@ -77,8 +77,8 @@ class TestRootStructure:
         assert [state.id for state in root_state(Shire).states] == ["shire"]
 
 
-def rebuild(chart):
-    return type(chart)(chart.__name__, chart.__bases__, dict(chart.__dict__))
+def rebuild(statechart):
+    return type(statechart)(statechart.__name__, statechart.__bases__, dict(statechart.__dict__))
 
 
 class TestRebuiltClass:
@@ -238,7 +238,7 @@ class TestRootEquality:
         assert list(sm.configuration_values) == [""]
 
     async def test_state_with_an_empty_id_in_a_document(self, sm_runner):
-        chart = load(
+        statechart = load(
             """
             name: Blank
             states:
@@ -248,7 +248,7 @@ class TestRootEquality:
             """,
             format="yaml",
         )
-        sm = await sm_runner.start(chart)
+        sm = await sm_runner.start(statechart)
         assert list(sm.configuration_values) == [""]
         await sm_runner.send(sm, "go")
         assert list(sm.configuration_values) == ["b"]
@@ -274,7 +274,7 @@ class TestRootIsInternal:
         assert pickle.loads(pickle.dumps(sm)).configuration_values == sm.configuration_values
 
     @pytest.mark.parametrize(
-        ("chart", "steps"),
+        ("statechart", "steps"),
         [
             (
                 War,
@@ -289,11 +289,11 @@ class TestRootIsInternal:
             ),
         ],
     )
-    async def test_not_in_the_configuration(self, sm_runner, chart, steps):
-        sm = await sm_runner.start(chart)
+    async def test_not_in_the_configuration(self, sm_runner, statechart, steps):
+        sm = await sm_runner.start(statechart)
         for event, expected in steps:
             if event:
                 await sm_runner.send(sm, event)
             assert set(sm.configuration_values) == expected
-            assert root_state(chart) not in sm.configuration
+            assert root_state(statechart) not in sm.configuration
             assert "__statechart__" not in {event.id for event in sm.allowed_events}

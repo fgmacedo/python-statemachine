@@ -330,8 +330,8 @@ class TestTopLevelHistory:
         with pytest.raises(InvalidDefinition, match="no path to a final state: .'last'."):
             road(validate_trap_states=False)
 
-        chart = road(validate_trap_states=False, validate_final_reachability=False)
-        sm = await sm_runner.start(chart)
+        statechart = road(validate_trap_states=False, validate_final_reachability=False)
+        sm = await sm_runner.start(statechart)
         await sm_runner.send(sm, "leave")
         await sm_runner.send(sm, "back")
         assert set(sm.configuration_values) == {"shire"}
