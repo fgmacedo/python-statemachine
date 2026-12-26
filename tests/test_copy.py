@@ -66,6 +66,19 @@ class MySM(StateChart):
         return True
 
 
+class PreparedSM(StateChart):
+    prepare = State(initial=True)
+    done = State(final=True)
+
+    finish = prepare.to(done)
+
+    def prepare_event(self):
+        return {"prepared": True}
+
+    def on_finish(self, prepared=False):
+        return prepared
+
+
 class MyModel:
     def __init__(self, name: str) -> None:
         self.name = name
@@ -189,3 +202,14 @@ def test_copy_async_statemachine_after_activation(copy_method):
         assert sm_copy.red.is_active
 
     asyncio.run(setup_and_verify())
+
+
+def test_copy_with_prepare_event(copy_method):
+    assert copy_method(PreparedSM()).send("finish") is True
+
+
+def test_prepare_key_is_not_pickled():
+    """The key holds an ``id()`` of the current process, so each process computes its own."""
+    sm = PreparedSM()
+
+    assert sm._engine._prepare_key.encode() not in pickle.dumps(sm)
