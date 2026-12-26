@@ -9,6 +9,7 @@ from inspect import iscoroutinefunction
 from itertools import chain
 from types import FunctionType
 from types import MethodType
+from types import MethodWrapperType
 from typing import Any
 from weakref import WeakKeyDictionary
 
@@ -70,6 +71,30 @@ def _has_own_call_attrs(method) -> bool:
     )
 
 
+def _returns_coroutine(method) -> bool:
+    """If calling `method` returns a coroutine.
+
+    `inspect.iscoroutinefunction` answers it for functions, but not for an object whose type
+    has an ``async def __call__``.
+    """
+    while isinstance(method, (MethodType, partial)):
+        method = method.__func__ if isinstance(method, MethodType) else method.func
+    if iscoroutinefunction(method):
+        return True
+    call = _call_method(method)
+    if call is None or isinstance(call, MethodWrapperType):
+        return False
+    return _returns_coroutine(call)
+
+
+def _call_method(obj):
+    """What Python calls for ``obj()``: ``__call__`` of the type, ignoring one set on `obj`."""
+    kind = type(obj)
+    call = next((vars(cls)["__call__"] for cls in kind.__mro__ if "__call__" in vars(cls)), None)
+    getter = getattr(type(call), "__get__", None)
+    return getter(call, obj, kind) if getter else call
+
+
 def signature_cache(user_function):
     """Caches the adapter of each function, for as long as the function is alive."""
     cache: WeakKeyDictionary[Any, dict[Any, Any]] = WeakKeyDictionary()
@@ -80,7 +105,8 @@ def signature_cache(user_function):
             return user_function(cls, method)
 
         func, derivation = key
-        # Hot reload tools replace the code of a function in place.
+        # Hot reload tools replace the code of a function in place. A new signature behind a
+        # `functools.wraps` wrapper is not noticed: the wrapper keeps its own code.
         code = getattr(func.func if type(func) is partial else func, "__code__", None)
 
         entries = cache.get(func)
@@ -122,7 +148,7 @@ class SignatureAdapter(Signature):
             sig = Signature.from_callable(method)
 
         adapter = SignatureAdapter([Parameter(p.name, p.kind) for p in sig.parameters.values()])
-        adapter.is_coroutine = iscoroutinefunction(method)
+        adapter.is_coroutine = _returns_coroutine(method)
         return adapter
 
     def bind_expected(self, *args: Any, **kwargs: Any) -> BoundArguments:

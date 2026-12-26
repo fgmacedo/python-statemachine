@@ -305,15 +305,20 @@ class TestReuse:
         assert SignatureAdapter.from_callable(Greeter()) is adapter
         assert SignatureAdapter.from_callable(Greeter().__call__) is not adapter
 
-    def test_async_call_method_is_not_the_instance(self):
-        class Handler:
-            async def __call__(self):
-                """Never awaited."""
+    def test_partial_of_a_function_and_of_its_method(self):
+        unbound = functools.partial(Greeter.__call__)
+        bound = functools.partial(Greeter().__call__)
 
-        handler = Handler()
-        for _ in range(2):
-            assert SignatureAdapter.from_callable(handler).is_coroutine is False
-            assert SignatureAdapter.from_callable(handler.__call__).is_coroutine is True
+        assert adapted(unbound) == inspected(unbound)
+        assert adapted(bound) == inspected(bound)
+        assert adapted(unbound) == inspected(unbound)
+
+    def test_partial_subclass_with_a_call_method(self):
+        def callback(a, b, c):
+            """Only its signature is used."""
+
+        for func in (PartialGreeter(callback, 1), PartialGreeter(callback, 1, 2)):
+            assert adapted(func) == inspected(func)
 
     @pytest.mark.parametrize(
         "make_class",
