@@ -65,11 +65,7 @@ class _InvokeCallableWrapper:
         self._invoke_handler = handler
         self._is_class = isinstance(handler, type)
         self._instance: Any = None
-        name = getattr(handler, "__name__", type(handler).__name__)
-        self.__name__ = name
-        self.__qualname__ = getattr(handler, "__qualname__", name)
-        # The callback system inspects __code__ for caching (signature.py)
-        self.__code__ = self.__call__.__code__
+        self.__name__ = getattr(handler, "__name__", type(handler).__name__)
 
     def __call__(self, **kwargs):
         return self._invoke_handler

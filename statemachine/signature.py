@@ -1,55 +1,111 @@
 from __future__ import annotations
 
+import functools
 from functools import partial
 from inspect import BoundArguments
 from inspect import Parameter
 from inspect import Signature
 from inspect import iscoroutinefunction
 from itertools import chain
+from types import FunctionType
 from types import MethodType
 from typing import Any
+from weakref import WeakKeyDictionary
 
 BindCacheKey = tuple[int, frozenset[str]]
 BindTemplate = tuple[tuple[str, ...], str | None, str | None]  # noqa: UP007
 
 
-def _make_key(method):
-    method = method.func if isinstance(method, partial) else method
-    if isinstance(method, property):  # pragma: no cover
-        assert method.fget is not None
-        method = method.fget
-    if isinstance(method, MethodType):
-        return hash(
-            (
-                method.__qualname__,
-                method.__self__.__class__.__name__,
-                method.__code__.co_varnames,
-            )
-        )
-    else:
-        return hash((method.__qualname__, method.__code__.co_varnames))
+_PLACEHOLDER = getattr(functools, "Placeholder", object())
+"""Reserves a positional argument of a ``partial`` (Python 3.14+)."""
+
+
+def _cache_key(method) -> "tuple[Any, Any] | None":
+    """The object that defines how to call `method`, and how `method` derives from it.
+
+    Bound methods, and most partials, are new objects on every access, so they are identified
+    by their function. The first item is always compared by identity: a user-defined ``__eq__``
+    could equate callables that have different signatures.
+
+    Returns:
+        ``None`` if the callable cannot be cached.
+    """
+    kind = type(method)
+    if kind is FunctionType:
+        return method, "function"
+
+    if kind is MethodType:
+        func = method.__func__
+        return (func, "method") if type(func) in (FunctionType, partial) else None
+
+    if kind is partial:
+        source = None if _has_own_call_attrs(method) else _cache_key(method.func)
+        if source is None:
+            return method, "function"
+        reserved = tuple([arg is _PLACEHOLDER for arg in method.args])
+        return source[0], (source[1], reserved, tuple(method.keywords))
+
+    if isinstance(method, (type, partial)) or hasattr(kind, "__get__"):
+        return None
+
+    if _has_own_call_attrs(method):
+        return None
+
+    call = getattr(method, "__call__", None)  # noqa: B004
+    if type(call) is not MethodType or call.__func__ is not kind.__call__:
+        return None
+    return (call.__func__, "instance") if type(call.__func__) is FunctionType else None
+
+
+def _has_own_call_attrs(method) -> bool:
+    """If the object has an attribute that `inspect` reads before looking at its ``__call__``."""
+    return (
+        hasattr(method, "__signature__")
+        or hasattr(method, "__wrapped__")
+        or hasattr(method, "__defaults__")
+        or hasattr(method, "__text_signature__")
+        or hasattr(method, "__partialmethod__")
+        or hasattr(method, "_partialmethod")
+        or hasattr(method, "_is_coroutine_marker")
+    )
 
 
 def signature_cache(user_function):
-    cache = {}
-    cache_get = cache.get
+    """Caches the adapter of each function, for as long as the function is alive."""
+    cache: WeakKeyDictionary[Any, dict[Any, Any]] = WeakKeyDictionary()
 
     def cached_function(cls, method):
-        key = _make_key(method)
-        sig = cache_get(key)
-        if sig is None:
-            sig = user_function(cls, method)
-            cache[key] = sig
+        key = _cache_key(method)
+        if key is None:
+            return user_function(cls, method)
 
-        return sig
+        func, derivation = key
+        # Hot reload tools replace the code of a function in place.
+        code = getattr(func.func if type(func) is partial else func, "__code__", None)
+
+        entries = cache.get(func)
+        if entries is None:
+            entries = cache.setdefault(func, {})
+        entry = entries.get(derivation)
+        if entry is not None and entry[0] is code:
+            return entry[1]
+
+        adapter = user_function(cls, method)
+        entries[derivation] = (code, adapter)
+        return adapter
 
     cached_function.clear_cache = cache.clear
-    cached_function.make_key = _make_key
 
     return cached_function
 
 
 class SignatureAdapter(Signature):
+    """How to call a callable: the names and kinds of its parameters.
+
+    Default values and annotations are left out. Binding does not use them, and they may refer
+    to the callable or to its class, which a cached adapter would then keep alive.
+    """
+
     is_coroutine: bool = False
     _bind_cache: dict[BindCacheKey, BindTemplate]
 
@@ -62,13 +118,10 @@ class SignatureAdapter(Signature):
     def from_callable(cls, method):
         if hasattr(method, "__signature__"):
             sig = method.__signature__
-            adapter = SignatureAdapter(
-                sig.parameters.values(),
-                return_annotation=sig.return_annotation,
-            )
         else:
-            adapter = super().from_callable(method)
+            sig = Signature.from_callable(method)
 
+        adapter = SignatureAdapter([Parameter(p.name, p.kind) for p in sig.parameters.values()])
         adapter.is_coroutine = iscoroutinefunction(method)
         return adapter
 
@@ -165,17 +218,8 @@ class SignatureAdapter(Signature):
                             raise TypeError(msg) from None
                         parameters_ex = (param,)
                         break
-                    elif (
-                        param.kind == Parameter.VAR_KEYWORD or param.default is not Parameter.empty
-                    ):
-                        # That's fine too - we have a default value for this
-                        # parameter.  So, lets start parsing `kwargs`, starting
-                        # with the current parameter
-                        parameters_ex = (param,)
-                        break
                     else:
-                        # No default, not VAR_KEYWORD, not VAR_POSITIONAL,
-                        # not in `kwargs`
+                        # Not in `kwargs`: if it is required, the call itself fails
                         parameters_ex = (param,)
                         break
             else:

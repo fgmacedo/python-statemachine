@@ -159,9 +159,6 @@ class ParseTime:
 class CallableAction:
     action: Any
 
-    def __init__(self):
-        self.__qualname__ = f"{self.__class__.__module__}.{self.__class__.__name__}"
-
     def __call__(self, *args, **kwargs):
         raise NotImplementedError
 
@@ -174,10 +171,6 @@ class CallableAction:
     @property
     def __name__(self):
         return str(self)
-
-    @property
-    def __code__(self):
-        return self.__call__.__code__
 
 
 class Cond(CallableAction):
