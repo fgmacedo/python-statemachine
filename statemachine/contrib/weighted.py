@@ -51,7 +51,6 @@ def _make_weighted_cond(index: int, group: _WeightedGroup, weight: float, total_
         return selected == index
 
     weighted_cond.__name__ = f"weight={weight} ({pct:.0f}%)"
-    weighted_cond.__qualname__ = f"_weighted_cond_{index}_{id(group)}"
     return weighted_cond
 
 
