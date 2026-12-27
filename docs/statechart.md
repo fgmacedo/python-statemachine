@@ -363,14 +363,8 @@ Note that plain Python mixins do not run under `StateChart`'s class-body scope, 
 The following public `StateChart` API names are protected so user declarations
 cannot break the machine's public interface:
 
-- **Properties & state:** `name`, `id`, `model`, `state_field`, `start_value`,
-  `start_configuration_values`, `history_values`, `initial_state`,
-  `final_states`, `states`, `states_map`, `events`, `allowed_events`,
-  `enabled_events`, `configuration`, `configuration_values`, `current_state`,
-  `current_state_value`, `is_terminated`, `active_listeners`,
-  `TransitionNotAllowed`.
-- **Methods:** `send`, `raise_`, `cancel_event`, `activate_initial_state`,
-  `add_listener`, `bind_events_to`.
+- **Properties & attributes:** {{ reserved_attributes }}.
+- **Methods:** {{ reserved_methods }}.
 
 If you declare a state or event with one of those names, it is still registered
 and usable via `sm.send("<event>")` and `cls.states_map`:
