@@ -184,6 +184,26 @@ class Listeners:
 
         yield f"{spec.attr_name}-{id(spec.func)}@None", partial(callable_method, spec.func)
 
+    @staticmethod
+    def _classify_listener_attr(
+        listener: Listener,
+        name: str,
+        *,
+        allow_events: bool,
+        callable_matches: list[tuple[str, Callable]],
+        event_matches: list[tuple[str, Callable]],
+        attr_matches: list[tuple[str, Callable]],
+    ) -> None:
+        key = listener.build_key(name)
+        func = getattr(listener.obj, name)
+        if not callable(func):
+            attr_matches.append((key, partial(attr_method, name, listener.obj)))
+        elif isinstance(func, Event):
+            if allow_events and func.id == name:
+                event_matches.append((key, partial(event_method, func)))
+        else:
+            callable_matches.append((key, partial(callable_method, func)))
+
     def search_name(self, name, *, allow_events: bool = True):
         if name not in self.all_attrs:
             return
@@ -192,28 +212,19 @@ class Listeners:
         attr_matches: list[tuple[str, Callable]] = []
 
         for listener in self.items:
-            if name not in listener.all_attrs:
-                continue
+            if name in listener.all_attrs:
+                self._classify_listener_attr(
+                    listener,
+                    name,
+                    allow_events=allow_events,
+                    callable_matches=callable_matches,
+                    event_matches=event_matches,
+                    attr_matches=attr_matches,
+                )
 
-            key = listener.build_key(name)
-            func = getattr(listener.obj, name)
-            if not callable(func):
-                attr_matches.append((key, partial(attr_method, name, listener.obj)))
-                continue
-
-            if isinstance(func, Event):
-                if allow_events and func.id == name:
-                    event_matches.append((key, partial(event_method, func)))
-                continue
-
-            callable_matches.append((key, partial(callable_method, func)))
-
-        if callable_matches or event_matches:
-            yield from callable_matches
-            yield from event_matches
-            if callable_matches:
-                yield from attr_matches
-        else:
+        yield from callable_matches
+        yield from event_matches
+        if callable_matches or not event_matches:
             yield from attr_matches
 
 

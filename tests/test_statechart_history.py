@@ -289,7 +289,7 @@ class TestRootAndValidationHistoryStates:
         await sm_runner.send(sm, "advance")
         assert {"work", "step2"} <= set(sm.configuration_values)
         await sm_runner.send(sm, "pause")
-        assert set(sm.configuration_values) == {"paused"}
+        assert {"paused"} == set(sm.configuration_values)
         await sm_runner.send(sm, "resume")
         assert {"work", "step2"} <= set(sm.configuration_values)
 
@@ -333,7 +333,7 @@ class TestRootAndValidationHistoryStates:
         await sm_runner.send(sm, "to_right")
         await sm_runner.send(sm, "step_r")
         await sm_runner.send(sm, "back_left")
-        assert set(sm.configuration_values) == {"left", "b"}
+        assert {"left", "b"} == set(sm.configuration_values)
 
     def test_history_only_chart_or_compound_raises_invalid_definition(self):
         with pytest.raises(InvalidDefinition, match="at least one state"):
@@ -366,4 +366,4 @@ class TestRootAndValidationHistoryStates:
         )
         sm = await sm_runner.start(cls)
         await sm_runner.send(sm, "go")
-        assert calls == ["x"]
+        assert ["x"] == calls

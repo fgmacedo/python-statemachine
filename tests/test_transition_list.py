@@ -114,7 +114,7 @@ async def test_transition_list_add_event_in_class_body(sm_runner):
         go = a.to(b)
         go.add_event("alt")
 
-    assert {"go", "alt"} == {e.id for e in MultiEvent.events}
+    assert {e.id for e in MultiEvent.events} == {"go", "alt"}
     sm = await sm_runner.start(MultiEvent)
     await sm_runner.send(sm, "alt")
     assert set(sm.configuration_values) == {"b"}

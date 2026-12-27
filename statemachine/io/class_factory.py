@@ -164,27 +164,21 @@ def _callback_bindings(
     ]
 
 
+def _lookup_target_ref(tid: str, id_to_path: "dict[str, tuple[str, ...] | None]") -> StatePathRef:
+    if tid not in id_to_path:
+        raise InvalidDefinition(f"Unknown target state '{tid}'.")
+    path = id_to_path[tid]
+    if path is None:
+        raise InvalidDefinition(f"Ambiguous target state '{tid}'.")
+    return StatePathRef(path)
+
+
 def _resolve_target_refs(
     target_state_id: "str | None", id_to_path: "dict[str, tuple[str, ...] | None]"
 ) -> tuple[StatePathRef, ...]:
     if not target_state_id:
         return ()
-    if " " not in target_state_id:
-        if target_state_id not in id_to_path:
-            raise InvalidDefinition(f"Unknown target state '{target_state_id}'.")
-        path = id_to_path[target_state_id]
-        if path is None:
-            raise InvalidDefinition(f"Ambiguous target state '{target_state_id}'.")
-        return (StatePathRef(path),)
-    refs: list[StatePathRef] = []
-    for tid in target_state_id.split():
-        if tid not in id_to_path:
-            raise InvalidDefinition(f"Unknown target state '{tid}'.")
-        path = id_to_path[tid]
-        if path is None:
-            raise InvalidDefinition(f"Ambiguous target state '{tid}'.")
-        refs.append(StatePathRef(path))
-    return tuple(refs)
+    return tuple(_lookup_target_ref(tid, id_to_path) for tid in target_state_id.split())
 
 
 def _append_transition_event_item(
@@ -299,6 +293,43 @@ def _build_transitions_from_dict(
     return tuple(result)
 
 
+def _build_history_blueprints(
+    inner_history_def: "Mapping[str, Mapping[str, Any]] | None",
+    *,
+    path: tuple[str, ...],
+    id_to_path: "dict[str, tuple[str, ...] | None]",
+    child_scope: int,
+) -> tuple[HistoryBlueprint, ...]:
+    if not inner_history_def:
+        return ()
+    histories: list[HistoryBlueprint] = []
+    for hist_id, h_def in inner_history_def.items():
+        _check_unknown_keys(h_def, _HISTORY_DEF_KEYS, "history state", hist_id)
+        h_on = h_def.get("on")
+        h_trans_list = h_def.get("transitions")
+        h_trans = (
+            _build_transitions_from_dict(
+                (*path, hist_id),
+                h_on or {},
+                h_trans_list or [],
+                id_to_path=id_to_path,
+                scope_id=child_scope,
+            )
+            if (h_on or h_trans_list)
+            else ()
+        )
+        histories.append(
+            HistoryBlueprint(
+                id=hist_id,
+                name=h_def.get("name", ""),
+                value=h_def.get("value"),
+                type=h_def.get("type", "shallow"),
+                transitions=h_trans,
+            )
+        )
+    return tuple(histories)
+
+
 def _build_state_blueprints(
     states: Mapping[str, Mapping[str, Any]],
     *,
@@ -327,34 +358,12 @@ def _build_state_blueprints(
             child_states = ()
             child_transitions = []
 
-        inner_history_def = raw_def.get("history")
-        histories: list[HistoryBlueprint] = []
-        if inner_history_def:
-            for hist_id, h_def in inner_history_def.items():
-                _check_unknown_keys(h_def, _HISTORY_DEF_KEYS, "history state", hist_id)
-                h_path = (*path, hist_id)
-                h_on = h_def.get("on")
-                h_trans_list = h_def.get("transitions")
-                h_trans = (
-                    _build_transitions_from_dict(
-                        h_path,
-                        h_on or {},
-                        h_trans_list or [],
-                        id_to_path=id_to_path,
-                        scope_id=child_scope,
-                    )
-                    if (h_on or h_trans_list)
-                    else ()
-                )
-                histories.append(
-                    HistoryBlueprint(
-                        id=hist_id,
-                        name=h_def.get("name", ""),
-                        value=h_def.get("value"),
-                        type=h_def.get("type", "shallow"),
-                        transitions=h_trans,
-                    )
-                )
+        histories = _build_history_blueprints(
+            raw_def.get("history"),
+            path=path,
+            id_to_path=id_to_path,
+            child_scope=child_scope,
+        )
 
         on_dict = raw_def.get("on")
         trans_list = raw_def.get("transitions")

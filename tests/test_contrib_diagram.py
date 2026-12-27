@@ -647,7 +647,7 @@ class TestExtract:
 
         graph = extract(Lamp)
         state_ids = {s.id for s in graph.states}
-        assert {"off", "on", "h"} == state_ids
+        assert state_ids == {"off", "on", "h"}
         assert any(t.source == "h" and t.targets == ["off"] for t in graph.transitions)
 
     def test_internal_transition_actions_extracted(self):

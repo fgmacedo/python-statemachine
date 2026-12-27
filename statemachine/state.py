@@ -113,6 +113,7 @@ class NestedStateFactory(type):
             new_cls._factory_kwargs = kwargs  # type: ignore [attr-defined]
             return new_cls  # type: ignore [return-value]
 
+        from .blueprint import StateBodyOptions
         from .blueprint import read_body_blueprint
 
         scope = pop_body_scope(attrs)
@@ -131,7 +132,7 @@ class NestedStateFactory(type):
             nested=True,
             name=name,
             token=shell_token,
-            **inherited_kwargs,
+            options=StateBodyOptions(**inherited_kwargs),
         )
 
         return _NestedStateShell(blueprint, token=shell_token)

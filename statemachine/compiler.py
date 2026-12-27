@@ -331,35 +331,31 @@ class _BlueprintCompiler:
             _("Unexpected AnyState reference in target position.")
         )  # pragma: no cover
 
+    def _resolve_unnamed_event_tokens(self, t_bp: TransitionBlueprint) -> list[str]:
+        resolved: list[str] = list(t_bp.events)
+        for tok in t_bp.unnamed_events:
+            ids = self.unnamed_events.get(tok)
+            if not ids:
+                raise InvalidDefinition(
+                    _(
+                        "An event in a transition has no id. Give it one with "
+                        "`Event(id=...)`, or bind it to a name in the class body."
+                    )
+                )
+            resolved.extend(eid for eid in ids if eid not in resolved)
+        return resolved
+
     def _resolve_transition_events(
         self, t_bp: TransitionBlueprint
     ) -> "tuple[str, ...] | list[str]":
-        if t_bp.inline_event_specs:
-            for spec in t_bp.inline_event_specs:
-                self._merge_event_spec(spec)
+        for spec in t_bp.inline_event_specs:
+            self._merge_event_spec(spec)
 
-        event_specs = self.event_specs
-        if not t_bp.unnamed_events:
-            resolved: "tuple[str, ...] | list[str]" = t_bp.events
-        else:
-            resolved_list: list[str] = list(t_bp.events)
-            for tok in t_bp.unnamed_events:
-                ids = self.unnamed_events.get(tok)
-                if not ids:
-                    raise InvalidDefinition(
-                        _(
-                            "An event in a transition has no id. Give it one with "
-                            "`Event(id=...)`, or bind it to a name in the class body."
-                        )
-                    )
-                for eid in ids:
-                    if eid not in resolved_list:
-                        resolved_list.append(eid)
-            resolved = resolved_list
-
+        resolved: "tuple[str, ...] | list[str]" = (
+            self._resolve_unnamed_event_tokens(t_bp) if t_bp.unnamed_events else t_bp.events
+        )
         for eid in resolved:
-            if eid not in event_specs:
-                event_specs[eid] = EventSpec(id=eid)
+            self.event_specs.setdefault(eid, EventSpec(id=eid))
         return resolved
 
     def _prepare_transitions(
@@ -368,6 +364,54 @@ class _BlueprintCompiler:
         ordered = sorted(self.all_transitions, key=lambda item: item[1].order)
         return [(t_bp, self._resolve_transition_events(t_bp)) for _owner, t_bp in ordered]
 
+    def _resolve_targets(self, bp_targets: tuple[StateRef, ...]) -> "State | list[State] | None":
+        if not bp_targets:
+            return None
+        if len(bp_targets) == 1:
+            return self._resolve_ref(bp_targets[0])
+        return [self._resolve_ref(t_ref) for t_ref in bp_targets]
+
+    def _resolve_sources(self, t_bp: TransitionBlueprint) -> "list[State] | tuple[State, ...]":
+        if isinstance(t_bp.source, AnyStateRef):
+            assert t_bp.scope_id is not None
+            return [
+                s
+                for s in self.scope_children.get(t_bp.scope_id, [])
+                if not s.final and not s.is_history
+            ]
+        return (self._resolve_ref(t_bp.source),)
+
+    def _build_compiled_transition(
+        self,
+        source: State,
+        target_arg: "State | list[State] | None",
+        resolved_events: "tuple[str, ...] | list[str]",
+        event_objs: "list[Event] | None",
+        t_bp: TransitionBlueprint,
+    ) -> Transition:
+        if source.is_history:
+            self._validate_history_transition(source, resolved_events, t_bp)
+        if t_bp.initial and (
+            event_objs is not None
+            or any(
+                cb.group in (CallbackGroup.COND, CallbackGroup.VALIDATOR) for cb in t_bp.callbacks
+            )
+        ):
+            raise InvalidDefinition("Initial transitions should not have conditions or events.")
+
+        transition = Transition(
+            source=source,
+            target=target_arg,
+            internal=t_bp.internal,
+            initial=t_bp.initial,
+        )
+        if event_objs is not None:
+            transition._events._items = list(event_objs)
+        if t_bp.callbacks:
+            self._apply_callbacks(transition._specs, t_bp.callbacks)
+        source.transitions.transitions.append(transition)
+        return transition
+
     def _wire_all_transitions(
         self,
         prepared: list[tuple[TransitionBlueprint, "tuple[str, ...] | list[str]"]],
@@ -375,54 +419,17 @@ class _BlueprintCompiler:
     ) -> list[Transition]:
         created: list[Transition] = []
         for t_bp, resolved_events in prepared:
-            bp_targets = t_bp.targets
-            target_arg: "State | list[State] | None"
-            if not bp_targets:
-                target_arg = None
-            elif len(bp_targets) == 1:
-                target_arg = self._resolve_ref(bp_targets[0])
-            else:
-                target_arg = [self._resolve_ref(t_ref) for t_ref in bp_targets]
-
-            if isinstance(t_bp.source, AnyStateRef):
-                assert t_bp.scope_id is not None
-                sources: "list[State] | tuple[State, ...]" = [
-                    s
-                    for s in self.scope_children.get(t_bp.scope_id, [])
-                    if not s.final and not s.is_history
-                ]
-            else:
-                sources = (self._resolve_ref(t_bp.source),)
-
+            target_arg = self._resolve_targets(t_bp.targets)
+            sources = self._resolve_sources(t_bp)
             event_objs: "list[Event] | None" = (
                 [events[eid] for eid in resolved_events] if resolved_events else None
             )
-
             for source in sources:
-                if source.is_history:
-                    self._validate_history_transition(source, resolved_events, t_bp)
-                transition = Transition(
-                    source=source,
-                    target=target_arg,
-                    internal=t_bp.internal,
-                    initial=t_bp.initial,
+                created.append(
+                    self._build_compiled_transition(
+                        source, target_arg, resolved_events, event_objs, t_bp
+                    )
                 )
-                if t_bp.initial and (
-                    event_objs is not None
-                    or any(
-                        cb.group in (CallbackGroup.COND, CallbackGroup.VALIDATOR)
-                        for cb in t_bp.callbacks
-                    )
-                ):
-                    raise InvalidDefinition(
-                        "Initial transitions should not have conditions or events."
-                    )
-                if event_objs is not None:
-                    transition._events._items = list(event_objs)
-                if t_bp.callbacks:
-                    self._apply_callbacks(transition._specs, t_bp.callbacks)
-                source.transitions.transitions.append(transition)
-                created.append(transition)
         return created
 
     def _validate_history_transition(

@@ -485,8 +485,13 @@ class TestEventBindingAndAliases:
             back = b.to(h)
 
         assert len(EdgeDeclarations.h.transitions) == 1
-        assert {"t", "go", "finish", "extra", "ev", "back"} == {
-            e.id for e in EdgeDeclarations.events
+        assert {e.id for e in EdgeDeclarations.events} == {
+            "t",
+            "go",
+            "finish",
+            "extra",
+            "ev",
+            "back",
         }
 
     def test_inherited_event_without_explicit_delay_does_not_conflict_in_subclass(self):

@@ -207,7 +207,7 @@ class TestBodyParity:
             pay = draft.to(paid)
             stop = cancelled.from_.any(event="cancel")
 
-        assert {"pay", "stop", "cancel"} == {e.id for e in TopOrderAssigned.events}
+        assert {e.id for e in TopOrderAssigned.events} == {"pay", "stop", "cancel"}
         sm2 = await sm_runner.start(TopOrderAssigned)
         await sm_runner.send(sm2, "cancel")
         assert set(sm2.configuration_values) == {"cancelled"}

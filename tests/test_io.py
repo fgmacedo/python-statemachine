@@ -254,7 +254,7 @@ class TestDefinitionValidationAndEvents:
             },
         )
         assert not hasattr(cls, "_pre_blueprint")
-        assert {"done_state_x", "done.state.x"} == {e.id for e in cls.events}
+        assert {e.id for e in cls.events} == {"done_state_x", "done.state.x"}
 
     def test_empty_onexit_block_in_definition_builder(self):
         from statemachine.io.builder import DefinitionBuilder

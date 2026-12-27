@@ -286,16 +286,29 @@ class StateMachineMetaclass(type):
                 if alias not in _PROTECTED_API_ATTRS:
                     setattr(cls, alias, state)
 
+    def _validate_nested_event_alias(
+        cls, alias: str, top_state_ids: "set[str] | tuple[str, ...]", attrs: dict[str, Any]
+    ) -> None:
+        existing = cls.__dict__.get(alias)
+        if alias in top_state_ids or (
+            existing is not None and not isinstance(existing, Event) and alias in attrs
+        ):
+            raise InvalidDefinition(
+                _(
+                    "Event alias '{}' in a nested state clashes with '{}' in '{}'. "
+                    "Rename one of them."
+                ).format(alias, alias, cls.__name__)
+            )
+
     def _publish_events(cls, compiled: CompiledStateChart, attrs: dict[str, Any]) -> None:
         for event_id, event in compiled.events.items():
-            if event_id in _PROTECTED_API_ATTRS:
-                continue
-            setattr(cls, event_id, event)
+            if event_id not in _PROTECTED_API_ATTRS:
+                setattr(cls, event_id, event)
 
         if not compiled.event_aliases:
             return
 
-        top_state_ids = (
+        top_state_ids: "set[str] | tuple[str, ...]" = (
             (compiled.states._states.keys() | {h.id for h in compiled.root.history})
             if compiled.nested_event_aliases
             else ()
@@ -305,16 +318,7 @@ class StateMachineMetaclass(type):
             if alias in _PROTECTED_API_ATTRS or alias in compiled.events:
                 continue
             if alias in compiled.nested_event_aliases:
-                existing = cls.__dict__.get(alias)
-                if alias in top_state_ids or (
-                    existing is not None and not isinstance(existing, Event) and alias in attrs
-                ):
-                    raise InvalidDefinition(
-                        _(
-                            "Event alias '{}' in a nested state clashes with '{}' in '{}'. "
-                            "Rename one of them."
-                        ).format(alias, alias, cls.__name__)
-                    )
+                cls._validate_nested_event_alias(alias, top_state_ids, attrs)
             setattr(cls, alias, event)
 
     def _unpack_nested_methods(

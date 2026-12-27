@@ -112,18 +112,21 @@ class CallbackSpec:
             self.may_contain_boolean_expression = not is_convention and group == CallbackGroup.COND
         elif isinstance(func, property):
             self.reference = SpecReference.PROPERTY
-            self.attr_name = func and func.fget and func.fget.__name__ or ""
+            self.attr_name = func.fget.__name__ if func.fget is not None else ""
             self.may_contain_boolean_expression = False
         else:
-            self.reference = SpecReference.CALLABLE
-            is_partial = isinstance(func, partial)
-            self.is_bounded = is_partial or hasattr(func, "__self__")
-            name = func.func.__name__ if is_partial else func.__name__
-            self.attr_name = name if not is_event or self.is_bounded else f"_{name}_"
-            if not self.is_bounded:
-                func.attr_name = self.attr_name  # type: ignore[union-attr]
-                func.is_event = is_event  # type: ignore[union-attr]
-            self.may_contain_boolean_expression = False
+            self._init_callable_reference(func, is_event)
+
+    def _init_callable_reference(self, func, is_event: bool) -> None:
+        self.reference = SpecReference.CALLABLE
+        is_partial = isinstance(func, partial)
+        self.is_bounded = is_partial or hasattr(func, "__self__")
+        name = func.func.__name__ if is_partial else func.__name__
+        self.attr_name = name if not is_event or self.is_bounded else f"_{name}_"
+        if not self.is_bounded:
+            func.attr_name = self.attr_name  # type: ignore[union-attr]
+            func.is_event = is_event  # type: ignore[union-attr]
+        self.may_contain_boolean_expression = False
 
     def __repr__(self):
         return f"{type(self).__name__}({self.func!r}, is_convention={self.is_convention!r})"
