@@ -141,6 +141,28 @@ True
 
 ```
 
+`from_.any()` is independent of declaration order (states declared after it in the same
+scope are included), works with `event=` and as a bare statement, and covers inherited
+non-final states when declared in a subclass without leaking across sibling base classes:
+
+```py
+>>> class BareFromAny(StateChart):
+...     cancelled = State(final=True)
+...     cancelled.from_.any(event="abort")
+...     pending = State(initial=True)
+...     processing = State()
+...     done = State(final=True)
+...
+...     start = pending.to(processing)
+...     finish = processing.to(done)
+
+>>> sm = BareFromAny()
+>>> sm.send("abort")
+>>> "cancelled" in sm.configuration_values
+True
+
+```
+
 With {ref}`compound states <compound-states>`, there is another way to model
 the same workflow: group the cancellable states under a compound parent, and
 define a single transition out of it. The `cancel` event exits the compound

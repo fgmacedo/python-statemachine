@@ -315,3 +315,58 @@ the class and its instances:
 | `events` | `list[Event]` | All events declared on the class |
 | `initial_state` | `State` | The top-level initial state |
 | `states_map` | `dict` | Mapping from state values to `State` objects (all nesting levels) |
+
+
+(subclassing-statecharts)=
+
+## Subclassing and inheritance
+
+Each `StateChart` subclass compiles its own isolated state graph from its lineage's
+declarations. Adding transitions, decorator callbacks (`@Base.state.enter`,
+`@Base.event.on`), or new states in a subclass never mutates the base class or sibling
+subclasses:
+
+```py
+>>> class BaseOrder(StateChart):
+...     pending = State(initial=True)
+...     done = State(final=True)
+...
+...     finish = pending.to(done)
+
+>>> class RetryableOrder(BaseOrder):
+...     retry = BaseOrder.pending.to.itself()
+
+>>> [e.id for e in BaseOrder.events]
+['finish']
+
+>>> sorted(e.id for e in RetryableOrder.events)
+['finish', 'retry']
+
+```
+
+Plain Python mixins that declare states, events, or transitions are supported as well,
+and diamond inheritance merges each ancestor's declarations once without duplication.
+
+
+(reserved-names)=
+
+## Reserved library names
+
+Core `StateChart` API attributes (`send`, `raise_`, `model`, `states`, `states_map`,
+`events`, `configuration`, `configuration_values`, `current_state`, `is_terminated`,
+etc.) are protected so user declarations cannot break the machine's public API. If you
+declare a state or event with one of those names, it is still registered and usable via
+`sm.send("<event>")` and `cls.states_map`:
+
+```py
+>>> class Mailer(StateChart):
+...     model = State(initial=True)
+...     done = State(final=True)
+...     send = model.to(done)
+
+>>> sm = Mailer()
+>>> sm.send("send")
+>>> "done" in sm.configuration_values
+True
+
+```
