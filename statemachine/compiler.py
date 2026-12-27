@@ -21,8 +21,6 @@ from .blueprint import TransitionBlueprint
 from .callbacks import CallbackGroup
 from .callbacks import CallbackSpec
 from .callbacks import CallbackSpecList
-from .callbacks import SpecReference
-from .callbacks import is_unbounded_reference
 from .event import Event
 from .exceptions import InvalidDefinition
 from .graph import disconnected_states
@@ -30,7 +28,6 @@ from .graph import iterate_root_states_and_transitions
 from .graph import iterate_states
 from .graph import states_without_path_to_final_states
 from .i18n import _
-from .spec_parser import names_in_boolean_expr
 from .state import _STATE_RESERVED_ATTRS
 from .state import HistoryState
 from .state import State
@@ -52,6 +49,7 @@ class CompiledStateChart:
     initial_state: "State | None"
     final_states: list[State]
     nested_methods: list[tuple[State, str, Any]]
+    transition_owners: dict[int, State]
     abstract: bool
 
 
@@ -71,6 +69,7 @@ class _BlueprintCompiler:
         self.raw_aliases: list[tuple[str, str]] = []
         self.nested_event_aliases: set[str] = set()
         self.nested_methods: list[tuple[State, str, Any]] = []
+        self.transition_owners: dict[int, State] = {}
         self.all_transitions: list[tuple[State, TransitionBlueprint]] = []
         self.all_state_callbacks: list[tuple[StateRef, CallbackBinding]] = []
         self.all_event_callbacks: list[tuple[str, CallbackBinding]] = []
@@ -100,6 +99,7 @@ class _BlueprintCompiler:
                 initial_state=None,
                 final_states=[],
                 nested_methods=[],
+                transition_owners={},
                 abstract=True,
             )
 
@@ -114,6 +114,9 @@ class _BlueprintCompiler:
 
         self.root.states = top_states  # type: ignore[assignment]
         self.root.is_atomic = not bool(top_states)
+        lookup = self._build_state_lookup(top_states)
+        if lookup:
+            top_states._lookup = lookup
 
         # Collect root-level declarations (events, unnamed events, transitions, callbacks).
         self._collect_body_declarations(broot, owner_state=self.root, is_root=True)
@@ -160,8 +163,20 @@ class _BlueprintCompiler:
             initial_state=initial_state,
             final_states=final_states,
             nested_methods=self.nested_methods,
+            transition_owners=self.transition_owners,
             abstract=False,
         )
+
+    def _build_state_lookup(self, top_states: States) -> "dict[str, State | None]":
+        lookup: dict[str, State | None] = {}
+        for path, state in self.by_path.items():
+            if state.is_history or len(path) == 1:
+                continue
+            lookup[".".join(path)] = state
+            bare = state.id
+            if bare not in top_states._states:
+                lookup[bare] = None if bare in lookup else state
+        return lookup
 
     def _build_events_only(self, broot: StateBlueprint) -> dict[str, Event]:
         for spec in broot.events:
@@ -360,9 +375,9 @@ class _BlueprintCompiler:
 
     def _prepare_transitions(
         self,
-    ) -> list[tuple[TransitionBlueprint, "tuple[str, ...] | list[str]"]]:
+    ) -> list[tuple[State, TransitionBlueprint, "tuple[str, ...] | list[str]"]]:
         ordered = sorted(self.all_transitions, key=lambda item: item[1].order)
-        return [(t_bp, self._resolve_transition_events(t_bp)) for _owner, t_bp in ordered]
+        return [(owner, t_bp, self._resolve_transition_events(t_bp)) for owner, t_bp in ordered]
 
     def _resolve_targets(self, bp_targets: tuple[StateRef, ...]) -> "State | list[State] | None":
         if not bp_targets:
@@ -383,6 +398,7 @@ class _BlueprintCompiler:
 
     def _build_compiled_transition(
         self,
+        owner: State,
         source: State,
         target_arg: "State | list[State] | None",
         resolved_events: "tuple[str, ...] | list[str]",
@@ -405,6 +421,8 @@ class _BlueprintCompiler:
             internal=t_bp.internal,
             initial=t_bp.initial,
         )
+        if not owner._is_root:
+            self.transition_owners[id(transition._specs)] = owner
         if event_objs is not None:
             transition._events._items = list(event_objs)
         if t_bp.callbacks:
@@ -414,11 +432,11 @@ class _BlueprintCompiler:
 
     def _wire_all_transitions(
         self,
-        prepared: list[tuple[TransitionBlueprint, "tuple[str, ...] | list[str]"]],
+        prepared: list[tuple[State, TransitionBlueprint, "tuple[str, ...] | list[str]"]],
         events: dict[str, Event],
     ) -> list[Transition]:
         created: list[Transition] = []
-        for t_bp, resolved_events in prepared:
+        for owner, t_bp, resolved_events in prepared:
             target_arg = self._resolve_targets(t_bp.targets)
             sources = self._resolve_sources(t_bp)
             event_objs: "list[Event] | None" = (
@@ -427,7 +445,7 @@ class _BlueprintCompiler:
             for source in sources:
                 created.append(
                     self._build_compiled_transition(
-                        source, target_arg, resolved_events, event_objs, t_bp
+                        owner, source, target_arg, resolved_events, event_objs, t_bp
                     )
                 )
         return created
@@ -544,7 +562,7 @@ class _BlueprintCompiler:
 
         # 2. Disconnected states check (when enabled).
         if self.blueprint.validate_disconnected_states:
-            unreachable = disconnected_states(initial_state, set(self.states_map.values()))
+            unreachable = disconnected_states(initial_state, self.states_map.values())
             if unreachable:
                 raise InvalidDefinition(
                     _(
@@ -593,29 +611,3 @@ def compile_blueprint(
 ) -> CompiledStateChart:
     """Compile an immutable :class:`StateChartBlueprint` into fresh runtime state objects."""
     return _BlueprintCompiler(blueprint, owner_cls=owner_cls).compile()
-
-
-def names_resolved_by_name(root_specs: CallbackSpecList, root_state: State) -> set[str]:
-    """Return every identifier referenced by string name or boolean expression."""
-    names: set[str] = set()
-    for specs in (
-        root_specs,
-        *(v._specs for v in iterate_root_states_and_transitions(root_state)),
-    ):
-        for spec in specs:
-            if spec.may_contain_boolean_expression:
-                names.update(names_in_boolean_expr(spec.attr_name))
-            elif spec.reference is SpecReference.NAME:
-                names.add(spec.attr_name)
-    return names
-
-
-def can_store_apart(existing: Any, owners: list[tuple[State, Any]]) -> bool:
-    """Whether callbacks sharing a name can stay isolated by object reference."""
-    return all(is_unbounded_reference(func) for _, func in owners) and (
-        existing is None or isinstance(existing, Event) or is_unbounded_reference(existing)
-    )
-
-
-def same_callable(func: Any, other: Any) -> bool:
-    return type(func) is type(other) and func == other

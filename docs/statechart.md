@@ -366,18 +366,30 @@ cannot break the machine's public interface:
 - **Properties & attributes:** {{ reserved_attributes }}.
 - **Methods:** {{ reserved_methods }}.
 
-If you declare a state or event with one of those names, it is still registered
-and usable via `sm.send("<event>")` and `cls.states_map`:
+If you declare a state or event with one of those names in a Python class body,
+a {class}`~statemachine.exceptions.NameClashWarning` is emitted, the library API
+stays intact, and the state or event remains usable via `sm.states["<id>"]` and
+`sm.send("<event>")`:
 
 ```py
->>> class Mailer(StateChart):
-...     model = State(initial=True)
-...     done = State(final=True)
-...     send = model.to(done)
+>>> import warnings
+>>> from statemachine.exceptions import NameClashWarning
+
+>>> with warnings.catch_warnings():
+...     warnings.simplefilter("ignore", NameClashWarning)
+...     class Mailer(StateChart):
+...         model = State(initial=True)
+...         done = State(final=True)
+...         send = model.to(done)
 
 >>> sm = Mailer()
+>>> sm.states["model"].is_active
+True
 >>> sm.send("send")
->>> "done" in sm.configuration_values
+>>> sm.states["done"].is_active
 True
 
 ```
+
+See [](names.md) for full details on name ownership, filtering
+`NameClashWarning`, scoped nested callbacks, and rebinding rules.

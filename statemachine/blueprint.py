@@ -25,6 +25,8 @@ from ._body_scope import CallbackAttachment
 from ._body_scope import EventCallbackAttachment
 from ._body_scope import _BodyNamespace
 from ._body_scope import current_body_scope
+from ._body_scope import is_ignored_body_key
+from ._body_scope import is_statechart_declaration
 from ._body_scope import pop_body_scope
 from ._body_scope import push_body_scope
 from .callbacks import CallbackGroup
@@ -65,6 +67,7 @@ __all__ = [
     "_BodyNamespace",
     "current_body_scope",
     "has_statechart_declarations",
+    "iter_blueprint_declarations",
     "merge_mro_blueprints",
     "next_scope_id",
     "pop_body_scope",
@@ -244,6 +247,7 @@ class StateBlueprint:
     origin_scopes: frozenset[int] = field(default_factory=frozenset)
     state_cls: type = State
     extra_attrs: tuple[tuple[str, Any], ...] = ()
+    from_enum: bool = False
 
     def with_id_and_scope(self, new_id: str, scope_id: int) -> "StateBlueprint":
         return StateBlueprint(
@@ -269,6 +273,7 @@ class StateBlueprint:
             origin_scopes=self.origin_scopes | {scope_id},
             state_cls=self.state_cls,
             extra_attrs=self.extra_attrs,
+            from_enum=self.from_enum,
         )
 
     def with_origin_scopes(self, extra_scopes: frozenset[int]) -> "StateBlueprint":
@@ -297,6 +302,7 @@ class StateBlueprint:
             origin_scopes=self.origin_scopes | extra_scopes,
             state_cls=self.state_cls,
             extra_attrs=self.extra_attrs,
+            from_enum=self.from_enum,
         )
 
 
@@ -317,21 +323,35 @@ class StateChartBlueprint:
 # ---------------------------------------------------------------------------
 
 
-def _is_ignored_body_key(name: str) -> bool:
-    """Ignore Python dunders and synthetic non-identifier keys (e.g. pytest ``@py_assert*``)."""
-    if name.startswith("__") and len(name) > 4 and name.endswith("__"):
-        return True
-    return not name.isidentifier()
-
-
 def has_statechart_declarations(attrs: Mapping[str, Any]) -> bool:
     """Whether a plain mixin namespace declares states, events, or transitions."""
     return any(
-        isinstance(val, (State, States, Event, Transition, TransitionList))
-        or getattr(val, "is_event", False)
+        is_statechart_declaration(val)
         for key, val in attrs.items()
-        if not _is_ignored_body_key(key)
+        if not is_ignored_body_key(key)
     )
+
+
+def iter_blueprint_declarations(
+    node: StateBlueprint, *, is_root: bool = True
+) -> Iterable[tuple[str, str, "str | None"]]:
+    """Yield ``(kind, attr_name, target_id)`` for class-body declarations under ``node``."""
+    for st in node.states:
+        if not st.from_enum:
+            yield ("State", st.id, st.id)
+        yield from iter_blueprint_declarations(st, is_root=False)
+    if is_root:
+        for hist in node.history:
+            yield ("History state", hist.id, None)
+    for alias, _ref in node.state_aliases:
+        yield ("State alias", alias, None)
+    for ev in node.events:
+        yield ("Event", ev.id, ev.id)
+    for alias, eid in node.event_aliases:
+        yield ("Event", alias, eid)
+    for t in node.transitions:
+        for eid in t.events:
+            yield ("Event", eid, eid)
 
 
 def _ref_for_state(state: State, known_tokens: Container[int] = ()) -> StateRef:
@@ -450,6 +470,7 @@ def _state_to_blueprint(
     machine_owned_funcs: set[int],
     known_tokens: Container[int],
     bound_transition_index: dict[int, int],
+    from_enum: bool = False,
 ) -> StateBlueprint:
     existing_bp = state._blueprint
     if existing_bp is not None:
@@ -523,6 +544,7 @@ def _state_to_blueprint(
         origin_scopes=frozenset({scope_id}),
         state_cls=type(state),
         extra_attrs=extra_state_attrs(state),
+        from_enum=from_enum,
     )
 
 
@@ -648,6 +670,7 @@ class _BodyBlueprintReader:
         "machine_owned_funcs",
         "raw_states",
         "seen_tokens",
+        "from_enum_tokens",
         "nested_child_tokens",
         "non_state_items",
         "direct_state_entries",
@@ -682,6 +705,7 @@ class _BodyBlueprintReader:
         self.machine_owned_funcs: set[int] = set()
         self.raw_states: list[tuple[str, State]] = []
         self.seen_tokens: dict[int, str] = {}
+        self.from_enum_tokens: set[int] = set()
         self.nested_child_tokens: set[int] = set()
         self.non_state_items: list[tuple[str, Any]] = []
         self.direct_state_entries: list[tuple[str, State]] = []
@@ -752,12 +776,15 @@ class _BodyBlueprintReader:
 
     def _scan_attrs(self, attrs: Mapping[str, Any]) -> None:
         for key, val in attrs.items():
-            if _is_ignored_body_key(key):
+            if is_ignored_body_key(key):
                 continue
             if isinstance(val, State):
                 self._register_state_entry(key, val)
             elif isinstance(val, States):
+                is_from_enum = getattr(val, "_from_enum", False)
                 for sid, st in val.items():
+                    if is_from_enum:
+                        self.from_enum_tokens.add(st._token)
                     self._register_state_entry(sid, st)
             else:
                 self.non_state_items.append((key, val))
@@ -922,6 +949,7 @@ class _BodyBlueprintReader:
                         machine_owned_funcs=self.machine_owned_funcs,
                         known_tokens=self.all_known_tokens,
                         bound_transition_index=self.bound_transition_index,
+                        from_enum=st._token in self.from_enum_tokens,
                     )
                 )
         return child_states, child_histories
