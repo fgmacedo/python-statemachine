@@ -116,6 +116,11 @@ Ready to contribute? Here's how to set up `python-statemachine` for local develo
 
         uv run pytest
 
+    The pre-commit hook also requires 100% line and branch coverage of `statemachine`. To run
+    the same check and list the missing lines:
+
+        uv run pytest -n auto --cov --cov-fail-under=100
+
 6. Update the documentation as needed.
 
     Build the documentation:
@@ -262,16 +267,16 @@ Replace the `*Not released yet*` line under the title with the release date (e.g
 uv run ruff check .
 uv run ruff format --check .
 uv run mypy statemachine/
-uv run pytest -n auto
+uv run pytest -n auto --cov --cov-fail-under=100
 ```
 
 All checks must pass before committing.
 
 #### 5. Commit
 
-Stage all changed files and commit. The pre-commit hooks will run ruff, mypy, and pytest
-automatically. If a hook rewrites a file (e.g. `fix end of files` on the `.po` files), stage
-it and commit again.
+Stage all changed files and commit. The pre-commit hooks will run ruff, mypy, pyright, and
+pytest with the coverage check automatically. If a hook rewrites a file (e.g. `fix end of files`
+on the `.po` files), stage it and commit again.
 
 ```shell
 git add <files>
