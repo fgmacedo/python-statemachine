@@ -199,6 +199,129 @@ class TestParallelStates:
         assert "closed" in sm.configuration_values
         assert "running" in sm.configuration_values
 
+    @pytest.mark.parametrize(
+        ("events", "expected_source"),
+        [
+            (("finish_left", "finish_right"), "d"),
+            (("finish_right", "finish_left"), "b"),
+        ],
+    )
+    async def test_nested_parallel_done_state_independent_of_completion_order(
+        self, sm_runner, events, expected_source
+    ):
+        """Nested parallel states emit completion for either finishing order."""
+
+        class SC(StateChart):
+            start = State(initial=True)
+            end = State(final=True)
+
+            class top(State.Parallel):
+                class left(State.Parallel):
+                    class inner(State.Compound):
+                        a = State(initial=True)
+                        b = State(final=True)
+                        finish_left = a.to(b)
+
+                class right(State.Compound):
+                    c = State(initial=True)
+                    d = State(final=True)
+                    finish_right = c.to(d)
+
+            begin = start.to(top)
+            done_state_top = top.to(end)
+
+            def on_enter_b(self):
+                return {"from_state": "b"}
+
+            def on_enter_d(self):
+                return {"from_state": "d"}
+
+            def on_enter_end(self, from_state=None):
+                self.done_source = from_state
+
+        sm = await sm_runner.start(SC)
+        await sm_runner.send(sm, "begin")
+
+        await sm_runner.send(sm, events[0])
+        assert "top" in sm.configuration_values
+        assert sm.is_terminated is False
+
+        await sm_runner.send(sm, events[1])
+        assert set(sm.configuration_values) == {"end"}
+        assert sm.is_terminated is True
+        assert sm.done_source == expected_source
+
+    @pytest.mark.parametrize(
+        "events",
+        [
+            ("finish_left", "finish_right"),
+            ("finish_right", "finish_left"),
+        ],
+    )
+    async def test_nested_root_parallel_terminates_independent_of_completion_order(
+        self, sm_runner, events
+    ):
+        """A root parallel with a nested parallel region terminates in either completion order."""
+
+        class SC(StateChart):
+            class top(State.Parallel):
+                class left(State.Parallel):
+                    class inner(State.Compound):
+                        a = State(initial=True)
+                        b = State(final=True)
+                        finish_left = a.to(b)
+
+                class right(State.Compound):
+                    c = State(initial=True)
+                    d = State(final=True)
+                    finish_right = c.to(d)
+
+        sm = await sm_runner.start(SC)
+        assert sm.is_terminated is False
+
+        await sm_runner.send(sm, events[0])
+        assert sm.is_terminated is False
+
+        await sm_runner.send(sm, events[1])
+        assert sm.is_terminated is True
+
+    async def test_nested_parallel_does_not_skip_intermediate_compound_ancestor(self, sm_runner):
+        """Completion stops at a non-parallel compound ancestor between nested parallels."""
+
+        class SC(StateChart):
+            start = State(initial=True)
+            end = State(final=True)
+
+            class top(State.Parallel):
+                class middle(State.Compound):
+                    idle = State(initial=True)
+
+                    class left(State.Parallel):
+                        class inner(State.Compound):
+                            a = State(initial=True)
+                            b = State(final=True)
+                            finish_left = a.to(b)
+
+                    enter_left = idle.to(left)
+
+                class right(State.Compound):
+                    c = State(initial=True)
+                    d = State(final=True)
+                    finish_right = c.to(d)
+
+            begin = start.to(top)
+            done_state_top = top.to(end)
+
+        sm = await sm_runner.start(SC)
+        await sm_runner.send(sm, "begin")
+        await sm_runner.send(sm, "enter_left")
+        await sm_runner.send(sm, "finish_right")
+        await sm_runner.send(sm, "finish_left")
+
+        assert "top" in sm.configuration_values
+        assert "end" not in sm.configuration_values
+        assert sm.is_terminated is False
+
 
 @pytest.mark.timeout(5)
 class TestNestedIsActive:

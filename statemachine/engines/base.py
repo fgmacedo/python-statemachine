@@ -566,7 +566,6 @@ class BaseEngine:
             self.running = False
         else:
             parent = target.parent
-            grandparent = parent.parent
 
             donedata_args: tuple = ()
             donedata_kwargs: dict = {}
@@ -584,13 +583,16 @@ class BaseEngine:
                 internal=True,
             ).put(*donedata_args, **donedata_kwargs)
 
-            if grandparent and grandparent.parallel:
-                if all(self.is_in_final_state(child) for child in grandparent.states):
-                    BoundEvent(f"done.state.{grandparent.id}", _sm=self.sm, internal=True).put(
-                        *donedata_args, **donedata_kwargs
-                    )
-                    if grandparent.parent is None:
-                        self._root_parallel_final_pending = grandparent
+            ancestor = parent.parent
+            while ancestor and ancestor.parallel:
+                if not all(self.is_in_final_state(child) for child in ancestor.states):
+                    break
+                BoundEvent(f"done.state.{ancestor.id}", _sm=self.sm, internal=True).put(
+                    *donedata_args, **donedata_kwargs
+                )
+                if ancestor.parent is None:
+                    self._root_parallel_final_pending = ancestor
+                ancestor = ancestor.parent
 
     def _enter_states(
         self,
