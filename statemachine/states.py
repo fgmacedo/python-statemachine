@@ -52,6 +52,8 @@ class States:
         return list(self) == list(other)
 
     def __getattr__(self, name: str) -> "State":
+        if name == "_states" or (name.startswith("__") and name.endswith("__")):
+            raise AttributeError(name)
         if name in self._states:
             return self._states[name]
         raise AttributeError(f"{name} not found in {self.__class__.__name__}")

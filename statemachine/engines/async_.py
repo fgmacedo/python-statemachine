@@ -197,6 +197,15 @@ class AsyncEngine(BaseEngine):
 
         return result
 
+    async def _execute_default_history_content(  # type: ignore[override]
+        self, parent, default_history_content, trigger_data, **kwargs
+    ):
+        infos = default_history_content.get(parent)
+        if infos:
+            await self._execute_transition_content(
+                [info.transition for info in infos], trigger_data, lambda t: t.on.key, **kwargs
+            )
+
     async def _exit_states(
         self, enabled_transitions: "list[Transition]", trigger_data: TriggerData
     ) -> "OrderedSet[State]":
@@ -257,7 +266,17 @@ class AsyncEngine(BaseEngine):
         if self.sm.atomic_configuration_update:
             self.sm.configuration = new_configuration
 
-        initial_transitions = {i.state.id: i.transition for i in states_for_default_entry}
+        # The root is never entered, so its default history content runs before its children.
+        if default_history_content:
+            await self._execute_default_history_content(
+                self._root,
+                default_history_content,
+                trigger_data,
+                previous_configuration=previous_configuration,
+                new_configuration=new_configuration,
+            )
+
+        initial_transitions = {i.state: i.transition for i in states_for_default_entry}
         for info in ordered_states:
             target = info.state
             transition = info.transition
@@ -274,21 +293,17 @@ class AsyncEngine(BaseEngine):
                 target.enter.key, *args, on_error=on_error, **kwargs
             )
 
-            initial_transition = initial_transitions.get(target.id)
+            initial_transition = initial_transitions.get(target)
             if initial_transition is not None:
                 result += await self.sm._callbacks.async_call(
                     initial_transition.on.key, *args, **kwargs
                 )
 
-            # Handle default history states
-            default_history_transitions = [
-                i.transition for i in default_history_content.get(target.id, [])
-            ]
-            if default_history_transitions:
-                await self._execute_transition_content(
-                    default_history_transitions,
+            if default_history_content:
+                await self._execute_default_history_content(
+                    target,
+                    default_history_content,
                     trigger_data,
-                    lambda t: t.on.key,
                     previous_configuration=previous_configuration,
                     new_configuration=new_configuration,
                 )
@@ -554,7 +569,7 @@ class AsyncEngine(BaseEngine):
                         {
                             "machine": sm,
                             "model": sm.model,
-                            "event": getattr(sm, event),
+                            "event": sm._bind_event(event),
                             "source": transition.source,
                             "target": transition.target,
                             "state": state,
@@ -565,7 +580,7 @@ class AsyncEngine(BaseEngine):
                         if await sm._callbacks.async_all(
                             transition.cond.key, *args, **extended_kwargs
                         ):
-                            enabled[event] = getattr(sm, event)
+                            enabled[event] = sm._bind_event(event)
                     except Exception:
-                        enabled[event] = getattr(sm, event)
+                        enabled[event] = sm._bind_event(event)
         return list(enabled.values())

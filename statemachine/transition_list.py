@@ -8,11 +8,12 @@ from .utils import ensure_iterable
 
 if TYPE_CHECKING:
     from .events import Event
-    from .state import State
 
 
 class TransitionList(AddCallbacksMixin):
     """A list-like container of :ref:`transitions` with callback functions."""
+
+    __slots__ = ("transitions",)
 
     def __init__(self, transitions: "Iterable[Transition] | None" = None):
         """
@@ -39,13 +40,11 @@ class TransitionList(AddCallbacksMixin):
                 transitions of this :ref:`TransitionList` with `other`.
 
         """
+        if isinstance(other, TransitionList):
+            tl = TransitionList()
+            tl.transitions = [*self.transitions, *other.transitions]
+            return tl
         return TransitionList(self.transitions).add_transitions(other)
-
-    def _on_event_defined(self, event: str, states: list["State"]):
-        self.add_event(event)
-
-        for transition in self.transitions:
-            transition.source._on_event_defined(event=event, transition=transition, states=states)
 
     def add_transitions(self, transition: "Transition | TransitionList | Iterable"):
         """Adds one or more transitions to the :ref:`TransitionList` instance.
@@ -88,6 +87,12 @@ class TransitionList(AddCallbacksMixin):
     def __iter__(self):
         return iter(self.transitions)
 
+    def add_event(self, value):
+        """Add an event to every transition in this list."""
+        for transition in self.transitions:
+            transition.add_event(value)
+        return self
+
     def _add_callback(self, callback, grouper: CallbackGroup, is_event=False, **kwargs):
         for transition in self.transitions:
             list_obj = transition._specs.grouper(grouper)
@@ -98,16 +103,6 @@ class TransitionList(AddCallbacksMixin):
                 **kwargs,
             )
         return callback
-
-    def add_event(self, event: str):
-        """
-        Adds an event to all transitions in the :ref:`TransitionList` instance.
-
-        Args:
-            event: The name of the event to be added.
-        """
-        for transition in self.transitions:
-            transition.add_event(event)
 
     @property
     def unique_events(self) -> list["Event"]:

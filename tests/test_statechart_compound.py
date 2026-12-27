@@ -424,8 +424,8 @@ class TestEventClassInsideCompound:
         await sm_runner.send(sm, "victory")
         assert {"war", "quest", "end", "battle", "won"} == set(sm.configuration_values)
 
-    def test_transition_less_event_declares_nothing(self):
-        """A nested ``Event`` carries only its id, so with no transitions it is dropped."""
+    def test_transition_less_event_is_declared(self):
+        """A nested ``Event`` with no transitions is declared and accessible, as at top level."""
 
         class Placeholder(StateChart):
             class shire(State.Compound):
@@ -435,8 +435,8 @@ class TestEventClassInsideCompound:
                 visit_pub = bag_end.to(green_dragon)
                 knock = Event(name="Knock on the door")
 
-        assert [event.id for event in Placeholder.events] == ["visit_pub"]
-        assert not hasattr(Placeholder, "knock")
+        assert [event.id for event in Placeholder.events] == ["visit_pub", "knock"]
+        assert Placeholder.knock.name == "Knock on the door"
 
 
 @pytest.mark.timeout(5)
@@ -1183,7 +1183,8 @@ class TestSubclassingCompoundWithCallbacks:
         class Child(Journey):
             pass
 
-        assert Child.shire is Journey.shire
+        assert Child.shire == Journey.shire
+        assert Child.shire is not Journey.shire
 
         sm = await sm_runner.start(Child)
         await sm_runner.send(sm, "visit_pub")
@@ -1292,3 +1293,211 @@ class TestSubclassingCompoundWithCallbacks:
         sm = await sm_runner.start(Child)
         await sm_runner.send(sm, "kindle")
         assert log == ["base"]
+
+
+class TestCompoundShellAndBodyIsolation:
+    """Nested compound shell APIs, reserved child names, and body scope isolation."""
+
+    async def test_spec_list_grouper_add_on_nested_compound_shell(self, sm_runner):
+        log: list[str] = []
+
+        class Outer(StateChart):
+            class box(State.Compound, initial=True):
+                a = State(initial=True)
+                b = State(final=True)
+                go = a.to(b)
+
+            box.enter.add(lambda: log.append("entered_box"))
+
+        sm = await sm_runner.start(Outer)
+        assert log == ["entered_box"]
+        await sm_runner.send(sm, "go")
+        assert "b" in sm.configuration_values
+
+    async def test_nested_child_named_parent_and_enter_do_not_clobber_state_api(self, sm_runner):
+        from statemachine import HistoryState
+
+        log: list[str] = []
+
+        class WeirdNames(StateChart):
+            class room(State.Compound, initial=True):
+                parent = State(initial=True)
+                enter = State()
+                states = HistoryState()
+                states.to(parent)
+                go = parent.to(enter)
+                back = enter.to(states)
+
+            room.enter.add(lambda: log.append("room_entered"))
+
+        assert WeirdNames.room.parent is None
+        assert len(WeirdNames.room.states) == 2
+        sm = await sm_runner.start(WeirdNames)
+        assert log == ["room_entered"]
+        assert {"room", "parent"} <= set(sm.configuration_values)
+        await sm_runner.send(sm, "go")
+        assert {"room", "enter"} <= set(sm.configuration_values)
+
+    async def test_compound_kwargs_accept_any_iterable(self, sm_runner):
+        log: list[str] = []
+
+        class IterKwargs(StateChart):
+            class box(State.Compound, enter={lambda: log.append("entered")}):
+                a = State(initial=True)
+                b = State(final=True)
+                go = a.to(b)
+
+        await sm_runner.start(IterKwargs)
+        assert log == ["entered"]
+
+    async def test_body_scope_does_not_leak_when_exception_caught_in_class_body(self, sm_runner):
+        class Base(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+        caught = []
+
+        class Outer(Base):
+            c = State(final=True)
+            try:
+
+                class bad(State.Compound):
+                    x = State(initial=True)
+                    raise ValueError("oops")
+            except ValueError as err:
+                caught.append(err)
+                c.from_.any(event="abort")
+
+        assert len(caught) == 1
+        sm = await sm_runner.start(Outer)
+        await sm_runner.send(sm, "abort")
+        assert set(sm.configuration_values) == {"c"}
+
+    async def test_helper_creating_child_chart_in_invoke_does_not_leak_bare_transitions(
+        self, sm_runner
+    ):
+        def make_child_chart():
+            c1 = State(initial=True)
+            c2 = State(final=True)
+            return type("Child", (StateChart,), {"c1": c1, "c2": c2, "go": c1.to(c2)})
+
+        class Parent(StateChart):
+            class active(State.Compound, initial=True, invoke=make_child_chart()):
+                p1 = State(initial=True)
+                p2 = State(final=True)
+                step = p1.to(p2)
+
+            done = State(final=True)
+            finish = active.to(done)
+
+        sm = await sm_runner.start(Parent)
+        assert {"active", "p1"} <= set(sm.configuration_values)
+        await sm_runner.send(sm, "step")
+        assert {"active", "p2"} <= set(sm.configuration_values)
+
+    async def test_subclass_nested_decorator_does_not_hijack_inherited_method_or_protected_api(
+        self, sm_runner
+    ):
+        calls: list[str] = []
+
+        class Base(StateChart):
+            a = State(initial=True)
+            b = State()
+            go = a.to(b, on="log")
+            back = b.to(a)
+
+            def log(self):
+                calls.append("base_top_log")
+
+        class Sub(Base):
+            class box(State.Compound):
+                c = State(initial=True)
+                d = State(final=True)
+
+                @c.enter
+                def log(self):
+                    calls.append("sub_box_enter_c")
+
+                @c.enter
+                def send(self):
+                    calls.append("sub_box_enter_send")
+
+                finish = c.to(d)
+
+            enter_box = Base.b.to(box)
+            leave_box = box.to(Base.a)
+
+        sm = await sm_runner.start(Sub)
+        await sm_runner.send(sm, "go")
+        assert calls == ["base_top_log"]
+        await sm_runner.send(sm, "enter_box")
+        assert calls == ["base_top_log", "sub_box_enter_c", "sub_box_enter_send"]
+        await sm_runner.send(sm, "finish")
+        assert {"box", "d"} <= set(sm.configuration_values)
+
+        with pytest.raises(InvalidDefinition, match="clashes with the 'send' attribute"):
+
+            class BadProtectedMethod(StateChart):
+                class box(State.Compound, initial=True):
+                    a = State(initial=True)
+                    b = State(final=True)
+                    go = a.to(b)
+
+                    def send(self):
+                        return "clash"
+
+    async def test_programmatic_compound_state_preserves_child_and_history_transitions(
+        self, sm_runner
+    ):
+        from statemachine import HistoryState
+
+        a = State(initial=True)._set_id("a")
+        b = State(final=True)._set_id("b")
+        h = HistoryState()._set_id("h")
+        h2 = HistoryState()._set_id("h2")
+        h.to(a)
+        h2_default = h2.to(a)
+        a.to(b, event="finish")
+        shared_t = a.to(b)
+        comp = State(initial=True, states=[a, b], history=[h, h2])
+
+        class ProgChart(StateChart):
+            active = comp
+            done = State(final=True)
+            manual = shared_t
+            h2_def = h2_default
+            end = active.to(done)
+
+        sm = await sm_runner.start(ProgChart)
+        await sm_runner.send(sm, "finish")
+        assert {"active", "b"} <= set(sm.configuration_values)
+
+    async def test_nested_child_state_aliases_bind_to_compiled_state_and_instance_state(
+        self, sm_runner
+    ):
+        class Base(StateChart):
+            class shire(State.Compound, initial=True):
+                bag_end = State(initial=True)
+                pub = State(final=True)
+                walk = bag_end.to(pub)
+
+            home = shire.bag_end
+            done = State(final=True)
+            leave = shire.to(done)
+
+        class Sub(Base):
+            tavern = Base.shire.pub
+            send = Base.shire.bag_end
+
+        assert Base.home is Base.shire.bag_end
+        assert len(Base.home.transitions) == 1
+        assert Sub.home is Sub.shire.bag_end
+        assert Sub.tavern is Sub.shire.pub
+        assert callable(Sub.send)
+
+        sm = await sm_runner.start(Sub)
+        assert sm.home is sm.shire.bag_end
+        assert sm.home.is_active is True
+        await sm_runner.send(sm, "walk")
+        assert sm.tavern.is_active is True

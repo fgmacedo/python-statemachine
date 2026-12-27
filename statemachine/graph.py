@@ -7,32 +7,52 @@ if TYPE_CHECKING:
     from .state import State
 
 
-def visit_connected_states(state: "State"):
-    visit = deque["State"]()
-    already_visited = set()
-    visit.append(state)
-    while visit:
-        state = visit.popleft()
-        if state in already_visited:
-            continue
-        already_visited.add(state)
-        yield state
-        visit.extend(t.target for t in state.transitions if t.target)
-        # Traverse the state hierarchy: entering a compound/parallel state
-        # implicitly enters its initial children (all children for parallel).
-        for child in state.states:
-            if child.initial:
+def _enqueue_adjacent(current: "State", visit: "deque[State]") -> None:
+    transitions = current.transitions.transitions
+    if transitions:
+        for t in transitions:
+            visit.extend(t._targets)
+    elif current.is_history and current._parent is not None:
+        for child in current._parent.states:
+            if child._initial:
                 visit.append(child)
-        for child in state.history:
+    for child in current.states:
+        if child._initial:
             visit.append(child)
-        # Being in a child state implies being in all ancestor states.
-        if state.parent:
-            visit.append(state.parent)
+    visit.extend(current.history)
+    parent = current._parent
+    if parent is not None and not parent._is_root:
+        visit.append(parent)
+
+
+def _reachable_states(state: "State") -> "set[State]":
+    visit = deque["State"]((state,))
+    already_visited: set[State] = set()
+    add_visited = already_visited.add
+    while visit:
+        current = visit.popleft()
+        if current in already_visited:
+            continue
+        add_visited(current)
+        _enqueue_adjacent(current, visit)
+    return already_visited
+
+
+def visit_connected_states(state: "State"):
+    visit = deque["State"]((state,))
+    already_visited: set[State] = set()
+    add_visited = already_visited.add
+    while visit:
+        current = visit.popleft()
+        if current in already_visited:
+            continue
+        add_visited(current)
+        yield current
+        _enqueue_adjacent(current, visit)
 
 
 def disconnected_states(starting_state: "State", all_states: MutableSet["State"]):
-    visitable_states = set(visit_connected_states(starting_state))
-    return all_states - visitable_states
+    return all_states - _reachable_states(starting_state)
 
 
 def iterate_states_and_transitions(states: Iterable["State"]):
@@ -43,6 +63,13 @@ def iterate_states_and_transitions(states: Iterable["State"]):
             yield from iterate_states_and_transitions(state.states)
         if state.history:
             yield from iterate_states_and_transitions(state.history)
+
+
+def iterate_root_states_and_transitions(root: "State"):
+    """Yield every state, history state, and transition below ``root``."""
+    yield from iterate_states_and_transitions(root.states)
+    if root.history:
+        yield from iterate_states_and_transitions(root.history)
 
 
 def iterate_states(states: Iterable["State"]):

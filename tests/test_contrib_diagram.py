@@ -631,6 +631,25 @@ class TestExtract:
         h_state = next(s for s in outer.children if s.type == StateType.HISTORY_DEEP)
         assert h_state is not None
 
+    def test_top_level_history_state_and_default_extracted(self):
+        """Top-level history states and their default transitions appear in the extracted graph."""
+        from statemachine.contrib.diagram.extract import extract
+
+        from statemachine import HistoryState
+
+        class Lamp(StateChart):
+            off = State(initial=True)
+            on = State()
+            h = HistoryState()
+            default = h.to(off)
+            press = off.to(on)
+            reset = on.to(h)
+
+        graph = extract(Lamp)
+        state_ids = {s.id for s in graph.states}
+        assert state_ids == {"off", "on", "h"}
+        assert any(t.source == "h" and t.targets == ["off"] for t in graph.transitions)
+
     def test_internal_transition_actions_extracted(self):
         """Internal transitions with actions are extracted into state actions."""
         from statemachine.contrib.diagram.extract import extract

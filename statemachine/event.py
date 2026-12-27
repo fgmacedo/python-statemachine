@@ -1,8 +1,11 @@
+from itertools import count
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 from uuid import uuid4
 
+from ._body_scope import EventCallbackAttachment
+from ._body_scope import current_body_scope
 from .callbacks import CallbackGroup
 from .event_data import TriggerData
 from .exceptions import InvalidDefinition
@@ -14,6 +17,10 @@ if TYPE_CHECKING:
     from .statemachine import StateChart
     from .transition import Transition
     from .transition_list import TransitionList
+
+
+_event_token_gen = count(1)
+_next_event_token = _event_token_gen.__next__
 
 
 def _expand_event_id(key: str) -> list[str]:
@@ -88,14 +95,18 @@ class Event(AddCallbacksMixin, str):
 
     _transitions: "TransitionList | None" = None
     _has_real_id = False
+    _explicit_name: "str | None" = None
+    _explicit_delay: "float | None" = None
+    _explicit_internal: "bool | None" = None
+    _token: int = 0
 
     def __new__(
         cls,
         transitions: "str | Transition | TransitionList | None" = None,
         id: "str | None" = None,
         name: "str | None" = None,
-        delay: float = 0,
-        internal: bool = False,
+        delay: "float | None" = None,
+        internal: "bool | None" = None,
         _sm: "StateChart | None" = None,
     ):
         if isinstance(transitions, str):
@@ -114,13 +125,19 @@ class Event(AddCallbacksMixin, str):
         _has_real_id = id is not None
         id = str(id) if _has_real_id else f"__event__{uuid4().hex}"
 
-        if delay and internal and _has_real_id:
+        resolved_delay = 0 if delay is None else delay
+        resolved_internal = False if internal is None else internal
+
+        if resolved_delay and resolved_internal and _has_real_id:
             raise_delayed_internal(id)
 
         instance = super().__new__(cls, id)
         instance.id = id
-        instance.delay = delay
-        instance.internal = internal
+        instance.delay = resolved_delay
+        instance.internal = resolved_internal
+        instance._explicit_name = name
+        instance._explicit_delay = delay
+        instance._explicit_internal = internal
         if name:
             instance.name = name
         elif _has_real_id:
@@ -131,6 +148,7 @@ class Event(AddCallbacksMixin, str):
             instance._transitions = transitions  # type: ignore[assignment]
         instance._has_real_id = _has_real_id
         instance._sm = _sm
+        instance._token = 0 if _has_real_id else _next_event_token()
         return instance
 
     def __repr__(self):
@@ -143,6 +161,23 @@ class Event(AddCallbacksMixin, str):
 
     def _add_callback(self, callback, grouper: CallbackGroup, is_event=False, **kwargs):
         if self._transitions is None:
+            scope = current_body_scope()
+            if scope is not None and self._has_real_id:
+                scope.record_event_callback(
+                    EventCallbackAttachment(
+                        event_id=self.id,
+                        group=grouper,
+                        func=callback,
+                        expected_value=kwargs.get("expected_value"),
+                    )
+                )
+                return callback
+            if self._has_real_id:
+                raise InvalidDefinition(
+                    _(
+                        "Cannot attach decorator callback '{}' to event '{}' outside a class body."
+                    ).format(callback, self.id)
+                )
             raise InvalidDefinition(
                 _("Cannot add callback '{}' to an event with no transitions.").format(callback)
             )
@@ -153,7 +188,7 @@ class Event(AddCallbacksMixin, str):
             **kwargs,
         )
 
-    def __get__(self, instance, owner):
+    def __get__(self, instance, owner) -> "Event":
         """By implementing this method `Event` can be used as a property descriptor
 
         When attached to a SM class, if the user tries to get the `Event` instance,
@@ -211,7 +246,10 @@ class Event(AddCallbacksMixin, str):
         result = super().split(sep, maxsplit)
         if len(result) == 1:
             return [self]
-        return [Event(event) for event in result]
+        return [
+            Event(event, delay=self._explicit_delay, internal=self._explicit_internal)
+            for event in result
+        ]
 
     def match(self, event: str) -> bool:
         if self == "*":

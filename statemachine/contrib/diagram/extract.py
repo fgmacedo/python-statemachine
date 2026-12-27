@@ -263,6 +263,12 @@ def extract(machine_or_class: "MachineRef") -> DiagramGraph:
 
     transitions = _extract_all_transitions(machine.states)
 
+    root = getattr(machine, "_root_state", None)
+    if root is not None and root.history:
+        for hist in root.history:
+            states.append(_extract_state(hist, machine, getter, active_values))
+            transitions.extend(_extract_transitions_from_state(hist))
+
     compound_ids = _collect_compound_ids(states)
     bidir_ids = _collect_bidirectional_compound_ids(transitions, compound_ids)
     _resolve_initial_states(states)

@@ -315,3 +315,69 @@ the class and its instances:
 | `events` | `list[Event]` | All events declared on the class |
 | `initial_state` | `State` | The top-level initial state |
 | `states_map` | `dict` | Mapping from state values to `State` objects (all nesting levels) |
+
+Every compiled `State` also exposes `state.parent` (`None` for top-level states,
+or the enclosing compound/parallel `State` for nested states) and
+`state.ancestors()` (yielding enclosing states from innermost to outermost,
+stopping before the machine root).
+
+
+(subclassing-statecharts)=
+
+## Subclassing and inheritance
+
+Each `StateChart` subclass compiles its own isolated state graph from its lineage's
+declarations. Adding transitions, decorator callbacks (`@Base.state.enter`,
+`@Base.event.on`), or new states in a subclass never mutates the base class or sibling
+subclasses:
+
+```py
+>>> class BaseOrder(StateChart):
+...     pending = State(initial=True)
+...     done = State(final=True)
+...
+...     finish = pending.to(done)
+
+>>> class RetryableOrder(BaseOrder):
+...     retry = BaseOrder.pending.to.itself()
+
+>>> [e.id for e in BaseOrder.events]
+['finish']
+
+>>> sorted(e.id for e in RetryableOrder.events)
+['finish', 'retry']
+
+```
+
+Plain Python mixins that declare states, events, or transitions are supported as well,
+and diamond inheritance merges each ancestor's declarations once without duplication.
+Note that plain Python mixins do not run under `StateChart`'s class-body scope, so bare
+`from_.any()` statements and decorators on sealed base states or events (`@Base.state.enter`,
+`@Base.event.on`) require subclassing `StateChart`.
+
+
+(reserved-names)=
+
+## Reserved library names
+
+The following public `StateChart` API names are protected so user declarations
+cannot break the machine's public interface:
+
+- **Properties & attributes:** {{ reserved_attributes }}.
+- **Methods:** {{ reserved_methods }}.
+
+If you declare a state or event with one of those names, it is still registered
+and usable via `sm.send("<event>")` and `cls.states_map`:
+
+```py
+>>> class Mailer(StateChart):
+...     model = State(initial=True)
+...     done = State(final=True)
+...     send = model.to(done)
+
+>>> sm = Mailer()
+>>> sm.send("send")
+>>> "done" in sm.configuration_values
+True
+
+```

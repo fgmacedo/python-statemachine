@@ -48,7 +48,8 @@ There should be one and only one initial state. Your currently have these: a, b
 
 ### No transitions from final states
 
-Final states represent completion — outgoing transitions are not allowed:
+Final states represent completion — outgoing transitions are not allowed at any nesting
+level (top-level or inside `State.Compound` / `State.Parallel`):
 
 ```py
 >>> try:
@@ -62,6 +63,47 @@ Final states represent completion — outgoing transitions are not allowed:
 Cannot declare transitions from final state. Invalid state(s): ['closed']
 
 ```
+
+### Unique state values and bindings
+
+Every state in a machine must have a unique `value`, each `HistoryState` must have a
+unique `value`, the same `State` object cannot be bound to two different names, and a
+subclass cannot redeclare a state or history state inherited from a base class:
+
+```py
+>>> try:
+...     class Bad(StateChart):
+...         a = State(value=1, initial=True)
+...         b = State(value=1, final=True)
+...         go = a.to(b)
+... except InvalidDefinition as e:
+...     assert "Duplicate state value" in str(e)
+
+```
+
+### Non-callable attributes in nested state bodies
+
+Inside `State.Compound` and `State.Parallel` bodies, only states, history states,
+transitions, events, and callbacks/methods are allowed. Data attributes and `property`
+descriptors raise `InvalidDefinition` — declare them on the `StateChart` class instead:
+
+```py
+>>> try:
+...     class Bad(StateChart):
+...         class active(State.Compound, initial=True):
+...             count = 0
+...             idle = State(initial=True)
+...             done = State(final=True)
+...             finish = idle.to(done)
+... except InvalidDefinition as e:
+...     assert "cannot be declared inside nested state" in str(e)
+
+```
+
+### Conflicting explicit `Event` metadata
+
+Declaring the same event id multiple times with contradictory explicit `name`, `delay`,
+or `internal` settings raises `InvalidDefinition`.
 
 (unreachable-states)=
 
@@ -314,6 +356,9 @@ Expressions support `and`, `or`, `not`, and parentheses. See
 |-----------------------------------|-----------------|----------------------------|
 | Exactly one initial state         | Class definition| No                         |
 | No transitions from final states  | Class definition| No                         |
+| Unique state/history values       | Class definition| No                         |
+| No data attrs in nested bodies    | Class definition| No                         |
+| Consistent explicit Event options | Class definition| No                         |
 | Unreachable states                | Class definition| `validate_disconnected_states` |
 | Trap states                       | Class definition| `validate_trap_states`     |
 | Final state reachability          | Class definition| `validate_final_reachability` |

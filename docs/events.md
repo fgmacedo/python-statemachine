@@ -100,8 +100,13 @@ body (see {ref}`compound-states`).
 
 Every event has two string properties:
 
-- **`id`** — the programmatic identifier, derived from the class attribute name.
-  Use this in `send()`, guards, and comparisons.
+- **`id`** — the programmatic identifier, derived from the class attribute name
+  by default. Pass `id=` explicitly to override it (for example, to declare an
+  event id containing dots such as `id="pub.visit"`). When `id=` is explicit, the
+  event is registered under that `id` only — the Python attribute remains a
+  callable alias (`sm.visit_pub()` dispatches `"pub.visit"`). To register *both*
+  the attribute name and another id, pass `event=` on the transition instead (see
+  {ref}`event-parameter`).
 - **`name`** — a human-readable label for display purposes. Auto-generated from
   the `id` by replacing `_` and `.` with spaces and capitalizing the first word.
   You can override the automatic name by passing `name=` explicitly when
@@ -272,10 +277,11 @@ True
 
 ```
 
-The `event` parameter accepts a string, an `Event` instance, a reference
-to a previously declared `Event` (like `slowdown` above), or a **list** of
-any of these. A space-separated string is also accepted and split into
-individual events automatically:
+The `event` parameter accepts a string, an `Event` instance, a reference to a
+previously declared `Event` (like `slowdown` above), or a **list** of any of
+these. Declaring the same event id with contradictory explicit `name`, `delay`,
+or `internal` settings raises `InvalidDefinition`. A space-separated string is
+also accepted and split into individual events automatically:
 
 ```py
 >>> class MultiEvent(StateChart):

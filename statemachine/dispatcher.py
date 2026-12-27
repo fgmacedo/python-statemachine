@@ -85,7 +85,7 @@ class Listeners:
 
     def _take_callback(self, name: str, names_not_found_handler: Callable) -> Callable:
         callbacks: list[Callable] = []
-        for key, builder in self.search_name(name):
+        for key, builder in self.search_name(name, allow_events=False):
             callback = builder()
             callback.unique_key = key  # type: ignore[attr-defined]
             callbacks.append(callback)
@@ -134,7 +134,8 @@ class Listeners:
 
     def search(self, spec: "CallbackSpec"):
         if spec.reference is SpecReference.NAME:
-            yield from self.search_name(spec.attr_name)
+            allow_events = not spec.is_convention
+            yield from self.search_name(spec.attr_name, allow_events=allow_events)
         elif spec.reference is SpecReference.CALLABLE:
             yield from self._search_callable(spec)
         elif spec.reference is SpecReference.PROPERTY:
@@ -161,7 +162,7 @@ class Listeners:
         # if the attr is an unbounded method, we'll try to find the bounded method
         # on the self
         if not spec.is_bounded:
-            attr_name = spec.lookup_name
+            attr_name = spec.attr_name
             for listener in self.items:
                 func = getattr(listener.obj, attr_name, None)
                 # ``getattr`` may return a non-method that happens to share the name
@@ -172,24 +173,59 @@ class Listeners:
                     yield listener.build_key(attr_name), partial(callable_method, func)
                     return
 
+            if spec.bind_to_machine and self.items:
+                machine_listener = self.items[0]
+                bound = spec.func.__get__(machine_listener.obj, type(machine_listener.obj))
+                yield (
+                    f"{spec.attr_name}-{id(spec.func)}@{machine_listener.resolver_id}",
+                    partial(callable_method, bound),
+                )
+                return
+
         yield f"{spec.attr_name}-{id(spec.func)}@None", partial(callable_method, spec.func)
 
-    def search_name(self, name):
+    @staticmethod
+    def _classify_listener_attr(
+        listener: Listener,
+        name: str,
+        *,
+        allow_events: bool,
+        callable_matches: list[tuple[str, Callable]],
+        event_matches: list[tuple[str, Callable]],
+        attr_matches: list[tuple[str, Callable]],
+    ) -> None:
+        key = listener.build_key(name)
+        func = getattr(listener.obj, name)
+        if not callable(func):
+            attr_matches.append((key, partial(attr_method, name, listener.obj)))
+        elif isinstance(func, Event):
+            if allow_events and func.id == name:
+                event_matches.append((key, partial(event_method, func)))
+        else:
+            callable_matches.append((key, partial(callable_method, func)))
+
+    def search_name(self, name, *, allow_events: bool = True):
+        if name not in self.all_attrs:
+            return
+        callable_matches: list[tuple[str, Callable]] = []
+        event_matches: list[tuple[str, Callable]] = []
+        attr_matches: list[tuple[str, Callable]] = []
+
         for listener in self.items:
-            if name not in listener.all_attrs:
-                continue
+            if name in listener.all_attrs:
+                self._classify_listener_attr(
+                    listener,
+                    name,
+                    allow_events=allow_events,
+                    callable_matches=callable_matches,
+                    event_matches=event_matches,
+                    attr_matches=attr_matches,
+                )
 
-            key = listener.build_key(name)
-            func = getattr(listener.obj, name)
-            if not callable(func):
-                yield key, partial(attr_method, name, listener.obj)
-                continue
-
-            if isinstance(func, Event):
-                yield key, partial(event_method, func)
-                continue
-
-            yield key, partial(callable_method, func)
+        yield from callable_matches
+        yield from event_matches
+        if callable_matches or not event_matches:
+            yield from attr_matches
 
 
 def callable_method(a_callable) -> Callable:

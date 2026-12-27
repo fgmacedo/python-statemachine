@@ -126,6 +126,10 @@ True
 Entering a compound activates both the parent and its `initial` child. You can query
 whether a state is compound using the `is_compound` property.
 
+Nested `State.Compound` and `State.Parallel` bodies accept states, history states,
+transitions, events, and callbacks/methods — declare data attributes and `property`
+descriptors on the enclosing `StateChart` class instead.
+
 ```{seealso}
 See {ref}`done-state-events` for completion events when a compound state's
 final child is reached.
@@ -220,6 +224,32 @@ of the transition that led to the history state run exactly once.
 >>> sm.send("resume")
 >>> sorted(sm.configuration_values)
 ['a', 'mode']
+
+```
+
+A `HistoryState` can also be declared directly at the root of a `StateChart` (as allowed
+by UML 2.5) or inside a `State.Parallel` (as allowed by SCXML). Its default transition
+(`h.to(...)`) must be eventless and unconditional, and each history state can declare at
+most one default transition:
+
+```py
+>>> class RootHistory(StateChart):
+...     idle = State(initial=True)
+...     working = State()
+...     paused = State()
+...     h = HistoryState()
+...     h.to(idle)
+...
+...     start = idle.to(working)
+...     pause = working.to(paused)
+...     resume = paused.to(h)
+
+>>> sm = RootHistory()
+>>> sm.send("start")
+>>> sm.send("pause")
+>>> sm.send("resume")
+>>> "working" in sm.configuration_values
+True
 
 ```
 
