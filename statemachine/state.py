@@ -590,9 +590,9 @@ class _NestedStateShell(State):
         self._is_declared_initial = bp.initial
         self._blueprint: "StateBlueprint | None" = bp
         self._blueprint_path = None
-        self._token = (
-            token if token is not None else (bp.token if bp.token is not None else id(self))
-        )
+        if token is None:
+            token = bp.token if bp.token is not None else id(self)
+        self._token = token
         self.transitions = TransitionList()
         self._specs = CallbackSpecList()
         self._specs._sealed = True

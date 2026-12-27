@@ -263,7 +263,7 @@ class StateMachineMetaclass(type):
 
         # Strip user-declared shadows of protected library API names and history-default attrs
         # BEFORE binding compiled metadata onto `cls` (prevents deleting freshly set metadata).
-        cls._strip_shadowed_body_attrs(compiled, attrs, history_default_attrs)
+        cls._strip_shadowed_body_attrs(history_default_attrs)
 
         cls.name = cls.__name__
         cls.id = cls.name.lower()
@@ -291,12 +291,7 @@ class StateMachineMetaclass(type):
             cls._unpack_nested_methods(compiled.nested_methods, attrs, inherited_nested)
         cls._expand_docstring()
 
-    def _strip_shadowed_body_attrs(
-        cls,
-        compiled: CompiledStateChart,
-        attrs: dict[str, Any],
-        history_default_attrs: list[str],
-    ) -> None:
+    def _strip_shadowed_body_attrs(cls, history_default_attrs: list[str]) -> None:
         for attr_name in history_default_attrs:
             if attr_name in cls.__dict__:
                 delattr(cls, attr_name)
@@ -357,7 +352,7 @@ class StateMachineMetaclass(type):
             owners = [(s, f) for s, f in owners if not same_callable(f, existing)]
             if not owners:
                 continue
-            if existing is None and cls._handled_inherited_nested_clash(
+            if existing is None and _handled_inherited_nested_clash(
                 attr_name, owners, inherited_nested, resolved_by_name
             ):
                 continue
@@ -366,28 +361,6 @@ class StateMachineMetaclass(type):
                 continue
             if attr_name in resolved_by_name or not can_store_apart(existing, owners):
                 cls._raise_callback_collision(attr_name, existing, owners, attrs)
-
-    def _handled_inherited_nested_clash(
-        cls,
-        attr_name: str,
-        owners: list[tuple[State, Any]],
-        inherited_nested: dict[str, list[tuple[str, Any]]],
-        resolved_by_name: set[str],
-    ) -> bool:
-        prior_nested = inherited_nested.get(attr_name)
-        if not prior_nested:
-            return False
-        prior_owner_id, prior_func = prior_nested[0]
-        if attr_name in resolved_by_name or not can_store_apart(prior_func, owners):
-            state, _func = owners[0]
-            raise InvalidDefinition(
-                _(
-                    "Callback '{}' is declared in both the '{}' and the '{}' state "
-                    "bodies. Nested state bodies share the class namespace. "
-                    "Rename one of them."
-                ).format(attr_name, prior_owner_id, state.id)
-            )
-        return True
 
     def _raise_callback_collision(
         cls,
@@ -537,3 +510,25 @@ def _collect_inherited_nested_callables(cls: type) -> dict[str, list[tuple[str, 
         if isinstance(own_bp, StateBlueprint):
             _walk(own_bp)
     return seen
+
+
+def _handled_inherited_nested_clash(
+    attr_name: str,
+    owners: list[tuple[State, Any]],
+    inherited_nested: dict[str, list[tuple[str, Any]]],
+    resolved_by_name: set[str],
+) -> bool:
+    prior_nested = inherited_nested.get(attr_name)
+    if not prior_nested:
+        return False
+    prior_owner_id, prior_func = prior_nested[0]
+    if attr_name in resolved_by_name or not can_store_apart(prior_func, owners):
+        state, _func = owners[0]
+        raise InvalidDefinition(
+            _(
+                "Callback '{}' is declared in both the '{}' and the '{}' state "
+                "bodies. Nested state bodies share the class namespace. "
+                "Rename one of them."
+            ).format(attr_name, prior_owner_id, state.id)
+        )
+    return True
