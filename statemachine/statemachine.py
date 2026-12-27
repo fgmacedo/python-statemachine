@@ -134,7 +134,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
     _abstract: bool
     _events: "dict[str, Event]"
-    _protected_attrs: set
+    _protected_attrs: frozenset[str]
     _specs: CallbackSpecList
     _class_listeners: list[Any]
     _root_state: "State"

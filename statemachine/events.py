@@ -7,6 +7,8 @@ from .utils import ensure_iterable
 class Events:
     """A collection of event names."""
 
+    __slots__ = ("_items",)
+
     def __init__(self):
         self._items: list[Event] = []
 

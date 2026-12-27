@@ -12,17 +12,21 @@ to find the innermost :class:`_BodyNamespace`, guaranteeing immediate, determini
 cleanup on exceptions regardless of traceback retention or GC timing.
 """
 
-import sys
+from collections.abc import Container
 from collections.abc import Iterable
 from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field
-from dataclasses import replace
 from itertools import count
-from types import FrameType
-from typing import TYPE_CHECKING
 from typing import Any
 
+from ._body_scope import BodyScope
+from ._body_scope import CallbackAttachment
+from ._body_scope import EventCallbackAttachment
+from ._body_scope import _BodyNamespace
+from ._body_scope import current_body_scope
+from ._body_scope import pop_body_scope
+from ._body_scope import push_body_scope
 from .callbacks import CallbackGroup
 from .callbacks import CallbackPriority
 from .callbacks import CallbackSpec
@@ -32,96 +36,42 @@ from .event import _expand_event_id
 from .event import raise_delayed_internal
 from .exceptions import InvalidDefinition
 from .i18n import _
+from .invoke import normalize_invoke_callbacks
+from .state import AnyState
+from .state import HistoryState
+from .state import HistoryType
+from .state import State
+from .states import States
 from .transition import Transition
 from .transition_list import TransitionList
 from .utils import ensure_iterable
 
-if TYPE_CHECKING:
-    from .state import HistoryType
-    from .state import State
+__all__ = [
+    "AnyStateRef",
+    "BodyScope",
+    "CallbackAttachment",
+    "CallbackBinding",
+    "EventCallbackAttachment",
+    "EventSpec",
+    "HistoryBlueprint",
+    "StateBlueprint",
+    "StateChartBlueprint",
+    "StatePathRef",
+    "StateRef",
+    "StateTokenRef",
+    "TransitionBlueprint",
+    "_BodyNamespace",
+    "current_body_scope",
+    "has_statechart_declarations",
+    "merge_mro_blueprints",
+    "next_scope_id",
+    "pop_body_scope",
+    "push_body_scope",
+    "read_body_blueprint",
+]
 
 _scope_id_gen = count(1)
-
-
-def next_scope_id() -> int:
-    """Return a fresh unique identifier for a lexical declaration scope."""
-    return next(_scope_id_gen)
-
-
-# ---------------------------------------------------------------------------
-# Class-body capture via PEP 3115 (__prepare__) + live call-stack lookup
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True, slots=True)
-class CallbackAttachment:
-    """A decorator callback recorded against a sealed state inside a class body."""
-
-    target: "State"
-    group: CallbackGroup
-    func: Any
-    priority: CallbackPriority = CallbackPriority.DECORATOR
-    expected_value: "bool | None" = None
-
-
-@dataclass(frozen=True, slots=True)
-class EventCallbackAttachment:
-    """A decorator callback recorded against a compiled event inside a subclass body."""
-
-    event_id: str
-    group: CallbackGroup
-    func: Any
-    priority: CallbackPriority = CallbackPriority.DECORATOR
-    expected_value: "bool | None" = None
-
-
-class BodyScope:
-    """Captures transitions and decorator callbacks evaluated inside a class body."""
-
-    def __init__(self) -> None:
-        self.transitions: list[Transition] = []
-        self.callback_attachments: list[CallbackAttachment] = []
-        self.event_callback_attachments: list[EventCallbackAttachment] = []
-
-    def record_transition(self, transition: Transition) -> None:
-        self.transitions.append(transition)
-
-    def record_callback(self, attachment: CallbackAttachment) -> None:
-        self.callback_attachments.append(attachment)
-
-    def record_event_callback(self, attachment: EventCallbackAttachment) -> None:
-        self.event_callback_attachments.append(attachment)
-
-
-class _BodyNamespace(dict):
-    """Class-body mapping paired with a :class:`BodyScope`."""
-
-    __slots__ = ("_body_scope",)
-
-    def __init__(self, scope: BodyScope) -> None:
-        super().__init__()
-        self._body_scope = scope
-
-
-def push_body_scope() -> _BodyNamespace:
-    """Create and return a class-body namespace owning a fresh :class:`BodyScope`."""
-    return _BodyNamespace(BodyScope())
-
-
-def pop_body_scope(namespace: Mapping[str, Any]) -> "BodyScope | None":
-    """Return the :class:`BodyScope` attached to ``namespace``, if any."""
-    return getattr(namespace, "_body_scope", None)
-
-
-def current_body_scope() -> "BodyScope | None":
-    """Return the innermost active :class:`BodyScope` on the live call stack, or ``None``."""
-    frame: FrameType | None = sys._getframe(1)
-    while frame is not None:
-        local_ns = frame.f_locals
-        if isinstance(local_ns, _BodyNamespace):
-            return local_ns._body_scope
-        frame = frame.f_back
-    return None
+next_scope_id = _scope_id_gen.__next__
 
 
 # ---------------------------------------------------------------------------
@@ -219,6 +169,8 @@ class AnyStateRef:
     """Placeholder source representing ``from_.any()`` in a declaration scope."""
 
 
+_ANY_STATE_REF = AnyStateRef()
+
 StateRef = StatePathRef | StateTokenRef | AnyStateRef
 
 
@@ -235,6 +187,19 @@ class TransitionBlueprint:
     initial: bool = False
     callbacks: tuple[CallbackBinding, ...] = ()
     scope_id: "int | None" = None
+
+    def with_events(self, events: tuple[str, ...]) -> "TransitionBlueprint":
+        return TransitionBlueprint(
+            source=self.source,
+            targets=self.targets,
+            events=events,
+            unnamed_events=self.unnamed_events,
+            inline_event_specs=self.inline_event_specs,
+            internal=self.internal,
+            initial=self.initial,
+            callbacks=self.callbacks,
+            scope_id=self.scope_id,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,6 +238,54 @@ class StateBlueprint:
     scope_id: "int | None" = None
     origin_scopes: frozenset[int] = field(default_factory=frozenset)
 
+    def with_id_and_scope(self, new_id: str, scope_id: int) -> "StateBlueprint":
+        return StateBlueprint(
+            id=new_id,
+            name=self.name,
+            value=self.value,
+            initial=self.initial,
+            final=self.final,
+            parallel=self.parallel,
+            states=self.states,
+            history=self.history,
+            transitions=self.transitions,
+            events=self.events,
+            event_aliases=self.event_aliases,
+            unnamed_events=self.unnamed_events,
+            callbacks=self.callbacks,
+            state_callbacks=self.state_callbacks,
+            event_callbacks=self.event_callbacks,
+            methods=self.methods,
+            token=self.token,
+            scope_id=self.scope_id,
+            origin_scopes=self.origin_scopes | {scope_id},
+        )
+
+    def with_origin_scopes(self, extra_scopes: frozenset[int]) -> "StateBlueprint":
+        if extra_scopes <= self.origin_scopes:
+            return self
+        return StateBlueprint(
+            id=self.id,
+            name=self.name,
+            value=self.value,
+            initial=self.initial,
+            final=self.final,
+            parallel=self.parallel,
+            states=self.states,
+            history=self.history,
+            transitions=self.transitions,
+            events=self.events,
+            event_aliases=self.event_aliases,
+            unnamed_events=self.unnamed_events,
+            callbacks=self.callbacks,
+            state_callbacks=self.state_callbacks,
+            event_callbacks=self.event_callbacks,
+            methods=self.methods,
+            token=self.token,
+            scope_id=self.scope_id,
+            origin_scopes=self.origin_scopes | extra_scopes,
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class StateChartBlueprint:
@@ -293,16 +306,13 @@ class StateChartBlueprint:
 
 def _is_ignored_body_key(name: str) -> bool:
     """Ignore Python dunders and synthetic non-identifier keys (e.g. pytest ``@py_assert*``)."""
-    return not name.isidentifier() or (
-        len(name) > 4 and name.startswith("__") and name.endswith("__")
-    )
+    if name.startswith("__") and len(name) > 4 and name.endswith("__"):
+        return True
+    return not name.isidentifier()
 
 
 def has_statechart_declarations(attrs: Mapping[str, Any]) -> bool:
     """Whether a plain mixin namespace declares states, events, or transitions."""
-    from .state import State
-    from .states import States
-
     return any(
         isinstance(val, (State, States, Event, Transition, TransitionList))
         for key, val in attrs.items()
@@ -310,15 +320,14 @@ def has_statechart_declarations(attrs: Mapping[str, Any]) -> bool:
     )
 
 
-def _ref_for_state(state: "State") -> StateRef:
-    from .state import AnyState
-
+def _ref_for_state(state: State, known_tokens: Container[int] = ()) -> StateRef:
     if isinstance(state, AnyState):
-        return AnyStateRef()
-    path = getattr(state, "_blueprint_path", None)
+        return _ANY_STATE_REF
+    path = state._blueprint_path
     if path is not None:
         return StatePathRef(path)
-    return StateTokenRef(getattr(state, "_token", id(state)), repr(state))
+    tok = state._token
+    return StateTokenRef(tok, "" if tok in known_tokens else repr(state))
 
 
 def _bindings_from_specs(
@@ -357,31 +366,55 @@ def _transition_to_blueprint(
     extra_events: tuple[str, ...] = (),
     scope_id: int,
     machine_owned_funcs: set[int],
+    known_tokens: Container[int] = (),
 ) -> TransitionBlueprint:
-    events: list[str] = []
-    unnamed: list[int] = []
-    inline_specs: list[EventSpec] = []
+    ev_items = transition._events._items
+    if not ev_items:
+        events_tuple = extra_events
+        unnamed_tuple: tuple[int, ...] = ()
+        inline_specs_tuple: tuple[EventSpec, ...] = ()
+    else:
+        events: list[str] = []
+        unnamed: list[int] = []
+        inline_specs: list[EventSpec] = []
 
-    for ev in transition.events:
-        if not ev._has_real_id:
-            unnamed.append(ev._token)
-        else:
-            events.append(ev.id)
-            inline_specs.append(_event_spec_from_event(ev.id, ev))
+        for ev in ev_items:
+            if not ev._has_real_id:
+                unnamed.append(ev._token)
+            else:
+                events.append(ev.id)
+                inline_specs.append(_event_spec_from_event(ev.id, ev))
 
-    for ev_id in extra_events:
-        if ev_id not in events:
-            events.append(ev_id)
+        for ev_id in extra_events:
+            if ev_id not in events:
+                events.append(ev_id)
+
+        events_tuple = tuple(events)
+        unnamed_tuple = tuple(unnamed)
+        inline_specs_tuple = tuple(inline_specs)
+
+    raw_targets = transition._targets
+    if len(raw_targets) == 1:
+        target_refs: tuple[StateRef, ...] = (_ref_for_state(raw_targets[0], known_tokens),)
+    else:
+        target_refs = tuple(_ref_for_state(t, known_tokens) for t in raw_targets)
+
+    spec_items = transition._specs.items
+    callbacks = (
+        _bindings_from_specs(spec_items, machine_owned_funcs=machine_owned_funcs)
+        if spec_items
+        else ()
+    )
 
     return TransitionBlueprint(
-        source=_ref_for_state(transition.source),
-        targets=tuple(_ref_for_state(t) for t in transition.targets),
-        events=tuple(events),
-        unnamed_events=tuple(unnamed),
-        inline_event_specs=tuple(inline_specs),
+        source=_ref_for_state(transition.source, known_tokens),
+        targets=target_refs,
+        events=events_tuple,
+        unnamed_events=unnamed_tuple,
+        inline_event_specs=inline_specs_tuple,
         internal=transition.internal,
         initial=transition.initial,
-        callbacks=_bindings_from_specs(transition._specs, machine_owned_funcs=machine_owned_funcs),
+        callbacks=callbacks,
         scope_id=scope_id,
     )
 
@@ -390,40 +423,46 @@ def _as_transition_list(value: "Transition | TransitionList | None") -> list[Tra
     if value is None:
         return []
     if isinstance(value, TransitionList):
-        return list(value.transitions)
+        return value.transitions
     return [value]
-
-
-def _retag_blueprint_id(bp: StateBlueprint, new_id: str, scope_id: int) -> StateBlueprint:
-    return replace(
-        bp,
-        id=new_id,
-        origin_scopes=bp.origin_scopes | {scope_id},
-    )
 
 
 def _state_to_blueprint(
     state_id: str,
-    state: "State",
+    state: State,
     *,
     scope_id: int,
     machine_owned_funcs: set[int],
 ) -> StateBlueprint:
-    existing_bp: "StateBlueprint | None" = getattr(state, "_blueprint", None)
+    existing_bp = state._blueprint
     if existing_bp is not None:
-        return _retag_blueprint_id(existing_bp, state_id, scope_id)
+        return existing_bp.with_id_and_scope(state_id, scope_id)
 
     child_scope = next_scope_id()
-    children = tuple(
-        _state_to_blueprint(
-            child.id,
-            child,
-            scope_id=child_scope,
-            machine_owned_funcs=machine_owned_funcs,
+    children = (
+        tuple(
+            _state_to_blueprint(
+                child.id,
+                child,
+                scope_id=child_scope,
+                machine_owned_funcs=machine_owned_funcs,
+            )
+            for child in state.states
         )
-        for child in state.states
+        if state.states
+        else ()
     )
-    histories = tuple(_history_to_blueprint(hist.id, hist) for hist in state.history)
+    histories = (
+        tuple(_history_to_blueprint(hist.id, hist) for hist in state.history)
+        if state.history
+        else ()
+    )
+    spec_items = state._specs.items
+    callbacks = (
+        _bindings_from_specs(spec_items, machine_owned_funcs=machine_owned_funcs)
+        if spec_items
+        else ()
+    )
     return StateBlueprint(
         id=state_id,
         name=state.name,
@@ -433,23 +472,21 @@ def _state_to_blueprint(
         parallel=state.parallel,
         states=children,
         history=histories,
-        callbacks=_bindings_from_specs(state._specs, machine_owned_funcs=machine_owned_funcs),
-        token=getattr(state, "_token", id(state)),
+        callbacks=callbacks,
+        token=state._token,
         scope_id=child_scope,
         origin_scopes=frozenset({scope_id}),
     )
 
 
-def _history_to_blueprint(hist_id: str, hist: "State") -> HistoryBlueprint:
-    from .state import HistoryState
-
+def _history_to_blueprint(hist_id: str, hist: State) -> HistoryBlueprint:
     assert isinstance(hist, HistoryState)
     return HistoryBlueprint(
         id=hist_id,
         name=hist.name,
         value=hist.value,
         type=hist.type,
-        token=getattr(hist, "_token", id(hist)),
+        token=hist._token,
     )
 
 
@@ -463,25 +500,6 @@ def _all_descendant_tokens(bp: StateBlueprint) -> set[int]:
         if hist.token is not None:
             tokens.add(hist.token)
     return tokens
-
-
-def _collect_machine_owned_funcs(
-    items: list[tuple[str, Any]], scope: "BodyScope | None"
-) -> set[int]:
-    from .state import State
-
-    owned: set[int] = set()
-    for _key, val in items:
-        if callable(val) and not isinstance(val, (State, Event, type)):
-            owned.add(id(val))
-    if scope is not None:
-        for att in scope.callback_attachments:
-            if callable(att.func):
-                owned.add(id(att.func))
-        for eatt in scope.event_callback_attachments:
-            if callable(eatt.func):
-                owned.add(id(eatt.func))
-    return owned
 
 
 def read_body_blueprint(  # noqa: C901
@@ -499,6 +517,7 @@ def read_body_blueprint(  # noqa: C901
     exit: Any = None,
     invoke: Any = None,
     donedata: Any = None,
+    token: "int | None" = None,
 ) -> tuple[StateBlueprint, list[str]]:
     """Read a Python class body (statechart or nested state) into a :class:`StateBlueprint`.
 
@@ -506,22 +525,16 @@ def read_body_blueprint(  # noqa: C901
     attribute names bound purely to a history default transition (which declare no event
     and should not remain as attributes on the class).
     """
-    from .invoke import normalize_invoke_callbacks
-    from .state import HistoryState
-    from .state import State
-    from .states import States
-
     scope_id = next_scope_id()
-    body_items = [(k, v) for k, v in attrs.items() if not _is_ignored_body_key(k)]
-    machine_owned_funcs = _collect_machine_owned_funcs(body_items, scope)
+    machine_owned_funcs: set[int] = set()
 
-    # First pass: identify states, history states, and duplicate-state bindings.
+    # First pass: identify states, history states, duplicate-state bindings, and owned funcs.
     raw_states: list[tuple[str, State]] = []
     seen_tokens: dict[int, str] = {}
     nested_child_tokens: set[int] = set()
 
     def _register_state_entry(sid: str, st: State) -> None:
-        tok = getattr(st, "_token", id(st))
+        tok = st._token
         if tok in seen_tokens:
             raise InvalidDefinition(
                 _("State '{}' is already declared under the name '{}'.").format(
@@ -530,7 +543,7 @@ def read_body_blueprint(  # noqa: C901
             )
         seen_tokens[tok] = sid
         raw_states.append((sid, st))
-        bp = getattr(st, "_blueprint", None)
+        bp = st._blueprint
         if bp is not None:
             for child in bp.states:
                 nested_child_tokens.update(_all_descendant_tokens(child))
@@ -539,14 +552,26 @@ def read_body_blueprint(  # noqa: C901
                     nested_child_tokens.add(hist.token)
 
     non_state_items: list[tuple[str, Any]] = []
-    for key, val in body_items:
-        if isinstance(val, States):
+    for key, val in attrs.items():
+        if _is_ignored_body_key(key):
+            continue
+        if isinstance(val, State):
+            _register_state_entry(key, val)
+        elif isinstance(val, States):
             for sid, st in val.items():
                 _register_state_entry(sid, st)
-        elif isinstance(val, State):
-            _register_state_entry(key, val)
         else:
             non_state_items.append((key, val))
+            if callable(val) and not isinstance(val, (Event, type)):
+                machine_owned_funcs.add(id(val))
+
+    if scope is not None:
+        for att in scope.callback_attachments:
+            if callable(att.func):
+                machine_owned_funcs.add(id(att.func))
+        for eatt in scope.event_callback_attachments:
+            if callable(eatt.func):
+                machine_owned_funcs.add(id(eatt.func))
 
     # Filter out states that are already children of a compound/parallel declared in this body
     # (e.g., `home = shire.bag_end`) so they are never re-parented or duplicated.
@@ -555,11 +580,10 @@ def read_body_blueprint(  # noqa: C901
     direct_state_objects: list[State] = []
 
     for sid, st in raw_states:
-        tok = getattr(st, "_token", id(st))
-        if tok in nested_child_tokens or st._parent is not None:
+        if st._token in nested_child_tokens or st._parent is not None:
             continue
         direct_state_objects.append(st)
-        if isinstance(st, HistoryState):
+        if st.is_history:
             child_histories.append(_history_to_blueprint(sid, st))
         else:
             child_states.append(
@@ -601,6 +625,7 @@ def read_body_blueprint(  # noqa: C901
                         extra_events=(),
                         scope_id=scope_id,
                         machine_owned_funcs=machine_owned_funcs,
+                        known_tokens=seen_tokens,
                     )
                 )
 
@@ -611,7 +636,11 @@ def read_body_blueprint(  # noqa: C901
         *,
         is_explicit_event_obj: bool,
     ) -> None:
-        if raw_transitions and all(t.source.is_history for t in raw_transitions):
+        if (
+            raw_transitions
+            and raw_transitions[0].source.is_history
+            and all(t.source.is_history for t in raw_transitions)
+        ):
             _add_history_defaults(
                 attr_name, raw_transitions, is_explicit_event_obj=is_explicit_event_obj
             )
@@ -624,27 +653,35 @@ def read_body_blueprint(  # noqa: C901
                 event_aliases.append((attr_name, spec.id))
 
         for t in raw_transitions:
-            existing_idx = bound_transition_index.get(id(t))
+            tid = id(t)
+            existing_idx = bound_transition_index.get(tid)
             if existing_idx is not None:
                 existing_bp = transitions[existing_idx]
                 merged_events = list(existing_bp.events)
                 for eid in expanded_ids:
                     if eid not in merged_events:
                         merged_events.append(eid)
-                transitions[existing_idx] = replace(existing_bp, events=tuple(merged_events))
+                transitions[existing_idx] = existing_bp.with_events(tuple(merged_events))
             else:
-                bound_transition_index[id(t)] = len(transitions)
+                bound_transition_index[tid] = len(transitions)
                 transitions.append(
                     _transition_to_blueprint(
                         t,
                         extra_events=expanded_ids,
                         scope_id=scope_id,
                         machine_owned_funcs=machine_owned_funcs,
+                        known_tokens=seen_tokens,
                     )
                 )
 
     for key, val in non_state_items:
-        if isinstance(val, Event):
+        if isinstance(val, (Transition, TransitionList)):
+            ids = _expand_event_id(key)
+            specs = [EventSpec(id=eid) for eid in ids]
+            _add_named_transitions(
+                key, _as_transition_list(val), specs, is_explicit_event_obj=False
+            )
+        elif isinstance(val, Event):
             ids = (
                 [part for part in val.id.split(" ") if part]
                 if val._has_real_id
@@ -655,12 +692,6 @@ def read_body_blueprint(  # noqa: C901
             if not val._has_real_id:
                 unnamed_events.append((val._token, tuple(ids)))
             _add_named_transitions(key, raw_trans, specs, is_explicit_event_obj=True)
-        elif isinstance(val, (Transition, TransitionList)):
-            ids = _expand_event_id(key)
-            specs = [EventSpec(id=eid) for eid in ids]
-            _add_named_transitions(
-                key, _as_transition_list(val), specs, is_explicit_event_obj=False
-            )
         elif is_unbounded_reference(val):
             methods.append((val.attr_name, val))
             if getattr(val, "is_event", False):
@@ -683,66 +714,82 @@ def read_body_blueprint(  # noqa: C901
             )
 
     # Third pass: capture bare (unassigned) transitions!
-    bare_candidates: list[Transition] = []
-    if scope is not None:
-        bare_candidates.extend(scope.transitions)
+    if scope is not None and scope.transitions:
+        for t in scope.transitions:
+            tid = id(t)
+            if tid not in bound_transition_index:
+                bound_transition_index[tid] = len(transitions)
+                transitions.append(
+                    _transition_to_blueprint(
+                        t,
+                        extra_events=(),
+                        scope_id=scope_id,
+                        machine_owned_funcs=machine_owned_funcs,
+                        known_tokens=seen_tokens,
+                    )
+                )
     for st in direct_state_objects:
-        bare_candidates.extend(st.transitions)
-
-    for t in bare_candidates:
-        if id(t) in bound_transition_index:
+        st_transitions = st.transitions.transitions
+        if not st_transitions:
             continue
-        bound_transition_index[id(t)] = len(transitions)
-        transitions.append(
-            _transition_to_blueprint(
-                t,
-                extra_events=(),
-                scope_id=scope_id,
-                machine_owned_funcs=machine_owned_funcs,
-            )
-        )
+        for t in st_transitions:
+            tid = id(t)
+            if tid not in bound_transition_index:
+                bound_transition_index[tid] = len(transitions)
+                transitions.append(
+                    _transition_to_blueprint(
+                        t,
+                        extra_events=(),
+                        scope_id=scope_id,
+                        machine_owned_funcs=machine_owned_funcs,
+                        known_tokens=seen_tokens,
+                    )
+                )
 
     # Collect decorator callbacks attached to sealed states or compiled events inside this body.
     state_callbacks: list[tuple[StateRef, CallbackBinding]] = []
     event_callbacks: list[tuple[str, CallbackBinding]] = []
     if scope is not None:
-        for att in scope.callback_attachments:
-            state_callbacks.append(
-                (
-                    _ref_for_state(att.target),
-                    CallbackBinding(
-                        group=att.group,
-                        func=att.func,
-                        priority=att.priority,
-                        expected_value=att.expected_value,
-                        is_machine_owned=id(att.func) in machine_owned_funcs,
-                    ),
+        if scope.callback_attachments:
+            for att in scope.callback_attachments:
+                state_callbacks.append(
+                    (
+                        _ref_for_state(att.target, seen_tokens),
+                        CallbackBinding(
+                            group=att.group,
+                            func=att.func,
+                            priority=att.priority,
+                            expected_value=att.expected_value,
+                            is_machine_owned=id(att.func) in machine_owned_funcs,
+                        ),
+                    )
                 )
-            )
-        for eatt in scope.event_callback_attachments:
-            event_callbacks.append(
-                (
-                    eatt.event_id,
-                    CallbackBinding(
-                        group=eatt.group,
-                        func=eatt.func,
-                        priority=eatt.priority,
-                        expected_value=eatt.expected_value,
-                        is_machine_owned=id(eatt.func) in machine_owned_funcs,
-                    ),
+        if scope.event_callback_attachments:
+            for eatt in scope.event_callback_attachments:
+                event_callbacks.append(
+                    (
+                        eatt.event_id,
+                        CallbackBinding(
+                            group=eatt.group,
+                            func=eatt.func,
+                            priority=eatt.priority,
+                            expected_value=eatt.expected_value,
+                            is_machine_owned=id(eatt.func) in machine_owned_funcs,
+                        ),
+                    )
                 )
-            )
 
     # Inline state callbacks (for nested State.Compound / State.Parallel kwargs).
     own_callbacks: list[CallbackBinding] = []
-    for group, raw in (
-        (CallbackGroup.ENTER, enter),
-        (CallbackGroup.EXIT, exit),
-        (CallbackGroup.INVOKE, normalize_invoke_callbacks(invoke)),
-    ):
-        if raw is not None:
-            for item in ensure_iterable(raw):
-                own_callbacks.append(CallbackBinding(group=group, func=item))
+    if enter is not None:
+        for item in ensure_iterable(enter):
+            own_callbacks.append(CallbackBinding(group=CallbackGroup.ENTER, func=item))
+    if exit is not None:
+        for item in ensure_iterable(exit):
+            own_callbacks.append(CallbackBinding(group=CallbackGroup.EXIT, func=item))
+    if invoke is not None:
+        for item in ensure_iterable(normalize_invoke_callbacks(invoke)):
+            own_callbacks.append(CallbackBinding(group=CallbackGroup.INVOKE, func=item))
     if donedata is not None:
         if not final:
             raise InvalidDefinition(_("'donedata' can only be specified on final states."))
@@ -766,6 +813,7 @@ def read_body_blueprint(  # noqa: C901
         state_callbacks=tuple(state_callbacks),
         event_callbacks=tuple(event_callbacks),
         methods=tuple(methods),
+        token=token,
         scope_id=scope_id,
         origin_scopes=frozenset({scope_id}),
     )
@@ -780,7 +828,7 @@ def read_body_blueprint(  # noqa: C901
 def _tag_root_children_with_scopes(
     states: tuple[StateBlueprint, ...], extra_scopes: frozenset[int]
 ) -> tuple[StateBlueprint, ...]:
-    return tuple(replace(s, origin_scopes=s.origin_scopes | extra_scopes) for s in states)
+    return tuple(s.with_origin_scopes(extra_scopes) for s in states)
 
 
 def merge_mro_blueprints(

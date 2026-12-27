@@ -159,8 +159,8 @@ class StateMachineMetaclass(type):
         registry.register(cls)
 
         cls._specs = CallbackSpecList()
-        cls._specs.grouper(CallbackGroup.PREPARE).add(
-            "prepare_event", priority=CallbackPriority.GENERIC, is_convention=True
+        cls._specs._add_convention(
+            "prepare_event", CallbackGroup.PREPARE, CallbackPriority.GENERIC
         )
         cls._warn_deprecated_attributes(bases, cleaned_attrs)
         cls._collect_class_listeners(cleaned_attrs, bases)
@@ -216,7 +216,7 @@ class StateMachineMetaclass(type):
 
         # Strip user-declared shadows of protected library API names and history-default attrs
         # BEFORE binding compiled metadata onto `cls` (prevents deleting freshly set metadata).
-        cls._strip_shadowed_body_attrs(compiled, history_default_attrs)
+        cls._strip_shadowed_body_attrs(compiled, attrs, history_default_attrs)
 
         cls.name = cls.__name__
         cls.id = cls.name.lower()
@@ -234,43 +234,58 @@ class StateMachineMetaclass(type):
         cls._publish_events(compiled, attrs)
 
         if compiled.abstract:
-            cls._protected_attrs = set(_PROTECTED_API_ATTRS)
+            cls._protected_attrs = _PROTECTED_API_ATTRS
             return
 
-        cls._protected_attrs = set(_PROTECTED_API_ATTRS) | {s.id for s in cls.states}
+        cls._protected_attrs = _PROTECTED_API_ATTRS | cls.states._states.keys()
 
-        inherited_nested = _collect_inherited_nested_callables(cls)
-        cls._unpack_nested_methods(compiled.nested_methods, attrs, inherited_nested)
+        if compiled.nested_methods:
+            inherited_nested = _collect_inherited_nested_callables(cls)
+            cls._unpack_nested_methods(compiled.nested_methods, attrs, inherited_nested)
         cls._expand_docstring()
 
     def _strip_shadowed_body_attrs(
-        cls, compiled: CompiledStateChart, history_default_attrs: list[str]
+        cls,
+        compiled: CompiledStateChart,
+        attrs: dict[str, Any],
+        history_default_attrs: list[str],
     ) -> None:
-        declared_names = (
-            {s.id for s in compiled.states}
-            | {h.id for h in compiled.root.history}
-            | set(compiled.events)
-            | set(compiled.event_aliases)
-        )
-        to_strip = (declared_names & _PROTECTED_API_ATTRS) | set(history_default_attrs)
-        for attr_name in to_strip & cls.__dict__.keys():
+        for attr_name in history_default_attrs:
             delattr(cls, attr_name)
+        shadowed = _PROTECTED_API_ATTRS & attrs.keys()
+        if shadowed:
+            declared_names = (
+                compiled.states._states.keys()
+                | {h.id for h in compiled.root.history}
+                | compiled.events.keys()
+                | compiled.event_aliases.keys()
+            )
+            for attr_name in declared_names & shadowed:
+                delattr(cls, attr_name)
 
     def _publish_states(cls, compiled: CompiledStateChart) -> None:
         for state in compiled.states:
             if state.id not in _PROTECTED_API_ATTRS:
                 setattr(cls, state.id, state)
-        for hist in compiled.root.history:
-            if hist.id not in _PROTECTED_API_ATTRS:
-                setattr(cls, hist.id, hist)
+        if compiled.root.history:
+            for hist in compiled.root.history:
+                if hist.id not in _PROTECTED_API_ATTRS:
+                    setattr(cls, hist.id, hist)
 
     def _publish_events(cls, compiled: CompiledStateChart, attrs: dict[str, Any]) -> None:
-        top_state_ids = {s.id for s in compiled.states} | {h.id for h in compiled.root.history}
-
         for event_id, event in compiled.events.items():
             if event_id in _PROTECTED_API_ATTRS:
                 continue
             setattr(cls, event_id, event)
+
+        if not compiled.event_aliases:
+            return
+
+        top_state_ids = (
+            (compiled.states._states.keys() | {h.id for h in compiled.root.history})
+            if compiled.nested_event_aliases
+            else ()
+        )
 
         for alias, event in compiled.event_aliases.items():
             if alias in _PROTECTED_API_ATTRS or alias in compiled.events:
@@ -374,8 +389,9 @@ class StateMachineMetaclass(type):
 
     @staticmethod
     def _warn_deprecated_attributes(bases: tuple[type], attrs: dict[str, Any]) -> None:
-        is_subclass = any(isinstance(base, StateMachineMetaclass) for base in bases)
-        if is_subclass and "enable_self_transition_entries" in attrs:
+        if "enable_self_transition_entries" in attrs and any(
+            isinstance(base, StateMachineMetaclass) for base in bases
+        ):
             warnings.warn(
                 "`enable_self_transition_entries` is deprecated and has no effect since 3.3.0. "
                 "Use `internal=True` for a self-transition that skips exit and entry actions.",
@@ -426,16 +442,20 @@ class StateMachineMetaclass(type):
         class_listeners: list[Any] = []
         if attrs.get("listeners_inherit", True):
             for base in reversed(bases):
-                class_listeners.extend(getattr(base, "_class_listeners", []))
-        for entry in attrs.get("listeners", []):
-            if entry is None or isinstance(entry, (str, int, float, bool)):
-                raise InvalidDefinition(
-                    _(
-                        "Invalid entry in 'listeners': {!r}. "
-                        "Expected a class, callable, or listener instance."
-                    ).format(entry)
-                )
-            class_listeners.append(entry)
+                base_listeners = getattr(base, "_class_listeners", None)
+                if base_listeners:
+                    class_listeners.extend(base_listeners)
+        listeners = attrs.get("listeners")
+        if listeners:
+            for entry in listeners:
+                if entry is None or isinstance(entry, (str, int, float, bool)):
+                    raise InvalidDefinition(
+                        _(
+                            "Invalid entry in 'listeners': {!r}. "
+                            "Expected a class, callable, or listener instance."
+                        ).format(entry)
+                    )
+                class_listeners.append(entry)
         cls._class_listeners: list[Any] = class_listeners
 
     @property

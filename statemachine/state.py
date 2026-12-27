@@ -7,9 +7,14 @@ from typing import Any
 from typing import cast
 from weakref import ref
 
+from ._body_scope import current_body_scope
+from ._body_scope import pop_body_scope
+from ._body_scope import push_body_scope
 from .callbacks import CallbackGroup
 from .callbacks import CallbackPriority
+from .callbacks import CallbackSpec
 from .callbacks import CallbackSpecList
+from .callbacks import SpecListGrouper
 from .exceptions import InvalidDefinition
 from .i18n import _
 from .invoke import normalize_invoke_callbacks
@@ -24,23 +29,12 @@ if TYPE_CHECKING:
 
 
 _state_token_gen = count(1)
-
-
-def _next_state_token() -> int:
-    return next(_state_token_gen)
-
-
-def _record_transition(origin: "State", transition: Transition) -> None:
-    from .blueprint import current_body_scope
-
-    scope = current_body_scope()
-    if scope is not None:
-        scope.record_transition(transition)
-    if not origin._sealed:
-        origin.transitions.add_transitions(transition)
+_next_state_token = _state_token_gen.__next__
 
 
 class _TransitionBuilder:
+    __slots__ = ("_state",)
+
     def __init__(self, state: "State"):
         self._state = state
 
@@ -52,57 +46,45 @@ class _TransitionBuilder:
 
 
 class _ToState(_TransitionBuilder):
+    __slots__ = ()
+
     def __call__(self, *states: "State | NestedStateFactory | None", **kwargs):
-        transitions = TransitionList(
-            Transition(self._state, cast("State | None", state), **kwargs) for state in states
-        )
-        for transition in transitions:
-            _record_transition(self._state, transition)
-        return transitions
+        source = self._state
+        transitions = [
+            Transition(source, cast("State | None", state), **kwargs) for state in states
+        ]
+        scope = current_body_scope()
+        if scope is not None:
+            scope.transitions.extend(transitions)
+        if not source._sealed:
+            source.transitions.transitions.extend(transitions)
+        tl = TransitionList()
+        tl.transitions = transitions
+        return tl
 
 
 class _FromState(_TransitionBuilder):
+    __slots__ = ()
+
     def any(self, **kwargs):
         """Create transitions from all non-final states (reversed)."""
         return self.__call__(AnyState(), **kwargs)
 
     def __call__(self, *states: "State | NestedStateFactory", **kwargs):
-        transitions = TransitionList()
+        target = self._state
+        scope = current_body_scope()
+        transitions: list[Transition] = []
         for origin in states:
             state = cast(State, origin)
-            transition = Transition(state, self._state, **kwargs)
-            _record_transition(state, transition)
-            transitions.add_transitions(transition)
-        return transitions
-
-
-def _build_declaration_stub(bp: "StateBlueprint", parent: "State") -> "State":
-    """Build a sealed declaration proxy for a child inside a nested state blueprint so
-    outer bodies can reference ``shire.bag_end.to(road)`` without mutating shared state."""
-    stub = State(
-        name=bp.name,
-        value=bp.value,
-        initial=bp.initial,
-        final=bp.final,
-        parallel=bp.parallel,
-    )
-    stub._set_id(bp.id)
-    stub.parent = parent
-    stub._token = bp.token if bp.token is not None else id(stub)
-    stub._blueprint = bp
-    stub._sealed = True
-    stub._specs._sealed = True
-    stub._specs._owner = stub
-    for child_bp in bp.states:
-        child_stub = _build_declaration_stub(child_bp, parent=stub)
-        stub.states.append(child_stub)
-        setattr(stub, child_bp.id, child_stub)
-    for hist_bp in bp.history:
-        hist_stub = _build_history_stub(hist_bp, parent=stub)
-        stub.history.append(hist_stub)
-        setattr(stub, hist_bp.id, hist_stub)
-    stub.is_atomic = not bool(stub.states)
-    return stub
+            transition = Transition(state, target, **kwargs)
+            if scope is not None:
+                scope.transitions.append(transition)
+            if not state._sealed:
+                state.transitions.transitions.append(transition)
+            transitions.append(transition)
+        tl = TransitionList()
+        tl.transitions = transitions
+        return tl
 
 
 def _build_history_stub(bp: "HistoryBlueprint", parent: "State") -> "HistoryState":
@@ -121,8 +103,6 @@ class NestedStateFactory(type):
     def __prepare__(mcs, _name, _bases, /, **kwargs):  # type: ignore[override]
         if not _bases:
             return {}
-        from .blueprint import push_body_scope
-
         return push_body_scope()
 
     def __new__(  # type: ignore [misc]
@@ -133,9 +113,6 @@ class NestedStateFactory(type):
             new_cls._factory_kwargs = kwargs  # type: ignore [attr-defined]
             return new_cls  # type: ignore [return-value]
 
-        from dataclasses import replace
-
-        from .blueprint import pop_body_scope
         from .blueprint import read_body_blueprint
 
         scope = pop_body_scope(attrs)
@@ -146,37 +123,18 @@ class NestedStateFactory(type):
             inherited_kwargs.update(getattr(base, "_factory_kwargs", {}))
         inherited_kwargs.update(kwargs)
 
+        shell_token = _next_state_token()
         blueprint, _ = read_body_blueprint(
             state_id=classname,
             attrs=attrs,
             scope=scope,
             nested=True,
             name=name,
+            token=shell_token,
             **inherited_kwargs,
         )
 
-        shell = State(
-            name=name,
-            value=inherited_kwargs.get("value"),
-            initial=inherited_kwargs.get("initial", False),
-            final=inherited_kwargs.get("final", False),
-            parallel=inherited_kwargs.get("parallel", False),
-        )
-        shell._blueprint = replace(blueprint, token=shell._token)
-        shell._sealed = True
-        shell._specs._sealed = True
-        shell._specs._owner = shell
-
-        for child_bp in blueprint.states:
-            child_stub = _build_declaration_stub(child_bp, parent=shell)
-            shell.states.append(child_stub)
-            setattr(shell, child_bp.id, child_stub)
-        for hist_bp in blueprint.history:
-            hist_stub = _build_history_stub(hist_bp, parent=shell)
-            shell.history.append(hist_stub)
-            setattr(shell, hist_bp.id, hist_stub)
-        shell.is_atomic = not bool(shell.states)
-        return shell
+        return _NestedStateShell(blueprint, token=shell_token)
 
     @classmethod
     def to(cls, *args: "State | NestedStateFactory", **kwargs) -> "_ToState":  # pragma: no cover
@@ -195,6 +153,13 @@ class NestedStateFactory(type):
             The actual implementation belongs to the :ref:`State` class.
         """
         return _FromState(State())
+
+
+_STATE_GROUPERS: dict[str, CallbackGroup] = {
+    "enter": CallbackGroup.ENTER,
+    "exit": CallbackGroup.EXIT,
+    "invoke": CallbackGroup.INVOKE,
+}
 
 
 class State:
@@ -288,6 +253,38 @@ class State:
     class Parallel(metaclass=NestedStateFactory, parallel=True):
         "Uses the class namespace to build a :ref:`State` instance of a parallel state"
 
+    __slots__ = (
+        "__dict__",
+        "name",
+        "value",
+        "_parallel",
+        "states",
+        "history",
+        "is_atomic",
+        "_initial",
+        "_final",
+        "is_active",
+        "_id",
+        "_parent",
+        "_sealed",
+        "_is_root",
+        "_is_declared_initial",
+        "_blueprint",
+        "_blueprint_path",
+        "_token",
+        "transitions",
+        "_specs",
+        "document_order",
+        "_hash",
+        "enter",
+        "exit",
+        "invoke",
+    )
+
+    enter: SpecListGrouper
+    exit: SpecListGrouper
+    invoke: SpecListGrouper
+
     def __init__(
         self,
         name: str = "",
@@ -321,23 +318,32 @@ class State:
         self._token: int = _next_state_token()
         self.transitions = TransitionList()
         self._specs = CallbackSpecList()
-        self.enter = self._specs.grouper(CallbackGroup.ENTER).add(
-            enter, priority=CallbackPriority.INLINE
-        )
-        self.exit = self._specs.grouper(CallbackGroup.EXIT).add(
-            exit, priority=CallbackPriority.INLINE
-        )
-        self.invoke = self._specs.grouper(CallbackGroup.INVOKE).add(
-            normalize_invoke_callbacks(invoke) if invoke is not None else None,
-            priority=CallbackPriority.INLINE,
-        )
+        if enter is not None:
+            self._specs.add(enter, group=CallbackGroup.ENTER, priority=CallbackPriority.INLINE)
+        if exit is not None:
+            self._specs.add(exit, group=CallbackGroup.EXIT, priority=CallbackPriority.INLINE)
+        if invoke is not None:
+            self._specs.add(
+                normalize_invoke_callbacks(invoke),
+                group=CallbackGroup.INVOKE,
+                priority=CallbackPriority.INLINE,
+            )
         if donedata is not None:
             if not final:
                 raise InvalidDefinition(_("'donedata' can only be specified on final states."))
-            self.enter.add(donedata, priority=CallbackPriority.INLINE)
+            self._specs.add(donedata, group=CallbackGroup.ENTER, priority=CallbackPriority.INLINE)
         self.document_order = 0
         self._hash = id(self)
-        self._init_states()
+        if self.states or self.history:
+            self._init_states()
+
+    def __getattr__(self, name: str) -> Any:
+        group = _STATE_GROUPERS.get(name)
+        if group is not None:
+            grouper = self._specs.grouper(group)
+            setattr(self, name, grouper)
+            return grouper
+        raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
 
     def _init_states(self):
         for state in self.states:
@@ -363,14 +369,68 @@ class State:
         return self._hash
 
     def _setup(self):
-        self.enter.add("on_enter_state", priority=CallbackPriority.GENERIC, is_convention=True)
-        self.enter.add(f"on_enter_{self.id}", priority=CallbackPriority.NAMING, is_convention=True)
-        self.exit.add("on_exit_state", priority=CallbackPriority.GENERIC, is_convention=True)
-        self.exit.add(f"on_exit_{self.id}", priority=CallbackPriority.NAMING, is_convention=True)
-        self.invoke.add("on_invoke_state", priority=CallbackPriority.GENERIC, is_convention=True)
-        self.invoke.add(
-            f"on_invoke_{self.id}", priority=CallbackPriority.NAMING, is_convention=True
-        )
+        specs = self._specs
+        sid = self._id
+        enter_name = f"on_enter_{sid}"
+        exit_name = f"on_exit_{sid}"
+        invoke_name = f"on_invoke_{sid}"
+        if not specs.items and sid != "state":
+            specs._add_conventions_unchecked(
+                (
+                    CallbackSpec(
+                        "on_enter_state",
+                        CallbackGroup.ENTER,
+                        is_convention=True,
+                        priority=CallbackPriority.GENERIC,
+                    ),
+                    CallbackSpec(
+                        enter_name,
+                        CallbackGroup.ENTER,
+                        is_convention=True,
+                        priority=CallbackPriority.NAMING,
+                    ),
+                    CallbackSpec(
+                        "on_exit_state",
+                        CallbackGroup.EXIT,
+                        is_convention=True,
+                        priority=CallbackPriority.GENERIC,
+                    ),
+                    CallbackSpec(
+                        exit_name,
+                        CallbackGroup.EXIT,
+                        is_convention=True,
+                        priority=CallbackPriority.NAMING,
+                    ),
+                    CallbackSpec(
+                        "on_invoke_state",
+                        CallbackGroup.INVOKE,
+                        is_convention=True,
+                        priority=CallbackPriority.GENERIC,
+                    ),
+                    CallbackSpec(
+                        invoke_name,
+                        CallbackGroup.INVOKE,
+                        is_convention=True,
+                        priority=CallbackPriority.NAMING,
+                    ),
+                ),
+                (
+                    "on_enter_state",
+                    enter_name,
+                    "on_exit_state",
+                    exit_name,
+                    "on_invoke_state",
+                    invoke_name,
+                ),
+            )
+            return
+        add = specs._add_convention
+        add("on_enter_state", CallbackGroup.ENTER, CallbackPriority.GENERIC)
+        add(enter_name, CallbackGroup.ENTER, CallbackPriority.NAMING)
+        add("on_exit_state", CallbackGroup.EXIT, CallbackPriority.GENERIC)
+        add(exit_name, CallbackGroup.EXIT, CallbackPriority.NAMING)
+        add("on_invoke_state", CallbackGroup.INVOKE, CallbackPriority.GENERIC)
+        add(invoke_name, CallbackGroup.INVOKE, CallbackPriority.NAMING)
 
     def __repr__(self):
         return (
@@ -421,9 +481,7 @@ class State:
     def is_compound(self):
         return bool(self.states) and not self.parallel
 
-    @property
-    def is_history(self):
-        return isinstance(self, HistoryState)
+    is_history: bool = False
 
     @property
     def parent(self) -> "State | None":
@@ -458,6 +516,85 @@ class State:
         return False
 
 
+class _NestedStateShell(State):
+    """Sealed declaration proxy for a ``State.Compound`` / ``State.Parallel`` body.
+
+    Child stubs are materialized lazily on attribute access (e.g. ``process.h``,
+    ``shire.bag_end``) or when ``states`` / ``history`` are inspected directly,
+    avoiding eager O(depth * N) ``State`` allocations during nested class bodies.
+    """
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        bp: "StateBlueprint",
+        *,
+        parent: "State | None" = None,
+        token: "int | None" = None,
+    ) -> None:
+        self.name = bp.name
+        self.value = bp.value
+        self._parallel = bp.parallel
+        self.is_atomic = not bool(bp.states)
+        self._initial = bp.initial
+        self._final = bp.final
+        self.is_active = False
+        self._id = ""
+        self._parent = parent
+        self._sealed = True
+        self._is_root = False
+        self._is_declared_initial = bp.initial
+        self._blueprint: "StateBlueprint | None" = bp
+        self._blueprint_path = None
+        self._token = (
+            token if token is not None else (bp.token if bp.token is not None else id(self))
+        )
+        self.transitions = TransitionList()
+        self._specs = CallbackSpecList()
+        self._specs._sealed = True
+        self._specs._owner = self
+        self.document_order = 0
+        self._hash = id(self)
+        if parent is not None:
+            self._set_id(bp.id)
+
+    def _get_child_stub(self, child_bp: "StateBlueprint") -> "State":
+        existing = self.__dict__.get(child_bp.id)
+        if existing is not None:
+            return cast(State, existing)
+        stub = _NestedStateShell(child_bp, parent=self)
+        self.__dict__[child_bp.id] = stub
+        return stub
+
+    def _get_history_stub(self, hist_bp: "HistoryBlueprint") -> "HistoryState":
+        existing = self.__dict__.get(hist_bp.id)
+        if existing is not None:
+            return cast(HistoryState, existing)
+        stub = _build_history_stub(hist_bp, parent=self)
+        self.__dict__[hist_bp.id] = stub
+        return stub
+
+    def __getattr__(self, name: str) -> Any:
+        bp = self._blueprint
+        assert bp is not None
+        if name == "states":
+            result = [self._get_child_stub(child_bp) for child_bp in bp.states]
+            self.states = result
+            return result
+        if name == "history":
+            h_result = [self._get_history_stub(hist_bp) for hist_bp in bp.history]
+            self.history = h_result
+            return h_result
+        for child_bp in bp.states:
+            if child_bp.id == name:
+                return self._get_child_stub(child_bp)
+        for hist_bp in bp.history:
+            if hist_bp.id == name:
+                return self._get_history_stub(hist_bp)
+        return super().__getattr__(name)
+
+
 class InstanceState(State):
     """Per-instance proxy for a State, delegating attribute access to the underlying State.
 
@@ -465,6 +602,8 @@ class InstanceState(State):
     transitions, etc.) and explicit property overrides for attributes that access private
     fields or have custom logic (id, initial, final, parallel, is_active).
     """
+
+    __slots__ = ("_state", "_machine", "_instance_states")
 
     def __init__(
         self,
@@ -482,7 +621,7 @@ class InstanceState(State):
         value = getattr(self._state, name)
         if isinstance(value, State):
             value = self._instance_states.get(value.value, value)
-        self.__dict__[name] = value
+        setattr(self, name, value)
         return value
 
     def __eq__(self, other):
@@ -509,6 +648,10 @@ class InstanceState(State):
     @property
     def parallel(self):
         return self._state._parallel
+
+    @property
+    def is_history(self) -> bool:  # type: ignore[override]
+        return self._state.is_history
 
     @property
     def is_active(self):
@@ -541,6 +684,10 @@ class HistoryType(str, Enum):
 
 
 class HistoryState(State):
+    __slots__ = ("type",)
+
+    is_history: bool = True
+
     def __init__(
         self, name: str = "", value: Any = None, type: "str | HistoryType" = HistoryType.SHALLOW
     ):

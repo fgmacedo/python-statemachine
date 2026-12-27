@@ -70,14 +70,27 @@ class CallbackSpec:
     before any real call is performed.
     """
 
-    names_not_found: "set[str] | None" = None
-    """List of names that were not found on the model or statemachine"""
+    __slots__ = (
+        "func",
+        "group",
+        "is_convention",
+        "is_event",
+        "cond",
+        "expected_value",
+        "priority",
+        "reference",
+        "attr_name",
+        "is_bounded",
+        "may_contain_boolean_expression",
+        "bind_to_machine",
+        "names_not_found",
+    )
 
     def __init__(
         self,
         func,
         group: CallbackGroup,
-        is_convention=False,
+        is_convention: bool = False,
         is_event: bool = False,
         cond=None,
         priority: CallbackPriority = CallbackPriority.NAMING,
@@ -90,32 +103,27 @@ class CallbackSpec:
         self.cond = cond
         self.expected_value = expected_value
         self.priority = priority
+        self.names_not_found: "set[str] | None" = None
+        self.bind_to_machine: bool = False
 
-        if isinstance(func, property):
+        if type(func) is str or not (callable(func) or isinstance(func, property)):
+            self.reference = SpecReference.NAME
+            self.attr_name: str = func
+            self.may_contain_boolean_expression = not is_convention and group == CallbackGroup.COND
+        elif isinstance(func, property):
             self.reference = SpecReference.PROPERTY
-            self.attr_name: str = func and func.fget and func.fget.__name__ or ""
-        elif callable(func):
+            self.attr_name = func and func.fget and func.fget.__name__ or ""
+            self.may_contain_boolean_expression = False
+        else:
             self.reference = SpecReference.CALLABLE
             is_partial = isinstance(func, partial)
             self.is_bounded = is_partial or hasattr(func, "__self__")
             name = func.func.__name__ if is_partial else func.__name__
-            self.attr_name = name if not self.is_event or self.is_bounded else f"_{name}_"
+            self.attr_name = name if not is_event or self.is_bounded else f"_{name}_"
             if not self.is_bounded:
                 func.attr_name = self.attr_name  # type: ignore[union-attr]
                 func.is_event = is_event  # type: ignore[union-attr]
-        else:
-            self.reference = SpecReference.NAME
-            self.attr_name = func
-
-        self.may_contain_boolean_expression = (
-            not self.is_convention
-            and self.group == CallbackGroup.COND
-            and self.reference == SpecReference.NAME
-        )
-
-        self.bind_to_machine: bool = False
-        """Whether an unbounded callable declared in a statechart or nested body should bind
-        directly to the statechart instance if its class attribute was shadowed or stored apart."""
+            self.may_contain_boolean_expression = False
 
     def __repr__(self):
         return f"{type(self).__name__}({self.func!r}, is_convention={self.is_convention!r})"
@@ -134,6 +142,8 @@ class CallbackSpec:
 
 
 class SpecListGrouper:
+    __slots__ = ("list", "group", "key")
+
     def __init__(self, list: "CallbackSpecList", group: CallbackGroup) -> None:
         self.list = list
         self.group = group
@@ -182,9 +192,11 @@ class SpecListGrouper:
 class CallbackSpecList:
     """List of {ref}`CallbackSpec` instances"""
 
+    __slots__ = ("items", "conventional_specs", "_groupers", "factory", "_sealed", "_owner")
+
     def __init__(self, factory=CallbackSpec):
         self.items: list[CallbackSpec] = []
-        self.conventional_specs = set()
+        self.conventional_specs: set[str] = set()
         self._groupers: dict[CallbackGroup, SpecListGrouper] = {}
         self.factory = factory
         self._sealed: bool = False
@@ -245,6 +257,38 @@ class CallbackSpecList:
         if spec.is_convention:
             self.conventional_specs.add(spec.func)
         return spec
+
+    def _add_convention(
+        self,
+        func: str,
+        group: CallbackGroup,
+        priority: CallbackPriority,
+        cond: Any = None,
+    ) -> None:
+        """Fast path for adding a single convention callback spec (always a string name)."""
+        items = self.items
+        if items:
+            for item in items:
+                if item.func == func and item.group == group:
+                    return
+        spec = CallbackSpec(
+            func,
+            group,
+            is_convention=True,
+            cond=cond,
+            priority=priority,
+        )
+        items.append(spec)
+        self.conventional_specs.add(func)
+
+    def _add_conventions_unchecked(
+        self,
+        specs: tuple[CallbackSpec, ...],
+        names: tuple[str, ...],
+    ) -> None:
+        """Append pre-validated distinct convention specs when ``self.items`` is empty."""
+        self.items.extend(specs)
+        self.conventional_specs.update(names)
 
     def add(self, callbacks, group: CallbackGroup, **kwargs):
         if callbacks is None:

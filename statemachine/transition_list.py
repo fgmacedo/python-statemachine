@@ -13,6 +13,8 @@ if TYPE_CHECKING:
 class TransitionList(AddCallbacksMixin):
     """A list-like container of :ref:`transitions` with callback functions."""
 
+    __slots__ = ("transitions",)
+
     def __init__(self, transitions: "Iterable[Transition] | None" = None):
         """
         Args:
@@ -38,6 +40,10 @@ class TransitionList(AddCallbacksMixin):
                 transitions of this :ref:`TransitionList` with `other`.
 
         """
+        if isinstance(other, TransitionList):
+            tl = TransitionList()
+            tl.transitions = [*self.transitions, *other.transitions]
+            return tl
         return TransitionList(self.transitions).add_transitions(other)
 
     def add_transitions(self, transition: "Transition | TransitionList | Iterable"):

@@ -712,3 +712,123 @@ class TestNamespaceAndCallbacks:
 
     def test_names_in_boolean_expr_handles_syntax_error(self):
         assert names_in_boolean_expr("invalid +") == set()
+
+    def test_lazy_nested_shell_access_and_caching(self):
+        class box(State.Compound):
+            a = State(initial=True)
+            b = State(final=True)
+            h = HistoryState()
+            step = a.to(b)
+
+        # Accessing a child/history stub first, then .states/.history reuses cached stubs
+        a_stub = box.a
+        h_stub = box.h
+        assert box.states[0] is a_stub
+        assert box.history[0] is h_stub
+        # Accessing an unknown attribute raises AttributeError (also traverses history loop)
+        with pytest.raises(AttributeError):
+            _ = box.does_not_exist
+        with pytest.raises(AttributeError):
+            _ = a_stub.does_not_exist
+
+    def test_from_sealed_state_does_not_mutate_sealed_source(self):
+        class Base(StateChart):
+            s1 = State(initial=True)
+            s2 = State(final=True)
+            go = s1.to(s2)
+
+        class Sub(Base):
+            s3 = State(final=True)
+            alt = s3.from_(Base.s1)
+
+        assert len(Base.s1.transitions) == 1
+        assert len(Sub.s1.transitions) == 2
+
+    def test_compound_inline_invoke_and_event_spec_merge(self):
+        from statemachine.invoke import normalize_invoke_callbacks
+
+        assert normalize_invoke_callbacks(None) is None
+
+        invoked: list[str] = []
+
+        class WithInvokeAndMergedEvent(StateChart):
+            class active(State.Compound, initial=True, invoke=lambda: invoked.append("ran")):
+                a = State(initial=True)
+                b = State()
+                go = Event(a.to(b), id="go", name="Go Now")
+
+            done = State(final=True)
+            finish = Event(active.to(done), id="go", delay=0)
+
+        sm = WithInvokeAndMergedEvent()
+        assert invoked == ["ran"]
+        assert WithInvokeAndMergedEvent._events["go"].name == "Go Now"
+        assert sm.active.is_active
+
+    def test_initial_transition_blueprint_with_event_rejected_by_compiler(self):
+        bp = StateChartBlueprint(
+            name="BadInitial",
+            root=StateBlueprint(
+                id="__root__",
+                states=(StateBlueprint(id="s1", initial=True),),
+                transitions=(
+                    TransitionBlueprint(
+                        source=StatePathRef(("s1",)),
+                        targets=(StatePathRef(("s1",)),),
+                        events=("go",),
+                        initial=True,
+                    ),
+                ),
+            ),
+        )
+        with pytest.raises(InvalidDefinition, match="Initial transitions"):
+            compile_blueprint(bp)
+
+    def test_io_dict_multi_target_unknown_and_space_separated_event_key(self):
+        from statemachine.io import create_machine_class_from_definition
+
+        with pytest.raises(InvalidDefinition, match="Unknown target state 'missing'"):
+            create_machine_class_from_definition(
+                "BadMultiTarget",
+                {
+                    "a": {"initial": True, "on": {"go": [{"target": "b missing"}]}},
+                    "b": {"final": True},
+                },
+            )
+
+        cls = create_machine_class_from_definition(
+            "SpaceKeyEvent",
+            {
+                "a": {"initial": True, "on": {"go run": [{"target": "b"}]}},
+                "b": {"final": True},
+            },
+        )
+        assert {"go", "run"} <= set(cls._events)
+
+    def test_direct_low_level_add_apis(self):
+        from statemachine.callbacks import CallbackGroup
+        from statemachine.callbacks import CallbackSpecList
+        from statemachine.events import Events
+        from statemachine.transition import Transition
+        from statemachine.transition_list import TransitionList
+
+        specs = CallbackSpecList()
+        assert specs.add(None, group=CallbackGroup.ON) is specs
+        specs.add("on_custom", group=CallbackGroup.ON, is_convention=True)
+        specs.add("on_custom", group=CallbackGroup.ON, is_convention=True)
+        assert "on_custom" in specs.conventional_specs
+
+        ev = Events()
+        assert ev.add(None) is ev
+
+        s1 = State(initial=True, exit="on_leave")
+        assert len(s1._specs.items) == 1
+        s2 = State()
+        t1 = Transition(s1, s2)
+        t2 = Transition(s2, s1)
+        tl1 = TransitionList([t1])
+        tl2 = TransitionList([t2])
+        combined = tl1 | [t2]
+        assert len(combined) == 2
+        tl1.add_transitions(tl2)
+        assert len(tl1) == 2

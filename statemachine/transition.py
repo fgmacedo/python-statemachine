@@ -1,14 +1,26 @@
 from typing import TYPE_CHECKING
+from typing import Any
 
 from .callbacks import CallbackGroup
 from .callbacks import CallbackPriority
+from .callbacks import CallbackSpec
 from .callbacks import CallbackSpecList
+from .callbacks import SpecListGrouper
 from .events import Events
 from .exceptions import InvalidDefinition
 from .i18n import _
 
 if TYPE_CHECKING:
     from .statemachine import State
+
+
+_TRANSITION_GROUPERS: dict[str, CallbackGroup] = {
+    "validators": CallbackGroup.VALIDATOR,
+    "before": CallbackGroup.BEFORE,
+    "on": CallbackGroup.ON,
+    "after": CallbackGroup.AFTER,
+    "cond": CallbackGroup.COND,
+}
 
 
 class Transition:
@@ -40,6 +52,27 @@ class Transition:
         after (Optional[Union[str, Callable, List[Callable]]]): The callbacks to be invoked
             after the transition is executed.
     """
+
+    __slots__ = (
+        "source",
+        "_targets",
+        "internal",
+        "initial",
+        "is_self",
+        "_events",
+        "_specs",
+        "validators",
+        "before",
+        "on",
+        "after",
+        "cond",
+    )
+
+    validators: SpecListGrouper
+    before: SpecListGrouper
+    on: SpecListGrouper
+    after: SpecListGrouper
+    cond: SpecListGrouper
 
     def __init__(
         self,
@@ -78,26 +111,54 @@ class Transition:
                 ).format(source=source, target=first_target)
             )
 
-        if initial and any([cond, unless, event]):
+        if initial and (cond or unless or event):
             raise InvalidDefinition("Initial transitions should not have conditions or events.")
 
-        self._events = Events().add(event)
+        self._events = Events() if event is None else Events().add(event)
         self._specs = CallbackSpecList()
-        self.validators = self._specs.grouper(CallbackGroup.VALIDATOR).add(
-            validators, priority=CallbackPriority.INLINE
-        )
-        self.before = self._specs.grouper(CallbackGroup.BEFORE).add(
-            before, priority=CallbackPriority.INLINE
-        )
-        self.on = self._specs.grouper(CallbackGroup.ON).add(on, priority=CallbackPriority.INLINE)
-        self.after = self._specs.grouper(CallbackGroup.AFTER).add(
-            after, priority=CallbackPriority.INLINE
-        )
-        self.cond = (
-            self._specs.grouper(CallbackGroup.COND)
-            .add(cond, priority=CallbackPriority.INLINE, expected_value=True)
-            .add(unless, priority=CallbackPriority.INLINE, expected_value=False)
-        )
+        if (
+            validators is not None
+            or before is not None
+            or on is not None
+            or after is not None
+            or cond is not None
+            or unless is not None
+        ):
+            self._add_inline_callbacks(validators, before, on, after, cond, unless)
+
+    def _add_inline_callbacks(self, validators, before, on, after, cond, unless) -> None:
+        if validators is not None:
+            self._specs.add(
+                validators, group=CallbackGroup.VALIDATOR, priority=CallbackPriority.INLINE
+            )
+        if before is not None:
+            self._specs.add(before, group=CallbackGroup.BEFORE, priority=CallbackPriority.INLINE)
+        if on is not None:
+            self._specs.add(on, group=CallbackGroup.ON, priority=CallbackPriority.INLINE)
+        if after is not None:
+            self._specs.add(after, group=CallbackGroup.AFTER, priority=CallbackPriority.INLINE)
+        if cond is not None:
+            self._specs.add(
+                cond,
+                group=CallbackGroup.COND,
+                priority=CallbackPriority.INLINE,
+                expected_value=True,
+            )
+        if unless is not None:
+            self._specs.add(
+                unless,
+                group=CallbackGroup.COND,
+                priority=CallbackPriority.INLINE,
+                expected_value=False,
+            )
+
+    def __getattr__(self, name: str) -> Any:
+        group = _TRANSITION_GROUPERS.get(name)
+        if group is not None:
+            grouper = self._specs.grouper(group)
+            setattr(self, name, grouper)
+            return grouper
+        raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
 
     @property
     def target(self) -> "State | None":
@@ -125,39 +186,78 @@ class Transition:
         return f"transition {self.event!s} from {self.source!s} to {self.target!s}"
 
     def _setup(self):
-        before = self.before.add
-        on = self.on.add
-        after = self.after.add
-
-        before("before_transition", priority=CallbackPriority.GENERIC, is_convention=True)
-        on("on_transition", priority=CallbackPriority.GENERIC, is_convention=True)
-
-        for event in self._events:
+        specs = self._specs
+        events = self._events._items
+        if not specs.items and len(events) == 1 and events[0] != "transition":
+            event = events[0]
             same_event_cond = event.is_same_event
-            before(
-                f"before_{event}",
-                priority=CallbackPriority.NAMING,
-                is_convention=True,
-                cond=same_event_cond,
+            before_ev = f"before_{event}"
+            on_ev = f"on_{event}"
+            after_ev = f"after_{event}"
+            specs._add_conventions_unchecked(
+                (
+                    CallbackSpec(
+                        "before_transition",
+                        CallbackGroup.BEFORE,
+                        is_convention=True,
+                        priority=CallbackPriority.GENERIC,
+                    ),
+                    CallbackSpec(
+                        "on_transition",
+                        CallbackGroup.ON,
+                        is_convention=True,
+                        priority=CallbackPriority.GENERIC,
+                    ),
+                    CallbackSpec(
+                        before_ev,
+                        CallbackGroup.BEFORE,
+                        is_convention=True,
+                        cond=same_event_cond,
+                        priority=CallbackPriority.NAMING,
+                    ),
+                    CallbackSpec(
+                        on_ev,
+                        CallbackGroup.ON,
+                        is_convention=True,
+                        cond=same_event_cond,
+                        priority=CallbackPriority.NAMING,
+                    ),
+                    CallbackSpec(
+                        after_ev,
+                        CallbackGroup.AFTER,
+                        is_convention=True,
+                        cond=same_event_cond,
+                        priority=CallbackPriority.NAMING,
+                    ),
+                    CallbackSpec(
+                        "after_transition",
+                        CallbackGroup.AFTER,
+                        is_convention=True,
+                        priority=CallbackPriority.AFTER,
+                    ),
+                ),
+                (
+                    "before_transition",
+                    "on_transition",
+                    before_ev,
+                    on_ev,
+                    after_ev,
+                    "after_transition",
+                ),
             )
-            on(
-                f"on_{event}",
-                priority=CallbackPriority.NAMING,
-                is_convention=True,
-                cond=same_event_cond,
-            )
-            after(
-                f"after_{event}",
-                priority=CallbackPriority.NAMING,
-                is_convention=True,
-                cond=same_event_cond,
-            )
+            return
 
-        after(
-            "after_transition",
-            priority=CallbackPriority.AFTER,
-            is_convention=True,
-        )
+        add = specs._add_convention
+        add("before_transition", CallbackGroup.BEFORE, CallbackPriority.GENERIC)
+        add("on_transition", CallbackGroup.ON, CallbackPriority.GENERIC)
+
+        for event in events:
+            same_event_cond = event.is_same_event
+            add(f"before_{event}", CallbackGroup.BEFORE, CallbackPriority.NAMING, same_event_cond)
+            add(f"on_{event}", CallbackGroup.ON, CallbackPriority.NAMING, same_event_cond)
+            add(f"after_{event}", CallbackGroup.AFTER, CallbackPriority.NAMING, same_event_cond)
+
+        add("after_transition", CallbackGroup.AFTER, CallbackPriority.AFTER)
 
     def match(self, event: str):
         return self._events.match(event)

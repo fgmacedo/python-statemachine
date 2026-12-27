@@ -4,6 +4,8 @@ from typing import Any
 from typing import cast
 from uuid import uuid4
 
+from ._body_scope import EventCallbackAttachment
+from ._body_scope import current_body_scope
 from .callbacks import CallbackGroup
 from .event_data import TriggerData
 from .exceptions import InvalidDefinition
@@ -18,10 +20,7 @@ if TYPE_CHECKING:
 
 
 _event_token_gen = count(1)
-
-
-def _next_event_token() -> int:
-    return next(_event_token_gen)
+_next_event_token = _event_token_gen.__next__
 
 
 def _expand_event_id(key: str) -> list[str]:
@@ -162,9 +161,6 @@ class Event(AddCallbacksMixin, str):
 
     def _add_callback(self, callback, grouper: CallbackGroup, is_event=False, **kwargs):
         if self._transitions is None:
-            from .blueprint import EventCallbackAttachment
-            from .blueprint import current_body_scope
-
             scope = current_body_scope()
             if scope is not None and self._has_real_id:
                 scope.record_event_callback(
