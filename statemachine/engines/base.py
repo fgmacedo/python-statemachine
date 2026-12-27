@@ -232,6 +232,21 @@ class BaseEngine:
 
         return handler
 
+    def _on_error_initial_handler(
+        self,
+        on_error: "Callable[[Exception], None] | None",
+        is_error_execution: bool,
+    ) -> "Callable[[Exception], None] | None":
+        if on_error is None or not is_error_execution:
+            return on_error
+
+        def ignore_error(error: Exception) -> None:
+            if isinstance(error, InvalidDefinition):
+                raise error
+            logger.warning("Error while processing error.execution, ignoring: %s", error)
+
+        return ignore_error
+
     def _handle_error(self, error: Exception, trigger_data: TriggerData):
         """Handle an execution error: send ``error.execution`` or re-raise.
 
@@ -632,13 +647,11 @@ class BaseEngine:
         # must propagate to microstep() where _send_error_execution's guard
         # prevents infinite loops (per SCXML spec: errors during error event
         # processing are ignored).
-        on_error_transition = on_error
-        if (
-            on_error is not None
-            and trigger_data.event
-            and str(trigger_data.event) == _ERROR_EXECUTION
-        ):
-            on_error_transition = None
+        is_error_execution = bool(
+            trigger_data.event and str(trigger_data.event) == _ERROR_EXECUTION
+        )
+        on_error_transition = None if is_error_execution else on_error
+        on_error_initial = self._on_error_initial_handler(on_error, is_error_execution)
 
         result = self._execute_transition_content(
             enabled_transitions,
@@ -682,8 +695,14 @@ class BaseEngine:
             )
 
             initial_transition = initial_transitions.get(target)
-            if initial_transition is not None:
-                result += self.sm._callbacks.call(initial_transition.on.key, *args, **kwargs)
+            if initial_transition is not None and initial_transition.on.key in self.sm._callbacks:
+                init_args, init_kwargs = self._get_args_kwargs(initial_transition, trigger_data)
+                self.sm._callbacks.call(
+                    initial_transition.on.key,
+                    *init_args,
+                    on_error=on_error_initial,
+                    **init_kwargs,
+                )
 
             if default_history_content:
                 self._execute_default_history_content(

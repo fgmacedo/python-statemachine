@@ -35,6 +35,7 @@ class MermaidRenderer:
         self._active_ids: list[str] = []
         self._rendered_transitions: set[tuple] = set()
         self._compound_ids: set[str] = set()
+        self._initial_transitions: dict[str, DiagramTransition] = {}
         self._initial_child_map: dict[str, str] = {}
         self._parallel_descendant_ids: set[str] = set()
         self._all_descendants_map: dict[str, set[str]] = {}
@@ -44,6 +45,7 @@ class MermaidRenderer:
         self._active_ids = []
         self._rendered_transitions = set()
         self._compound_ids = graph.compound_state_ids
+        self._initial_transitions = {t.source: t for t in graph.transitions if t.is_initial}
         self._initial_child_map = self._build_initial_child_map(graph.states)
         self._parallel_descendant_ids = self._collect_parallel_descendants(graph.states)
         self._all_descendants_map = self._build_all_descendants_map(graph.states)
@@ -67,13 +69,17 @@ class MermaidRenderer:
         return "\n".join(lines) + "\n"
 
     def _build_initial_child_map(self, states: list[DiagramState]) -> dict[str, str]:
-        """Build a map from compound state ID to its initial child ID (recursive)."""
+        """Build a map from compound state ID to its initial target ID (recursive)."""
         result: dict[str, str] = {}
         for state in states:
             if state.children:
-                initial = next((c for c in state.children if c.is_initial), None)
-                if initial:
-                    result[state.id] = initial.id
+                initial_t = self._initial_transitions.get(state.id)
+                if initial_t and initial_t.targets:
+                    result[state.id] = initial_t.targets[0]
+                else:
+                    initial = next((c for c in state.children if c.is_initial), None)
+                    if initial:
+                        result[state.id] = initial.id
                 result.update(self._build_initial_child_map(state.children))
         return result
 
@@ -118,12 +124,12 @@ class MermaidRenderer:
         this is where Mermaid's rendering bug (mermaid-js/mermaid#4052) occurs.
         Compound states outside parallel regions are left unchanged.
         """
-        if (
+        while (
             state_id in self._compound_ids
             and state_id in self._parallel_descendant_ids
             and state_id in self._initial_child_map
         ):
-            return self._initial_child_map[state_id]
+            state_id = self._initial_child_map[state_id]
         return state_id
 
     def _render_states(
@@ -203,11 +209,8 @@ class MermaidRenderer:
             else:
                 lines.append(f"{pad}state {state.id} {{")
 
-            initial_child = next((c for c in state.children if c.is_initial), None)
-            if initial_child:
-                lines.append(f"{pad}    [*] --> {initial_child.id}")
-
             self._render_states(state.children, transitions, lines, indent + 1)
+            self._render_compound_initial(state, lines, pad)
 
             # Render transitions scoped to this compound
             child_ids = self._collect_all_descendant_ids(state.children)
@@ -222,6 +225,17 @@ class MermaidRenderer:
 
         if state.is_active:
             self._active_ids.append(state.id)
+
+    def _render_compound_initial(self, state: DiagramState, lines: list[str], pad: str) -> None:
+        initial_t = self._initial_transitions.get(state.id)
+        if initial_t and initial_t.targets:
+            action_label = f" : / {', '.join(initial_t.actions)}" if initial_t.actions else ""
+            for target_id in initial_t.targets:
+                lines.append(f"{pad}    [*] --> {target_id}{action_label}")
+            return
+        initial_child = next((c for c in state.children if c.is_initial), None)
+        if initial_child:
+            lines.append(f"{pad}    [*] --> {initial_child.id}")
 
     def _collect_all_descendant_ids(self, states: list[DiagramState]) -> set[str]:
         """Collect all state IDs in a subtree (direct children only for scope)."""

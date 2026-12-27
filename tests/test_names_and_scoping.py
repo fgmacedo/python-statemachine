@@ -1237,6 +1237,7 @@ class TestProtectedApiAttrsCompleteness:
             "atomic_configuration_update",
             "catch_errors_as_events",
             "enable_self_transition_entries",
+            "validate_callback_name_conflicts",
             "validate_disconnected_states",
             "validate_final_reachability",
             "validate_trap_states",
@@ -1246,9 +1247,12 @@ class TestProtectedApiAttrsCompleteness:
     _KNOWN_INTERNAL_ATTRS: frozenset[str] = frozenset(
         {
             "_add_listener",
+            "_attach_listeners",
             "_bind_event",
             "_build_configuration",
             "_callbacks",
+            "_check_instance_callback_names",
+            "_check_listener_names",
             "_config",
             "_engine",
             "_get_engine",

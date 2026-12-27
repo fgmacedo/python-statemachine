@@ -45,11 +45,13 @@ class DotRenderer:
         self.config = config or DotRendererConfig()
         self._compound_ids: set[str] = set()
         self._compound_bidir_ids: set[str] = set()
+        self._initial_transitions: dict[str, DiagramTransition] = {}
 
     def render(self, graph: DiagramGraph) -> pydot.Dot:
         """Render a DiagramGraph to a pydot.Dot object."""
         self._compound_ids = graph.compound_state_ids
         self._compound_bidir_ids = graph.bidirectional_compound_ids
+        self._initial_transitions = {t.source: t for t in graph.transitions if t.is_initial}
         dot = self._create_graph(graph.name)
         self._render_states(graph.states, graph.transitions, dot)
         return dot
@@ -120,10 +122,9 @@ class DotRenderer:
         transitions: list[DiagramTransition],
         parent_graph: "pydot.Dot | pydot.Subgraph",
         extra_nodes: list[pydot.Node] | None = None,
+        owner_state_id: "str | None" = None,
     ) -> None:
         """Render states and transitions into the parent graph."""
-        initial_state = next((s for s in states if s.is_initial), None)
-
         # The atomic subgraph groups all non-compound states and the inner
         # initial dot (when inside a compound cluster) so Graphviz places them
         # in the same rank region, keeping the initial arrow short.
@@ -136,11 +137,23 @@ class DotRenderer:
         )
         has_atomic = False
 
-        if initial_state:
+        initial_t = self._initial_transitions.get(owner_state_id) if owner_state_id else None
+        if initial_t is not None and initial_t.targets:
             has_atomic = (
-                self._render_initial_arrow(initial_state, parent_graph, atomic_subgraph)
+                self._render_initial_targets(
+                    initial_t.targets, initial_t.actions, states, parent_graph, atomic_subgraph
+                )
                 or has_atomic
             )
+        else:
+            initial_state = next((s for s in states if s.is_initial), None)
+            if initial_state:
+                has_atomic = (
+                    self._render_initial_targets(
+                        [initial_state.id], [], states, parent_graph, atomic_subgraph
+                    )
+                    or has_atomic
+                )
 
         for state in states:
             if state.type in (StateType.HISTORY_SHALLOW, StateType.HISTORY_DEEP):
@@ -150,7 +163,11 @@ class DotRenderer:
                 subgraph = self._create_compound_subgraph(state)
                 anchor_nodes = self._create_compound_anchor_nodes(state)
                 self._render_states(
-                    state.children, transitions, subgraph, extra_nodes=anchor_nodes
+                    state.children,
+                    transitions,
+                    subgraph,
+                    extra_nodes=anchor_nodes,
+                    owner_state_id=state.id,
                 )
                 parent_graph.add_subgraph(subgraph)
                 # Add transitions originating from this compound state
@@ -193,13 +210,15 @@ class DotRenderer:
             target.add_node(node)
         return has_atomic or (target is atomic_subgraph)
 
-    def _render_initial_arrow(
+    def _render_initial_targets(
         self,
-        initial_state: DiagramState,
+        targets: list[str],
+        actions: list[str],
+        direct_children: list[DiagramState],
         parent_graph: "pydot.Dot | pydot.Subgraph",
         atomic_subgraph: pydot.Subgraph,
     ) -> bool:
-        """Render the black-dot initial arrow pointing to ``initial_state``.
+        """Render the black-dot initial arrow(s) pointing to ``targets``.
 
         Returns True if nodes were added to ``atomic_subgraph``.
         """
@@ -207,13 +226,19 @@ class DotRenderer:
         initial_node = self._create_initial_node(initial_node_id)
         added_to_atomic = False
 
-        extra: dict[str, Any] = {}
-        if initial_state.children:
-            extra["lhead"] = f"cluster_{initial_state.id}"
+        direct_by_id = {s.id: s for s in direct_children}
+        direct_target = direct_by_id.get(targets[0])
+        in_atomic = (
+            not isinstance(parent_graph, pydot.Dot)
+            and len(targets) == 1
+            and direct_target is not None
+            and not direct_target.children
+        )
 
-        if initial_state.children or isinstance(parent_graph, pydot.Dot):
-            # Compound initial state, or top-level atomic initial state:
-            # keep the dot in a plain wrapper subgraph attached to parent.
+        if in_atomic:
+            atomic_subgraph.add_node(initial_node)
+            added_to_atomic = True
+        else:
             wrapper = pydot.Subgraph(
                 graph_name=f"{initial_node_id}_sg",
                 label="",
@@ -222,24 +247,23 @@ class DotRenderer:
             )
             wrapper.add_node(initial_node)
             parent_graph.add_subgraph(wrapper)
-        else:
-            # Inner (compound parent) with atomic initial state: add the
-            # dot directly into the atomic cluster so it shares the same
-            # rank region as the target state, avoiding a long arrow caused
-            # by the compound cluster's anchor nodes pushing step1 further.
-            atomic_subgraph.add_node(initial_node)
-            added_to_atomic = True
 
-        parent_graph.add_edge(
-            pydot.Edge(
-                initial_node_id,
-                self._state_node_id(initial_state.id),
-                label="",
-                minlen=1,
-                weight=100,
-                **extra,
+        action_text = f"/ {', '.join(actions)}" if actions else ""
+        for index, target_id in enumerate(targets):
+            extra: dict[str, Any] = {}
+            if target_id in self._compound_ids:
+                extra["lhead"] = f"cluster_{target_id}"
+            label = self._build_edge_label(action_text, "", index) if action_text else ""
+            parent_graph.add_edge(
+                pydot.Edge(
+                    initial_node_id,
+                    self._state_node_id(target_id),
+                    label=label,
+                    minlen=1,
+                    weight=100,
+                    **extra,
+                )
             )
-        )
         return added_to_atomic
 
     def _create_initial_node(self, node_id: str) -> pydot.Node:

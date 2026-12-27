@@ -18,6 +18,7 @@ from .blueprint import StatePathRef
 from .blueprint import StateRef
 from .blueprint import StateTokenRef
 from .blueprint import TransitionBlueprint
+from .callback_names import ambiguous_callback_names
 from .callbacks import CallbackGroup
 from .callbacks import CallbackSpec
 from .callbacks import CallbackSpecList
@@ -51,6 +52,7 @@ class CompiledStateChart:
     nested_methods: list[tuple[State, str, Any]]
     transition_owners: dict[int, State]
     abstract: bool
+    ambiguous_callback_names: frozenset[str] = frozenset()
 
 
 class _BlueprintCompiler:
@@ -152,6 +154,12 @@ class _BlueprintCompiler:
             visited._setup()
         self._seal_tree(self.root)
 
+        ambiguous = (
+            ambiguous_callback_names(self.root)
+            if self.blueprint.validate_callback_name_conflicts
+            else frozenset()
+        )
+
         return CompiledStateChart(
             root=self.root,
             states=top_states,
@@ -165,6 +173,7 @@ class _BlueprintCompiler:
             nested_methods=self.nested_methods,
             transition_owners=self.transition_owners,
             abstract=False,
+            ambiguous_callback_names=ambiguous,
         )
 
     def _build_state_lookup(self, top_states: States) -> "dict[str, State | None]":
@@ -407,13 +416,8 @@ class _BlueprintCompiler:
     ) -> Transition:
         if source.is_history:
             self._validate_history_transition(source, resolved_events, t_bp)
-        if t_bp.initial and (
-            event_objs is not None
-            or any(
-                cb.group in (CallbackGroup.COND, CallbackGroup.VALIDATOR) for cb in t_bp.callbacks
-            )
-        ):
-            raise InvalidDefinition("Initial transitions should not have conditions or events.")
+        if t_bp.initial:
+            self._validate_initial_transition(source, target_arg, event_objs, t_bp)
 
         transition = Transition(
             source=source,
@@ -421,14 +425,63 @@ class _BlueprintCompiler:
             internal=t_bp.internal,
             initial=t_bp.initial,
         )
-        if not owner._is_root:
-            self.transition_owners[id(transition._specs)] = owner
+        transition_owner = source if t_bp.initial else owner
+        if not transition_owner._is_root:
+            self.transition_owners[id(transition._specs)] = transition_owner
         if event_objs is not None:
             transition._events._items = list(event_objs)
         if t_bp.callbacks:
             self._apply_callbacks(transition._specs, t_bp.callbacks)
         source.transitions.transitions.append(transition)
         return transition
+
+    @staticmethod
+    def _validate_initial_transition(
+        source: State,
+        target_arg: "State | list[State] | None",
+        event_objs: "list[Event] | None",
+        t_bp: TransitionBlueprint,
+    ) -> None:
+        if event_objs is not None or any(
+            cb.group in (CallbackGroup.COND, CallbackGroup.VALIDATOR) for cb in t_bp.callbacks
+        ):
+            raise InvalidDefinition(_("Initial transitions should not have conditions or events."))
+        if any(cb.group in (CallbackGroup.BEFORE, CallbackGroup.AFTER) for cb in t_bp.callbacks):
+            raise InvalidDefinition(
+                _("Initial transitions do not support 'before' or 'after' callbacks; use 'on'.")
+            )
+        if t_bp.internal:
+            raise InvalidDefinition(_("Initial transitions cannot be marked internal."))
+        if source.parallel:
+            raise InvalidDefinition(
+                _(
+                    "Parallel state '{}' cannot have an initial transition; "
+                    "declare initial transitions on its child regions."
+                ).format(source.id)
+            )
+        if not source.is_compound:
+            raise InvalidDefinition(
+                _("Only compound states can have an initial transition, got '{}'.").format(
+                    source.id
+                )
+            )
+        targets = (
+            target_arg
+            if isinstance(target_arg, list)
+            else ([target_arg] if target_arg is not None else [])
+        )
+        if not targets:
+            raise InvalidDefinition(
+                _("Initial transition of '{}' must specify a target.").format(source.id)
+            )
+        for tgt in targets:
+            if not tgt.is_descendant(source):
+                raise InvalidDefinition(
+                    _(
+                        "Initial transition of '{}' must target a proper descendant of '{}', "
+                        "got '{}'."
+                    ).format(source.id, source.id, tgt.id)
+                )
 
     def _wire_all_transitions(
         self,
@@ -510,43 +563,52 @@ class _BlueprintCompiler:
             if state.states:
                 self._assign_order_and_initials(state, order)
 
-        self._check_declared_initials(parent)
-        initials = [s for s in parent.states if s.initial]
-        if not initials:
-            first = parent.states[0]
-            first._initial = True
-            initials = [first]
-
-        if any(t for t in parent.transitions if t.initial and len(t.targets) > 1):
+        if parent.parallel:
             return
 
-        self._add_initial_transitions(parent, initials)
-
-    @staticmethod
-    def _check_declared_initials(parent: State) -> None:
         declared = [s for s in parent.states if s._is_declared_initial]
-        if (
-            not parent.parallel
-            and len(declared) > 1
-            and not any(t.initial for t in parent.transitions)
-        ):
+        explicit = [t for t in parent.transitions if t.initial]
+
+        if len(explicit) > 1:
+            raise InvalidDefinition(
+                _("State '{0}' has more than one initial transition.").format(parent.id)
+            )
+        if explicit and declared:
+            raise InvalidDefinition(
+                _(
+                    "State '{0}' cannot have both an explicit initial transition and "
+                    "child state(s) marked initial ({1})."
+                ).format(parent.id, ", ".join(s.id for s in declared))
+            )
+        if len(declared) > 1:
             raise InvalidDefinition(
                 _(
                     "There should be one and only one initial state. "
                     "Your currently have these: {0}"
                 ).format(", ".join(s.id for s in declared))
             )
+        if explicit:
+            self._validate_explicit_initial_history(parent, explicit[0])
+            return
+
+        initial = declared[0] if declared else parent.states[0]
+        initial._initial = True
+        transition = Transition(parent, initial, initial=True)
+        if not parent._is_root:
+            self.transition_owners[id(transition._specs)] = parent
+        parent.transitions.transitions.append(transition)
 
     @staticmethod
-    def _add_initial_transitions(parent: State, initials: list[State]) -> None:
-        parent_transitions = parent.transitions.transitions
-        if not parent_transitions:
-            for initial in initials:
-                parent_transitions.append(Transition(parent, initial, initial=True))
-            return
-        for initial in initials:
-            if not any(t.initial and t.target == initial for t in parent_transitions):
-                parent_transitions.append(Transition(parent, initial, initial=True))
+    def _validate_explicit_initial_history(parent: State, transition: Transition) -> None:
+        for tgt in transition.targets:
+            if tgt.is_history and tgt._parent is parent:
+                if not tgt.transitions or any(ht.target is parent for ht in tgt.transitions):
+                    raise InvalidDefinition(
+                        _(
+                            "Initial transition of '{}' cannot target history state '{}' "
+                            "without a default transition to a descendant."
+                        ).format(parent.id, tgt.id)
+                    )
 
     def _validate(self, top_states: States, initial_state: State) -> None:
         # 1. Final states must NEVER have outgoing transitions, at ANY level (SCXML & UML).
@@ -574,7 +636,9 @@ class _BlueprintCompiler:
 
         # 3. Trap states check (top-level non-final states without outgoing transitions).
         if self.blueprint.validate_trap_states:
-            trap_states = [s for s in top_states if not s.final and not s.transitions]
+            trap_states = [
+                s for s in top_states if not s.final and not s.states and not s.transitions
+            ]
             if trap_states:
                 raise InvalidDefinition(
                     _(

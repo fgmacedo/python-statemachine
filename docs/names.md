@@ -242,8 +242,8 @@ Valid Python patterns remain allowed:
 ## Non-callable attributes and naming conventions
 
 Callback naming conventions (`on_<event>`, `before_<event>`, `after_<event>`,
-`on_enter_<state>`, `on_exit_<state>`, `prepare_event`, and generic hooks) bind **only to
-callables**. Plain data attributes on the machine or model that happen to match a
+`on_enter_<state>`, `on_exit_<state>`, `on_init_<state>`, `prepare_event`, and generic
+hooks) bind **only to callables**. Plain data attributes on the machine or model that happen to match a
 convention name are never invoked as actions, while explicit guard or action references
 such as `cond="on_hold"` still read them:
 

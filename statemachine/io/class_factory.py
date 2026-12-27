@@ -431,6 +431,7 @@ def blueprint_from_definition(
         validate_disconnected_states=definition.get("validate_disconnected_states", True),
         validate_trap_states=definition.get("validate_trap_states", True),
         validate_final_reachability=definition.get("validate_final_reachability", True),
+        validate_callback_name_conflicts=definition.get("validate_callback_name_conflicts", True),
     )
 
 
@@ -443,6 +444,7 @@ def build_class_from_blueprint(
         "validate_disconnected_states": blueprint.validate_disconnected_states,
         "validate_trap_states": blueprint.validate_trap_states,
         "validate_final_reachability": blueprint.validate_final_reachability,
+        "validate_callback_name_conflicts": blueprint.validate_callback_name_conflicts,
         "_pre_blueprint": blueprint,
     }
     if blueprint.start_configuration_values:
