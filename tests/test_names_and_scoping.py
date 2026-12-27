@@ -6,8 +6,9 @@ import inspect
 import warnings
 from enum import Enum
 from enum import auto
-from functools import partial
+from functools import update_wrapper
 from types import SimpleNamespace
+from typing import Generic
 from typing import overload
 
 import pytest
@@ -782,21 +783,28 @@ class TestScopedNestedCallbacks:
         assert await sm_runner.send(sm, "step") == "sibling_describe"
 
     async def test_scoped_non_descriptor_callable_override(self, sm_runner):
-        def _tag(label: str) -> str:
-            return label
+        class PlainCallable:
+            def __init__(self, func):
+                update_wrapper(self, func)
+                self.__code__ = func.__code__
+
+            def __call__(self):
+                return self.__wrapped__()
+
+        assert not hasattr(PlainCallable, "__get__")
 
         class WithCallables(StateChart):
             class left(State.Compound, initial=True):
                 a = State(initial=True)
                 b = State()
                 go_l = a.to(b, on="act")
-                act = partial(_tag, "left")
+                act = PlainCallable(lambda: "left")
 
             class right(State.Compound):
                 c = State(initial=True)
                 d = State(final=True)
                 go_r = c.to(d, on="act")
-                act = partial(_tag, "right")
+                act = PlainCallable(lambda: "right")
 
             switch = left.to(right)
 
@@ -929,7 +937,8 @@ class TestProtectedApiAttrsCompleteness:
 
         sm = Sample()
         user_declared = {"a", "b", "go"}
-        observed = (set(dir(StateChart)) | set(dir(Sample)) | set(dir(sm))) - user_declared
+        observed = set(dir(StateChart)) | set(dir(Sample)) | set(dir(sm))
+        observed -= user_declared | set(dir(Generic))
 
         public_observed = {a for a in observed if not a.startswith("_")}
         private_observed = {
