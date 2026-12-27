@@ -313,6 +313,164 @@ class TestMermaidRendererCompound:
         assert "idle --> working : Start" in result
         assert "idle --> inner" not in result
 
+    def test_parallel_region_transitions_to_self_and_children(self):
+        """Transitions from a parallel region to itself or its own states are rendered
+        inside the region with the region endpoint redirected to its initial child (#752)."""
+
+        class SC(StateChart):
+            class p(State.Parallel):
+                class r1(State.Compound):
+                    a = State(initial=True)
+                    b = State()
+                    go = a.to(b)
+
+                class r2(State.Compound):
+                    x = State(initial=True)
+
+            to_child = p.r1.to(p.r1.b)
+            local = p.r1.to(p.r1.b, internal=True)
+            again = p.r1.to.itself()
+            back = p.r1.b.to(p.r1)
+
+        result = format(SC, "mermaid")
+        assert "            a --> b : Go" in result
+        assert "            a --> b : To child" in result
+        assert "            a --> b : Local" in result
+        assert "            a --> a : Again" in result
+        assert "            b --> a : Back" in result
+        assert "r1 -->" not in result
+        assert "--> r1" not in result
+
+    def test_parallel_cross_region_transitions_rendered_at_parent_scope(self):
+        """Transitions crossing parallel regions render at the parallel state's
+        enclosing scope instead of being dropped or placed inside a ``--`` divider."""
+
+        class SC(StateChart):
+            class p(State.Parallel):
+                class r1(State.Compound):
+                    a = State(initial=True)
+                    b = State()
+                    go = a.to(b)
+
+                class r2(State.Compound):
+                    x = State(initial=True)
+                    y = State()
+                    step = x.to(y)
+
+            cross_child = p.r1.a.to(p.r2.x)
+            cross_region = p.r1.to(p.r2)
+
+        result = format(SC, "mermaid")
+        assert "\n    a --> x : Cross child\n" in result
+        assert "\n    a --> x : Cross region\n" in result
+        assert "r1 -->" not in result
+        assert "--> r2" not in result
+
+    def test_parallel_region_with_nested_compound_initial_resolves_transitively(self):
+        """A parallel region whose initial child is itself a compound state resolves
+        all the way to an atomic descendant to avoid mermaid-js/mermaid#4052."""
+
+        class SC(StateChart):
+            class p(State.Parallel):
+                class r1(State.Compound):
+                    class inner(State.Compound, initial=True):
+                        deep1 = State(initial=True)
+                        deep2 = State()
+                        step = deep1.to(deep2)
+
+                    b = State()
+
+                class r2(State.Compound):
+                    x = State(initial=True)
+
+            to_b = p.r1.to(p.r1.b)
+            again = p.r1.to.itself()
+
+        result = format(SC, "mermaid")
+        assert "            deep1 --> b : To b" in result
+        assert "            deep1 --> deep1 : Again" in result
+        assert "inner -->" not in result
+        assert "r1 -->" not in result
+
+    def test_nested_parallel_endpoint_resolves_to_atomic_descendant(self):
+        """A parallel state nested inside a parallel region resolves through its
+        first region to an atomic descendant."""
+
+        class SC(StateChart):
+            class p1(State.Parallel):
+                class r1(State.Compound):
+                    class p2(State.Parallel, initial=True):
+                        class ra(State.Compound):
+                            a1 = State(initial=True)
+                            a2 = State()
+                            advance = a1.to(a2)
+
+                        class rb(State.Compound):
+                            b1 = State(initial=True)
+
+                    done = State(final=True)
+                    leave = p2.to(done)
+
+                class r2(State.Compound):
+                    x = State(initial=True)
+
+        result = format(SC, "mermaid")
+        assert "            a1 --> done : Leave" in result
+        assert "p2 -->" not in result
+        assert "ra -->" not in result
+
+    def test_parallel_inside_compound_scopes_region_and_cross_region(self):
+        """A parallel state inside a compound renders region-local transitions inside
+        the region and cross-region transitions in the enclosing compound."""
+
+        class SC(StateChart):
+            class outer(State.Compound, initial=True):
+                class p(State.Parallel, initial=True):
+                    class r1(State.Compound):
+                        a = State(initial=True)
+                        b = State()
+                        go = a.to(b)
+
+                    class r2(State.Compound):
+                        x = State(initial=True)
+
+                done = State(final=True)
+                finish = p.to(done)
+
+            to_child = outer.p.r1.to(outer.p.r1.b)
+            cross = outer.p.r1.a.to(outer.p.r2.x)
+
+        result = format(SC, "mermaid")
+        assert "\n                a --> b : To child\n" in result
+        assert "\n        a --> x : Cross\n" in result
+        assert "\n        p --> done : Finish\n" in result
+
+    def test_parallel_region_guarded_transitions_not_collapsed_after_redirect(self):
+        """Distinct guards on the same event survive deduplication when a region
+        endpoint redirects to its initial child."""
+
+        class SC(StateChart):
+            class p(State.Parallel):
+                class r1(State.Compound):
+                    a = State(initial=True)
+                    b = State()
+                    go = a.to(b, cond="is_ready")
+
+                class r2(State.Compound):
+                    x = State(initial=True)
+
+            go = p.r1.to(p.r1.b, cond="is_forced")
+
+            def is_ready(self):
+                return True
+
+            def is_forced(self):
+                return False
+
+        result = format(SC, "mermaid")
+        assert "            a --> b : Go [is_ready]" in result
+        assert "            a --> b : Go [is_forced]" in result
+
     def test_compound_outside_parallel_not_redirected(self):
         """Compound states outside parallel regions keep direct transitions."""
 
