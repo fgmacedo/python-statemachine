@@ -1,6 +1,7 @@
 import weakref
 
 import pytest
+from statemachine.io import create_machine_class_from_definition
 
 from statemachine import HistoryState
 from statemachine import State
@@ -291,3 +292,108 @@ class TestEventPerformance:
             sm.reset()
 
         benchmark.pedantic(cycle, rounds=10, iterations=500)
+
+
+# ---------------------------------------------------------------------------
+# Benchmark: class creation, inheritance, and IO factory
+# ---------------------------------------------------------------------------
+
+
+def _make_small_class():
+    class TrafficLightBench(StateChart):
+        green = State(initial=True)
+        yellow = State()
+        red = State()
+        cycle = green.to(yellow) | yellow.to(red) | red.to(green)
+
+    return TrafficLightBench
+
+
+def _make_compound_parallel_class():
+    class JourneyBench(StateChart):
+        class shire(State.Compound, initial=True):
+            bag_end = State(initial=True)
+            pub = State()
+            h = HistoryState()
+            h.to(bag_end)
+            walk = bag_end.to(pub) | pub.to(bag_end)
+
+            def on_enter_pub(self):
+                pass
+
+        class war(State.Parallel):
+            class north(State.Compound):
+                idle = State(initial=True)
+                done = State(final=True)
+                win_n = idle.to(done)
+
+            class south(State.Compound):
+                idle2 = State(initial=True)
+                done2 = State(final=True)
+                win_s = idle2.to(done2)
+
+        depart = shire.to(war)
+        return_home = war.to(shire.h)
+
+    return JourneyBench
+
+
+def _make_200_states_class():
+    states = [State(initial=True), *(State() for _ in range(1, 200))]
+    ns: dict[str, object] = {f"s{i}": st for i, st in enumerate(states)}
+    for i in range(199):
+        ns[f"go_{i}"] = states[i].to(states[i + 1])
+    ns["loop"] = states[199].to(states[0])
+    return type("BigChartBench", (StateChart,), ns)
+
+
+_SmallBenchBase = _make_small_class()
+_BigBenchBase = _make_200_states_class()
+
+
+def _make_small_subclass():
+    class SmallSubBench(_SmallBenchBase):
+        pass
+
+    return SmallSubBench
+
+
+def _make_200_states_subclass():
+    class BigSubBench(_BigBenchBase):
+        pass
+
+    return BigSubBench
+
+
+def _make_io_dict_class():
+    return create_machine_class_from_definition(
+        "IOTrafficBench",
+        states={
+            "green": {"initial": True, "on": {"cycle": [{"target": "yellow"}]}},
+            "yellow": {"on": {"cycle": [{"target": "red"}]}},
+            "red": {"on": {"cycle": [{"target": "green"}]}},
+        },
+    )
+
+
+@pytest.mark.slow()
+class TestClassCreationPerformance:
+    """Benchmark statechart class definition, subclassing, and dict IO compilation."""
+
+    def test_class_3_states(self, benchmark):
+        benchmark.pedantic(_make_small_class, rounds=10, iterations=200)
+
+    def test_class_compound_parallel(self, benchmark):
+        benchmark.pedantic(_make_compound_parallel_class, rounds=10, iterations=100)
+
+    def test_class_200_states(self, benchmark):
+        benchmark.pedantic(_make_200_states_class, rounds=10, iterations=10)
+
+    def test_subclass_3_states(self, benchmark):
+        benchmark.pedantic(_make_small_subclass, rounds=10, iterations=200)
+
+    def test_subclass_200_states(self, benchmark):
+        benchmark.pedantic(_make_200_states_subclass, rounds=10, iterations=10)
+
+    def test_io_dict_3_states(self, benchmark):
+        benchmark.pedantic(_make_io_dict_class, rounds=10, iterations=200)
