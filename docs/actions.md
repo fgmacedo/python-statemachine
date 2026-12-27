@@ -361,6 +361,12 @@ session started
 
 ```
 
+In a subclass, you can also decorate inherited states (`@Base.state.enter`,
+`@Base.state.exit`) or inherited events (`@Base.event.on`, `@Base.event.before`,
+`@Base.event.after`). The decorator attaches only to the subclass without mutating
+the base class. Decorating a compiled state outside a class body raises
+`InvalidDefinition`.
+
 States also support `invoke` callbacks — background work that is spawned when
 the state is entered and automatically cancelled when the state is exited.
 Invoke supports the same three binding patterns (naming convention, inline,

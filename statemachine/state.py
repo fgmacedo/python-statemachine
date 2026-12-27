@@ -437,6 +437,11 @@ class State:
         self._parent = value
 
     def ancestors(self, parent: "State | None" = None) -> Generator["State", None, None]:  # noqa: UP043
+        """Yield enclosing compound/parallel states from innermost to outermost.
+
+        Stops before ``parent`` (if given) and before the internal machine root, so
+        top-level states yield no ancestors.
+        """
         selected = self._parent
         while selected is not None and not selected._is_root:
             if parent is not None and selected == parent:

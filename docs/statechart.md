@@ -316,6 +316,11 @@ the class and its instances:
 | `initial_state` | `State` | The top-level initial state |
 | `states_map` | `dict` | Mapping from state values to `State` objects (all nesting levels) |
 
+Every compiled `State` also exposes `state.parent` (`None` for top-level states,
+or the enclosing compound/parallel `State` for nested states) and
+`state.ancestors()` (yielding enclosing states from innermost to outermost,
+stopping before the machine root).
+
 
 (subclassing-statecharts)=
 
@@ -352,11 +357,20 @@ and diamond inheritance merges each ancestor's declarations once without duplica
 
 ## Reserved library names
 
-Core `StateChart` API attributes (`send`, `raise_`, `model`, `states`, `states_map`,
-`events`, `configuration`, `configuration_values`, `current_state`, `is_terminated`,
-etc.) are protected so user declarations cannot break the machine's public API. If you
-declare a state or event with one of those names, it is still registered and usable via
-`sm.send("<event>")` and `cls.states_map`:
+The following public `StateChart` API names are protected so user declarations
+cannot break the machine's public interface:
+
+- **Properties & state:** `name`, `id`, `model`, `state_field`, `start_value`,
+  `start_configuration_values`, `history_values`, `initial_state`,
+  `final_states`, `states`, `states_map`, `events`, `allowed_events`,
+  `enabled_events`, `configuration`, `configuration_values`, `current_state`,
+  `current_state_value`, `is_terminated`, `active_listeners`,
+  `TransitionNotAllowed`.
+- **Methods:** `send`, `raise_`, `cancel_event`, `activate_initial_state`,
+  `add_listener`, `bind_events_to`.
+
+If you declare a state or event with one of those names, it is still registered
+and usable via `sm.send("<event>")` and `cls.states_map`:
 
 ```py
 >>> class Mailer(StateChart):

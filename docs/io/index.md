@@ -85,8 +85,22 @@ Loading from a file detects the format automatically:
 ```
 
 The returned class is an ordinary `StateChart`: instantiate it, bind a `model`, add
-listeners, and send events exactly as you would a hand-written machine (see
-[](../statechart.md)).
+listeners, send events, or even **subclass it in Python** to attach methods,
+states, or transitions without mutating the loaded base class (see
+[](../statechart.md#subclassing-statecharts)):
+
+```py
+>>> class LoggedToggle(Toggle):
+...     log: list[str] = []
+...     def on_enter_dark(self):
+...         self.log.append("dark")
+
+>>> sm = LoggedToggle()
+>>> _ = sm.send("flip")
+>>> sm.log
+['dark']
+
+```
 
 ## Secure by default
 
