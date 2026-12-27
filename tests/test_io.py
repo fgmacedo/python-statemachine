@@ -4,6 +4,8 @@ import pytest
 from statemachine.exceptions import InvalidDefinition
 from statemachine.io import create_machine_class_from_definition
 
+from statemachine import Event
+
 
 class TestHistoryFromDefinition:
     def test_history_without_transitions(self):
@@ -148,3 +150,138 @@ class TestTransitionValidators:
         with pytest.raises(Rejected):
             sm.send("go")
         assert "s1" in sm.configuration_values
+
+
+class TestDefinitionValidationAndEvents:
+    """Dictionary definitions validate keys, ambiguous targets, Event objects, and IR hygiene."""
+
+    def test_unknown_keys_rejected_on_state_history_and_transition(self):
+        with pytest.raises(InvalidDefinition, match=r"Unknown key\(s\)"):
+            create_machine_class_from_definition(
+                "BadStateKey",
+                {"a": {"initial": True, "finall": False}},
+            )
+
+        with pytest.raises(InvalidDefinition, match=r"Unknown key\(s\)"):
+            create_machine_class_from_definition(
+                "BadHistoryKey",
+                {
+                    "box": {
+                        "initial": True,
+                        "states": {"a": {"initial": True}},
+                        "history": {"h": {"typ": "deep"}},
+                    }
+                },
+            )
+
+        with pytest.raises(InvalidDefinition, match=r"Unknown key\(s\)"):
+            create_machine_class_from_definition(
+                "BadTransKey",
+                {
+                    "a": {"initial": True, "on": {"go": [{"targt": "b"}]}},
+                    "b": {"final": True},
+                },
+            )
+
+    def test_ambiguous_single_and_multi_target_id_rejected(self):
+        with pytest.raises(InvalidDefinition, match="Ambiguous target state 'leaf'"):
+            create_machine_class_from_definition(
+                "AmbiguousSingle",
+                {
+                    "left": {
+                        "initial": True,
+                        "states": {"leaf": {"initial": True}},
+                    },
+                    "right": {
+                        "states": {"leaf": {"initial": True}},
+                    },
+                    "entry": {
+                        "on": {"go": [{"target": "leaf"}]},
+                    },
+                },
+            )
+
+        with pytest.raises(InvalidDefinition, match="Ambiguous target state 'leaf'"):
+            create_machine_class_from_definition(
+                "AmbiguousMulti",
+                {
+                    "left": {
+                        "initial": True,
+                        "states": {"leaf": {"initial": True}},
+                    },
+                    "right": {
+                        "states": {"leaf": {"initial": True}},
+                    },
+                    "other": {"final": True},
+                    "entry": {
+                        "on": {"go": [{"target": "other leaf"}]},
+                    },
+                },
+            )
+
+    async def test_event_object_and_list_of_events_in_transition_def(self, sm_runner):
+        go_ev = Event(id="go", name="Go Now!", delay=0)
+        run_ev = Event(id="run", name="Run Fast!")
+        cls = create_machine_class_from_definition(
+            "RichEvents",
+            {
+                "a": {
+                    "initial": True,
+                    "transitions": [
+                        {"target": "b", "event": go_ev},
+                        {"target": "c", "event": [run_ev, "sprint"]},
+                    ],
+                },
+                "b": {"final": True},
+                "c": {"final": True},
+            },
+        )
+        events_by_id = {e.id: e for e in cls.events}
+        assert events_by_id["go"].name == "Go Now!"
+        assert events_by_id["run"].name == "Run Fast!"
+        assert "sprint" in events_by_id
+
+        sm = await sm_runner.start(cls)
+        await sm_runner.send(sm, "sprint")
+        assert set(sm.configuration_values) == {"c"}
+
+    def test_pre_blueprint_does_not_leak_and_done_state_event_expands(self):
+        cls = create_machine_class_from_definition(
+            "CleanIO",
+            states={
+                "a": {"initial": True, "on": {"done_state_x": [{"target": "b"}]}},
+                "b": {"final": True},
+            },
+        )
+        assert not hasattr(cls, "_pre_blueprint")
+        assert {"done_state_x", "done.state.x"} == {e.id for e in cls.events}
+
+    def test_empty_onexit_block_in_definition_builder(self):
+        from statemachine.io.builder import DefinitionBuilder
+        from statemachine.io.evaluators import RestrictedEvaluator
+        from statemachine.io.model import ExecutableContent
+        from statemachine.io.model import State as IOState
+        from statemachine.io.model import StateMachineDefinition
+
+        class _DummyHooks:
+            def initial_enter_prefix(self, is_invoked):
+                return []
+
+            def definition_kwargs(self, definition):
+                return {}
+
+            def make_invoker(self, invoke_def):
+                raise AssertionError
+
+        builder = DefinitionBuilder(evaluator=RestrictedEvaluator(), hooks=_DummyHooks())
+        defn = StateMachineDefinition(
+            states={
+                "s1": IOState(
+                    id="s1",
+                    initial=True,
+                    onexit=[ExecutableContent(actions=[])],
+                )
+            }
+        )
+        bp, _ = builder.build_blueprint(defn, name="EmptyExit", is_invoked=False)
+        assert bp.root.states[0].callbacks == ()

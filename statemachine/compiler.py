@@ -31,6 +31,7 @@ from .graph import iterate_states_and_transitions
 from .graph import states_without_path_to_final_states
 from .i18n import _
 from .spec_parser import names_in_boolean_expr
+from .state import _STATE_RESERVED_ATTRS
 from .state import HistoryState
 from .state import State
 from .states import States
@@ -46,7 +47,6 @@ class CompiledStateChart:
     states_map: dict[Any, State]
     events: dict[str, Event]
     event_aliases: dict[str, Event]
-    nested_event_ids: frozenset[str]
     nested_event_aliases: frozenset[str]
     initial_state: "State | None"
     final_states: list[State]
@@ -68,7 +68,6 @@ class _BlueprintCompiler:
         self.unnamed_events: dict[int, list[str]] = {}
         self.event_specs: dict[str, EventSpec] = {}
         self.raw_aliases: list[tuple[str, str]] = []
-        self.nested_event_ids: set[str] = set()
         self.nested_event_aliases: set[str] = set()
         self.nested_methods: list[tuple[State, str, Any]] = []
         self.all_transitions: list[tuple[State, TransitionBlueprint]] = []
@@ -95,7 +94,6 @@ class _BlueprintCompiler:
                 states_map={},
                 events=self._build_events_only(broot),
                 event_aliases={},
-                nested_event_ids=frozenset(),
                 nested_event_aliases=frozenset(),
                 initial_state=None,
                 final_states=[],
@@ -157,7 +155,6 @@ class _BlueprintCompiler:
             states_map=self.states_map,
             events=events,
             event_aliases=event_aliases,
-            nested_event_ids=frozenset(self.nested_event_ids),
             nested_event_aliases=frozenset(self.nested_event_aliases),
             initial_state=initial_state,
             final_states=final_states,
@@ -172,13 +169,6 @@ class _BlueprintCompiler:
 
     @staticmethod
     def _validate_state_blueprint(bp: StateBlueprint) -> None:
-        if bp.parallel and bp.history:
-            raise InvalidDefinition(
-                _(
-                    "History state cannot be declared directly inside parallel state '{}'. "
-                    "Declare it inside one of its compound regions instead."
-                ).format(bp.id)
-            )
         if bp.history and not bp.states:
             raise InvalidDefinition(
                 _(
@@ -186,18 +176,36 @@ class _BlueprintCompiler:
                 ).format(bp.id)
             )
 
+    @staticmethod
+    def _instantiate_state(bp: StateBlueprint) -> State:
+        if bp.state_cls is State:
+            state = State(
+                name=bp.name,
+                value=bp.value,
+                initial=bp.initial,
+                final=bp.final,
+                parallel=bp.parallel,
+            )
+        else:
+            state = object.__new__(bp.state_cls)
+            State.__init__(
+                state,
+                name=bp.name,
+                value=bp.value,
+                initial=bp.initial,
+                final=bp.final,
+                parallel=bp.parallel,
+            )
+        if bp.extra_attrs:
+            state.__dict__.update(bp.extra_attrs)
+        return state
+
     def _materialize_state(
         self, bp: StateBlueprint, *, parent: State, path: tuple[str, ...]
     ) -> State:
         self._validate_state_blueprint(bp)
 
-        state = State(
-            name=bp.name,
-            value=bp.value,
-            initial=bp.initial,
-            final=bp.final,
-            parallel=bp.parallel,
-        )
+        state = self._instantiate_state(bp)
         state._set_id(bp.id)
         state._parent = parent
         state._blueprint_path = path
@@ -221,6 +229,7 @@ class _BlueprintCompiler:
 
         if bp.callbacks:
             self._apply_callbacks(state._specs, bp.callbacks)
+
         if (
             bp.unnamed_events
             or bp.events
@@ -236,12 +245,14 @@ class _BlueprintCompiler:
             child = self._materialize_state(child_bp, parent=state, path=(*path, child_bp.id))
             state.states.append(child)
             child._initial = child._initial or state.parallel
-            setattr(state, child.id, child)
+            if child.id not in _STATE_RESERVED_ATTRS:
+                setattr(state, child.id, child)
 
         for hist_bp in bp.history:
             hist = self._materialize_history(hist_bp, parent=state, path=(*path, hist_bp.id))
             state.history.append(hist)
-            setattr(state, hist.id, hist)
+            if hist.id not in _STATE_RESERVED_ATTRS:
+                setattr(state, hist.id, hist)
 
         state.is_atomic = not bool(state.states)
         return state
@@ -283,8 +294,6 @@ class _BlueprintCompiler:
         self.all_state_callbacks.extend(bp.state_callbacks)
         self.all_event_callbacks.extend(bp.event_callbacks)
         if not is_root:
-            if bp.events:
-                self.nested_event_ids.update(spec.id for spec in bp.events)
             if bp.event_aliases:
                 self.nested_event_aliases.update(attr_name for attr_name, _eid in bp.event_aliases)
             if bp.methods:
@@ -354,9 +363,8 @@ class _BlueprintCompiler:
     def _prepare_transitions(
         self,
     ) -> list[tuple[TransitionBlueprint, "tuple[str, ...] | list[str]"]]:
-        return [
-            (t_bp, self._resolve_transition_events(t_bp)) for _owner, t_bp in self.all_transitions
-        ]
+        ordered = sorted(self.all_transitions, key=lambda item: item[1].order)
+        return [(t_bp, self._resolve_transition_events(t_bp)) for _owner, t_bp in ordered]
 
     def _wire_all_transitions(
         self,

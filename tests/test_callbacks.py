@@ -11,6 +11,7 @@ from statemachine.exceptions import InvalidDefinition
 
 from statemachine import State
 from statemachine import StateChart
+from statemachine import StateMachine
 
 
 @pytest.fixture()
@@ -480,3 +481,60 @@ class TestVisitConditionFalse:
 
         await executor.async_visit(lambda cb, *a, **kw: visited.append(str(cb)))
         assert visited == []
+
+
+def _external_enter_hook(target, log):
+    log.append(("ext", target.id))
+
+
+class TestCallbackResolutionAndEventChaining:
+    """External callbacks stay unbound; after='event' resolves cleanly alongside model attrs."""
+
+    async def test_external_function_passed_to_state_enter_receives_di_not_self(self, sm_runner):
+        log: list[tuple[str, str]] = []
+
+        class ExtCallback(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+            b.enter(_external_enter_hook)
+
+        sm = await sm_runner.start(ExtCallback)
+        await sm_runner.send(sm, "go", log=log)
+        assert log == [("ext", "b")]
+
+    async def test_after_chains_event_even_when_model_defines_method_of_same_name(self, sm_runner):
+        log: list[str] = []
+
+        class OrderModel:
+            def ship(self):
+                log.append("model.ship")
+
+        class OrderSM(StateMachine):
+            draft = State(initial=True)
+            paid = State()
+            shipped = State(final=True)
+
+            pay = draft.to(paid, after="ship")
+            ship = paid.to(shipped, on=lambda: log.append("transition.ship"))
+
+        sm = await sm_runner.start(OrderSM, model=OrderModel())
+        await sm_runner.send(sm, "pay")
+        assert log == ["model.ship", "transition.ship"]
+        assert set(sm.configuration_values) == {"shipped"}
+
+    async def test_non_callable_model_attr_does_not_hijack_after_event(self, sm_runner):
+        class ModelWithField:
+            walk = False
+
+        class AfterEvent(StateChart):
+            a = State(initial=True)
+            b = State()
+            c = State(final=True)
+            go = a.to(b, after="walk")
+            walk = b.to(c)
+
+        sm = await sm_runner.start(AfterEvent, model=ModelWithField())
+        await sm_runner.send(sm, "go")
+        assert set(sm.configuration_values) == {"c"}

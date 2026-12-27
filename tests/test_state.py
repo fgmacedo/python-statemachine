@@ -1,3 +1,5 @@
+import weakref
+
 import pytest
 from statemachine.orderedset import OrderedSet
 from statemachine.states import States
@@ -92,3 +94,75 @@ def test_states_getattr_unknown_name():
     assert states.draft.name == "Draft"
     with pytest.raises(AttributeError, match="published not found in States"):
         _ = states.published
+
+
+class TestStateIdentityAndCustomization:
+    """State subclasses, custom attributes, weakrefs, root visibility, and sealed safety."""
+
+    async def test_state_subclass_custom_attrs_and_class_body_list_membership(self, sm_runner):
+        class ColoredState(State):
+            pass
+
+        class Doc(StateChart):
+            draft = ColoredState(initial=True)
+            draft.color = "amber"
+            published = ColoredState(final=True)
+            published.color = "green"
+
+            editable = [draft]
+            publish = draft.to(published, cond="is_editable")
+
+            def is_editable(self):
+                return any(s in self.editable for s in self.configuration)
+
+        assert isinstance(Doc.draft, ColoredState)
+        assert Doc.draft.color == "amber"
+        assert Doc.published.color == "green"
+
+        sm = await sm_runner.start(Doc)
+        await sm_runner.send(sm, "publish")
+        assert set(sm.configuration_values) == {"published"}
+
+    def test_weakref_supported_on_state_and_transition(self):
+        class Simple(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+        ref_state = weakref.ref(Simple.a)
+        ref_trans = weakref.ref(Simple.a.transitions[0])
+        assert ref_state() is Simple.a
+        assert ref_trans() is Simple.a.transitions[0]
+
+    async def test_root_state_does_not_leak_in_public_parent_or_ancestors(self, sm_runner):
+        class Simple(StateChart):
+            s1 = State(initial=True)
+
+            class outer(State.Compound):
+                inner = State(initial=True)
+
+            go = s1.to(outer) | outer.to(s1)
+
+        assert Simple.s1.parent is None
+        assert list(Simple.s1.ancestors()) == []
+        assert Simple.outer.inner.parent is Simple.outer
+        assert list(Simple.outer.inner.ancestors()) == [Simple.outer]
+
+        sm = await sm_runner.start(Simple)
+        assert sm.s1.parent is None
+        assert list(sm.s1.ancestors()) == []
+        assert sm.outer.inner.parent is sm.outer
+        assert list(sm.outer.inner.ancestors()) == [sm.outer]
+
+    def test_to_and_from_on_sealed_state_outside_class_body_do_not_mutate_source(self):
+        class Sealed(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+        before = len(Sealed.a.transitions)
+        tl1 = Sealed.a.to(Sealed.b)
+        tl2 = Sealed.b.from_(Sealed.a)
+        assert len(tl1) == 1
+        assert len(tl2) == 1
+        assert len(Sealed.a.transitions) == before

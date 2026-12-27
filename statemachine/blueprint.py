@@ -187,6 +187,7 @@ class TransitionBlueprint:
     initial: bool = False
     callbacks: tuple[CallbackBinding, ...] = ()
     scope_id: "int | None" = None
+    order: int = 0
 
     def with_events(self, events: tuple[str, ...]) -> "TransitionBlueprint":
         return TransitionBlueprint(
@@ -199,6 +200,7 @@ class TransitionBlueprint:
             initial=self.initial,
             callbacks=self.callbacks,
             scope_id=self.scope_id,
+            order=self.order,
         )
 
 
@@ -237,6 +239,8 @@ class StateBlueprint:
     token: "int | None" = None
     scope_id: "int | None" = None
     origin_scopes: frozenset[int] = field(default_factory=frozenset)
+    state_cls: type = State
+    extra_attrs: tuple[tuple[str, Any], ...] = ()
 
     def with_id_and_scope(self, new_id: str, scope_id: int) -> "StateBlueprint":
         return StateBlueprint(
@@ -259,6 +263,8 @@ class StateBlueprint:
             token=self.token,
             scope_id=self.scope_id,
             origin_scopes=self.origin_scopes | {scope_id},
+            state_cls=self.state_cls,
+            extra_attrs=self.extra_attrs,
         )
 
     def with_origin_scopes(self, extra_scopes: frozenset[int]) -> "StateBlueprint":
@@ -284,6 +290,8 @@ class StateBlueprint:
             token=self.token,
             scope_id=self.scope_id,
             origin_scopes=self.origin_scopes | extra_scopes,
+            state_cls=self.state_cls,
+            extra_attrs=self.extra_attrs,
         )
 
 
@@ -416,6 +424,7 @@ def _transition_to_blueprint(
         initial=transition.initial,
         callbacks=callbacks,
         scope_id=scope_id,
+        order=transition._order,
     )
 
 
@@ -438,6 +447,8 @@ def _state_to_blueprint(
     if existing_bp is not None:
         return existing_bp.with_id_and_scope(state_id, scope_id)
 
+    if not state._sealed and not state._id:
+        state._set_id(state_id)
     child_scope = next_scope_id()
     children = (
         tuple(
@@ -463,6 +474,11 @@ def _state_to_blueprint(
         if spec_items
         else ()
     )
+    extra_attrs = (
+        tuple((k, v) for k, v in state.__dict__.items() if not isinstance(v, State))
+        if state.__dict__
+        else ()
+    )
     return StateBlueprint(
         id=state_id,
         name=state.name,
@@ -476,6 +492,8 @@ def _state_to_blueprint(
         token=state._token,
         scope_id=child_scope,
         origin_scopes=frozenset({scope_id}),
+        state_cls=type(state),
+        extra_attrs=extra_attrs,
     )
 
 
@@ -564,14 +582,6 @@ def read_body_blueprint(  # noqa: C901
             non_state_items.append((key, val))
             if callable(val) and not isinstance(val, (Event, type)):
                 machine_owned_funcs.add(id(val))
-
-    if scope is not None:
-        for att in scope.callback_attachments:
-            if callable(att.func):
-                machine_owned_funcs.add(id(att.func))
-        for eatt in scope.event_callback_attachments:
-            if callable(eatt.func):
-                machine_owned_funcs.add(id(eatt.func))
 
     # Filter out states that are already children of a compound/parallel declared in this body
     # (e.g., `home = shire.bag_end`) so they are never re-parented or duplicated.
@@ -718,6 +728,18 @@ def read_body_blueprint(  # noqa: C901
         for t in scope.transitions:
             tid = id(t)
             if tid not in bound_transition_index:
+                # Ignore bare transitions created inside a helper called during class-body
+                # evaluation (e.g. `invoke=make_child()`) whose endpoints are all foreign.
+                src = t.source
+                if (
+                    not isinstance(src, AnyState)
+                    and not src._sealed
+                    and src._token not in seen_tokens
+                    and all(
+                        not tgt._sealed and tgt._token not in seen_tokens for tgt in t._targets
+                    )
+                ):
+                    continue
                 bound_transition_index[tid] = len(transitions)
                 transitions.append(
                     _transition_to_blueprint(
@@ -745,6 +767,9 @@ def read_body_blueprint(  # noqa: C901
                         known_tokens=seen_tokens,
                     )
                 )
+
+    if len(transitions) > 1:
+        transitions.sort(key=lambda t: t.order)
 
     # Collect decorator callbacks attached to sealed states or compiled events inside this body.
     state_callbacks: list[tuple[StateRef, CallbackBinding]] = []
@@ -860,9 +885,8 @@ def merge_mro_blueprints(
         )
 
     merged_states: list[StateBlueprint] = []
-    state_owners: dict[str, str] = {}
     merged_history: list[HistoryBlueprint] = []
-    history_owners: dict[str, str] = {}
+    member_owners: dict[str, str] = {}
 
     for cls_entry, bp in entries:
         sub_scopes = frozenset(
@@ -875,25 +899,25 @@ def merge_mro_blueprints(
             )
         )
         for st in _tag_root_children_with_scopes(bp.states, sub_scopes):
-            if st.id in state_owners:
+            if st.id in member_owners:
                 raise InvalidDefinition(
                     _(
                         "State '{}' in '{}' is already inherited from '{}'. "
                         "Redeclaring an inherited state is not supported."
-                    ).format(st.id, cls_entry.__name__, state_owners[st.id])
+                    ).format(st.id, cls_entry.__name__, member_owners[st.id])
                 )
-            state_owners[st.id] = cls_entry.__name__
+            member_owners[st.id] = cls_entry.__name__
             merged_states.append(st)
 
         for hist in bp.history:
-            if hist.id in history_owners:
+            if hist.id in member_owners:
                 raise InvalidDefinition(
                     _(
                         "History state '{}' in '{}' is already inherited from '{}'. "
                         "Redeclaring an inherited history state is not supported."
-                    ).format(hist.id, cls_entry.__name__, history_owners[hist.id])
+                    ).format(hist.id, cls_entry.__name__, member_owners[hist.id])
                 )
-            history_owners[hist.id] = cls_entry.__name__
+            member_owners[hist.id] = cls_entry.__name__
             merged_history.append(hist)
 
     roots = [bp for _cls, bp in entries]

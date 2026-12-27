@@ -7,8 +7,11 @@ reusing ``State.Compound`` definitions across multiple statecharts.
 
 from typing import Any
 
+import pytest
+from statemachine.exceptions import InvalidDefinition
 from statemachine.io import create_machine_class_from_definition
 
+from statemachine import Event
 from statemachine import HistoryState
 from statemachine import State
 from statemachine import StateChart
@@ -230,3 +233,329 @@ class TestInheritanceIsolation:
         assert set(sm.configuration_values) == {"on"}
         await sm_runner.send(sm, "reset")
         assert set(sm.configuration_values) == {"off"}
+
+    async def test_diamond_inheritance_does_not_duplicate_transitions_or_crash_history(
+        self, sm_runner
+    ):
+        class HA(StateChart):
+            s1 = State(initial=True)
+            s2 = State()
+            h = HistoryState()
+            default = h.to(s1)
+            go = s1.to(s2)
+            back = s2.to(h)
+
+        class HB(HA):
+            pass
+
+        class HC(HA):
+            pass
+
+        class HD(HB, HC):
+            pass
+
+        assert len(HD.s1.transitions) == 1
+        assert len(HD.s2.transitions) == 1
+        sm = await sm_runner.start(HD)
+        await sm_runner.send(sm, "go")
+        await sm_runner.send(sm, "back")
+        assert set(sm.configuration_values) == {"s1"}
+
+    def test_redeclaring_inherited_state_or_history_raises_explicit_error(self):
+        class Base(StateChart):
+            s1 = State(initial=True)
+            s2 = State(final=True)
+            h = HistoryState()
+            default = h.to(s1)
+            go = s1.to(s2)
+
+        with pytest.raises(InvalidDefinition, match="already inherited from 'Base'"):
+
+            class ChildState(Base):
+                s2 = State("Finished", value="finished", final=True)
+
+        with pytest.raises(InvalidDefinition, match="already inherited from 'Base'"):
+
+            class ChildHistory(Base):
+                h = HistoryState()
+
+        with pytest.raises(InvalidDefinition, match="already inherited from 'Base'"):
+
+            class ChildStateAsHistory(Base):
+                s2 = HistoryState()
+
+        with pytest.raises(InvalidDefinition, match="already inherited from 'Base'"):
+
+            class ChildHistoryAsState(Base):
+                h = State(final=True)
+
+    async def test_decorator_on_inherited_event_in_subclass_without_mutating_base(self, sm_runner):
+        log: list[str] = []
+
+        class Base(StateChart):
+            pending = State(initial=True)
+            done = State(final=True)
+            finish = pending.to(done)
+            empty_ev = Event()
+
+        class Sub(Base):
+            @Base.finish.on
+            def extra(self):
+                log.append("sub.extra")
+
+        sm_base = await sm_runner.start(Base)
+        await sm_runner.send(sm_base, "finish")
+        assert log == []
+
+        sm_sub = await sm_runner.start(Sub)
+        await sm_runner.send(sm_sub, "finish")
+        assert log == ["sub.extra"]
+
+        with pytest.raises(InvalidDefinition, match="with no transitions"):
+
+            class BadSub(Base):
+                @Base.empty_ev.on
+                def unused(self):
+                    pass
+
+    async def test_decorator_only_intermediate_subclass_propagates_to_grandchild(self, sm_runner):
+        log: list[str] = []
+
+        class Base(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+        class Mid(Base):
+            @Base.b.enter
+            def mid_enter(self):
+                log.append("mid_enter")
+
+            @Base.go.on
+            def mid_on(self):
+                log.append("mid_on")
+
+        class Leaf(Mid):
+            pass
+
+        sm_base = await sm_runner.start(Base)
+        await sm_runner.send(sm_base, "go")
+        assert log == []
+
+        sm_leaf = await sm_runner.start(Leaf)
+        await sm_runner.send(sm_leaf, "go")
+        assert log == ["mid_on", "mid_enter"]
+
+    async def test_spec_list_grouper_add_on_sealed_state_in_subclass(self, sm_runner):
+        log: list[str] = []
+
+        class Base(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+        class Sub(Base):
+            Base.b.enter.add(None)
+            Base.b.enter.add("on_sub_b")
+
+            def on_sub_b(self):
+                log.append("sub_b")
+
+        sm_base = await sm_runner.start(Base)
+        await sm_runner.send(sm_base, "go")
+        assert log == []
+
+        sm_sub = await sm_runner.start(Sub)
+        await sm_runner.send(sm_sub, "go")
+        assert log == ["sub_b"]
+
+        with pytest.raises(InvalidDefinition, match="sealed state outside a class body"):
+            Base.b.enter.add("late")
+
+    async def test_string_callbacks_on_inherited_state_and_compiled_event(self, sm_runner):
+        class BaseCB(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+        class SubStrCB(BaseCB):
+            log: list[str] = []
+            BaseCB.b.enter("record")
+
+            def record(self):
+                self.log.append("hit")
+
+        sm_cb = await sm_runner.start(SubStrCB)
+        await sm_runner.send(sm_cb, "go")
+        assert sm_cb.log == ["hit"]
+
+        class SubEventStrCB(BaseCB):
+            log: list[str] = []
+            BaseCB.go.on("record_ev")
+
+            def record_ev(self):
+                self.log.append("ev_hit")
+
+        sm_ev = await sm_runner.start(SubEventStrCB)
+        await sm_runner.send(sm_ev, "go")
+        assert sm_ev.log == ["ev_hit"]
+
+    def test_subclass_nested_compound_method_collision_and_shared_helper_dedup(self):
+        class Base(StateChart):
+            class s1(State.Compound, initial=True):
+                a = State(initial=True)
+                b = State(final=True)
+                go = a.to(b, on="helper")
+
+                def helper(self):
+                    return "base_s1"
+
+        with pytest.raises(InvalidDefinition, match="Callback 'helper' is declared in both"):
+
+            class Child(Base):
+                class s2(State.Compound):
+                    c = State(initial=True)
+                    d = State(final=True)
+                    go2 = c.to(d, on="helper")
+
+                    def helper(self):
+                        return "child_s2"
+
+                switch = Base.s1.to(s2)
+
+        class BaseDec(StateChart):
+            class s1(State.Compound, initial=True):
+                a = State(initial=True)
+                b = State(final=True)
+                go = a.to(b)
+
+                @go.on
+                def tick(self):
+                    return "base"
+
+        class ChildDec(BaseDec):
+            class s2(State.Compound):
+                c = State(initial=True)
+                d = State(final=True)
+                go2 = c.to(d)
+
+                @go2.on
+                def tick(self):
+                    return "child"
+
+            switch = BaseDec.s1.to(s2)
+
+        sm = ChildDec()
+        assert sm.send("go") == "base"
+
+        def _shared_fn(self):
+            return "ok"
+
+        class BaseSharedHelper(StateChart):
+            class c1(State.Compound, initial=True):
+                a = State(initial=True)
+                b = State(final=True)
+                go = a.to(b, on="shared_helper")
+                shared_helper = _shared_fn
+
+            class c2(State.Compound):
+                x = State(initial=True)
+                y = State(final=True)
+                go2 = x.to(y, on="shared_helper")
+                shared_helper = _shared_fn
+
+            switch = c1.to(c2)
+
+        class ChildSharedHelper(BaseSharedHelper):
+            pass
+
+        assert ChildSharedHelper().send("go") == "ok"
+
+    async def test_plain_python_mixin_and_shared_module_states(self, sm_runner):
+        class CancelMixin:
+            cancelled = State(final=True)
+            cancel = cancelled.from_.any()
+
+        class Order(CancelMixin, StateChart):
+            draft = State(initial=True)
+            paid = State(final=True)
+            pay = draft.to(paid)
+
+        sm = await sm_runner.start(Order)
+        await sm_runner.send(sm, "cancel")
+        assert set(sm.configuration_values) == {"cancelled"}
+
+        class SelfLoopMixin:
+            a = State(initial=True)
+            b = State(final=True)
+            stay = a.to.itself()
+            go = a.to(b)
+
+        class Sub1(SelfLoopMixin, StateChart):
+            pass
+
+        class Sub2(SelfLoopMixin, StateChart):
+            pass
+
+        sm1 = await sm_runner.start(Sub1)
+        await sm_runner.send(sm1, "stay")
+        assert set(sm1.configuration_values) == {"a"}
+        await sm_runner.send(sm1, "go")
+        assert set(sm1.configuration_values) == {"b"}
+
+        sm2 = await sm_runner.start(Sub2)
+        await sm_runner.send(sm2, "go")
+        assert set(sm2.configuration_values) == {"b"}
+
+        s_init = State(initial=True)
+        s_end = State(final=True)
+
+        class M1(StateChart):
+            start = s_init
+            end = s_end
+            go = start.to(end)
+
+        class M2(StateChart):
+            start = s_init
+            end = s_end
+            jump = start.to(end)
+
+        assert [e.id for e in M1.events] == ["go"]
+        assert [e.id for e in M2.events] == ["jump"]
+
+    async def test_inherited_protected_name_and_io_compound_subclass(self, sm_runner):
+        class BaseProtected(StateChart):
+            model = State(initial=True)
+            done = State(final=True)
+            send = Event(model.to(done), id="go")
+
+        class SubProtected(BaseProtected):
+            pass
+
+        sm = await sm_runner.start(SubProtected)
+        await sm_runner.send(sm, "go")
+        assert set(sm.configuration_values) == {"done"}
+
+        IOBase = create_machine_class_from_definition(
+            "IOCompoundBase",
+            states={
+                "outer": {
+                    "initial": True,
+                    "states": {
+                        "x": {"initial": True, "on": {"step": [{"target": "y"}]}},
+                        "y": {},
+                    },
+                    "history": {"h": {"type": "shallow"}},
+                    "on": {"leave": [{"target": "end"}]},
+                },
+                "end": {"final": True},
+            },
+            validate_trap_states=False,
+        )
+
+        class PyChildOfIO(IOBase):
+            pass
+
+        sm_io = await sm_runner.start(PyChildOfIO)
+        await sm_runner.send(sm_io, "leave")
+        assert set(sm_io.configuration_values) == {"end"}

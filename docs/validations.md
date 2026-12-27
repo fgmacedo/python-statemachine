@@ -103,8 +103,7 @@ descriptors raise `InvalidDefinition` — declare them on the `StateChart` class
 ### Conflicting explicit `Event` metadata
 
 Declaring the same event id multiple times with contradictory explicit `name`, `delay`,
-or `internal` settings raises `InvalidDefinition`. Passing an `Event` that already carries
-transitions into `event=` also raises `InvalidDefinition`.
+or `internal` settings raises `InvalidDefinition`.
 
 (unreachable-states)=
 

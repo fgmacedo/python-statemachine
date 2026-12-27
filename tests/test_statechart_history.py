@@ -8,6 +8,8 @@ Theme: Gollum's dual personality — remembers which was active.
 """
 
 import pytest
+from statemachine.exceptions import InvalidDefinition
+from statemachine.io import create_machine_class_from_definition
 
 from statemachine import HistoryState
 from statemachine import State
@@ -262,3 +264,106 @@ class TestHistoryDefaultEntry:
         await sm_runner.send(sm, "back")
 
         assert {"top", "region", "r1"} == set(sm.configuration_values)
+
+
+class TestRootAndValidationHistoryStates:
+    """Root deep history recording, value uniqueness, and history structural validation."""
+
+    async def test_root_deep_history_records_and_restores_nested_leaf(self, sm_runner):
+        class App(StateChart):
+            h = HistoryState(type="deep")
+
+            class work(State.Compound, initial=True):
+                step1 = State(initial=True)
+                step2 = State()
+                advance = step1.to(step2)
+
+            idle = State(final=True)
+            paused = State()
+
+            h.to(idle)
+            pause = work.to(paused)
+            resume = paused.to(h)
+
+        sm = await sm_runner.start(App)
+        await sm_runner.send(sm, "advance")
+        assert {"work", "step2"} <= set(sm.configuration_values)
+        await sm_runner.send(sm, "pause")
+        assert set(sm.configuration_values) == {"paused"}
+        await sm_runner.send(sm, "resume")
+        assert {"work", "step2"} <= set(sm.configuration_values)
+
+    async def test_duplicate_history_value_rejected_and_distinct_values_work(self, sm_runner):
+        with pytest.raises(InvalidDefinition, match="Duplicate history state value"):
+
+            class HistCollide(StateChart):
+                class left(State.Compound, initial=True):
+                    a = State(initial=True)
+                    b = State()
+                    h = HistoryState()
+                    step = a.to(b)
+
+                class right(State.Compound):
+                    x = State(initial=True)
+                    y = State()
+                    h = HistoryState()
+                    step_r = x.to(y)
+
+                to_right = left.to(right)
+                back_left = right.to(left.h)
+
+        class HistDistinct(StateChart):
+            class left(State.Compound, initial=True):
+                a = State(initial=True)
+                b = State()
+                h = HistoryState(value="left.h")
+                step = a.to(b)
+
+            class right(State.Compound):
+                x = State(initial=True)
+                y = State()
+                h = HistoryState(value="right.h")
+                step_r = x.to(y)
+
+            to_right = left.to(right)
+            back_left = right.to(left.h)
+
+        sm = await sm_runner.start(HistDistinct)
+        await sm_runner.send(sm, "step")
+        await sm_runner.send(sm, "to_right")
+        await sm_runner.send(sm, "step_r")
+        await sm_runner.send(sm, "back_left")
+        assert set(sm.configuration_values) == {"left", "b"}
+
+    def test_history_only_chart_or_compound_raises_invalid_definition(self):
+        with pytest.raises(InvalidDefinition, match="at least one state"):
+
+            class OnlyHist(StateChart):
+                h = HistoryState()
+
+        with pytest.raises(InvalidDefinition, match="at least one child"):
+
+            class CompoundOnlyHist(StateChart):
+                class empty(State.Compound):
+                    h = HistoryState()
+
+    async def test_compound_named_dunder_root_runs_history_default_once(self, sm_runner):
+        calls: list[str] = []
+        cls = create_machine_class_from_definition(
+            "RootCollision",
+            states={
+                "start": {"initial": True, "on": {"go": [{"target": "h"}]}},
+                "__root__": {
+                    "states": {"a": {"initial": True}, "b": {}},
+                    "history": {
+                        "h": {"transitions": [{"target": "b", "on": lambda: calls.append("x")}]}
+                    },
+                    "on": {"back": [{"target": "start"}]},
+                },
+            },
+            validate_disconnected_states=False,
+            validate_trap_states=False,
+        )
+        sm = await sm_runner.start(cls)
+        await sm_runner.send(sm, "go")
+        assert calls == ["x"]

@@ -228,10 +228,9 @@ of the transition that led to the history state run exactly once.
 ```
 
 A `HistoryState` can also be declared directly at the root of a `StateChart` (as allowed
-by UML 2.5). Its default transition (`h.to(...)`) must be eventless and unconditional, and
-each history state can declare at most one default transition. `HistoryState` cannot be
-declared directly inside a `State.Parallel` — place it inside one of its compound regions
-instead.
+by UML 2.5) or inside a `State.Parallel` (as allowed by SCXML). Its default transition
+(`h.to(...)`) must be eventless and unconditional, and each history state can declare at
+most one default transition:
 
 ```py
 >>> class RootHistory(StateChart):
@@ -239,7 +238,7 @@ instead.
 ...     working = State()
 ...     paused = State()
 ...     h = HistoryState()
-...     h.to(working)
+...     h.to(idle)
 ...
 ...     start = idle.to(working)
 ...     pause = working.to(paused)

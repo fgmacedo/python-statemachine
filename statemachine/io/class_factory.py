@@ -15,6 +15,7 @@ from typing import TypedDict
 from typing import cast
 
 from ..blueprint import CallbackBinding
+from ..blueprint import EventSpec
 from ..blueprint import HistoryBlueprint
 from ..blueprint import StateBlueprint
 from ..blueprint import StateChartBlueprint
@@ -23,6 +24,7 @@ from ..blueprint import TransitionBlueprint
 from ..blueprint import next_scope_id
 from ..callbacks import CallbackGroup
 from ..callbacks import CallbackPriority
+from ..event import Event
 from ..event import _expand_event_id
 from ..exceptions import InvalidDefinition
 from ..factory import StateMachineMetaclass
@@ -37,7 +39,7 @@ class ActionProtocol(Protocol):  # pragma: no cover
 
 class TransitionDict(TypedDict, total=False):
     target: "str | None"
-    event: "str | None"
+    event: "str | Event | Sequence[str | Event] | None"
     internal: bool
     initial: bool
     validators: "str | ActionProtocol | Sequence[str | ActionProtocol]"
@@ -82,21 +84,65 @@ class StateDefinition(BaseStateKwargs, total=False):
     transitions: TransitionsList
 
 
+_STATE_DEF_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "value",
+        "initial",
+        "final",
+        "parallel",
+        "enter",
+        "exit",
+        "invoke",
+        "donedata",
+        "states",
+        "history",
+        "on",
+        "transitions",
+    }
+)
+_HISTORY_DEF_KEYS: frozenset[str] = frozenset({"name", "value", "type", "on", "transitions"})
+_TRANSITION_DEF_KEYS: frozenset[str] = frozenset(
+    {
+        "target",
+        "event",
+        "internal",
+        "initial",
+        "validators",
+        "cond",
+        "unless",
+        "on",
+        "before",
+        "after",
+    }
+)
+
+
+def _check_unknown_keys(
+    mapping: Mapping[str, Any], allowed: frozenset[str], kind: str, owner: str
+) -> None:
+    unknown = mapping.keys() - allowed
+    if unknown:
+        names = ", ".join(sorted(unknown))
+        raise InvalidDefinition(f"Unknown key(s) in {kind} '{owner}': {names}.")
+
+
 def _collect_paths(
     states: Mapping[str, Mapping[str, Any]],
     prefix: tuple[str, ...],
-    id_to_path: dict[str, tuple[str, ...]],
+    id_to_path: "dict[str, tuple[str, ...] | None]",
 ) -> None:
     for state_id, state_def in states.items():
         path = (*prefix, state_id)
-        id_to_path[state_id] = path
+        id_to_path[state_id] = None if state_id in id_to_path else path
         inner_states = state_def.get("states")
         if inner_states:
             _collect_paths(inner_states, path, id_to_path)
         inner_history = state_def.get("history")
         if inner_history:
             for hist_id in inner_history:
-                id_to_path[hist_id] = (*path, hist_id)
+                h_path = (*path, hist_id)
+                id_to_path[hist_id] = None if hist_id in id_to_path else h_path
 
 
 def _callback_bindings(
@@ -117,39 +163,57 @@ def _callback_bindings(
 
 
 def _resolve_target_refs(
-    target_state_id: "str | None", id_to_path: dict[str, tuple[str, ...]]
+    target_state_id: "str | None", id_to_path: "dict[str, tuple[str, ...] | None]"
 ) -> tuple[StatePathRef, ...]:
     if not target_state_id:
         return ()
     if " " not in target_state_id:
-        path = id_to_path.get(target_state_id)
-        if path is None:
+        if target_state_id not in id_to_path:
             raise InvalidDefinition(f"Unknown target state '{target_state_id}'.")
+        path = id_to_path[target_state_id]
+        if path is None:
+            raise InvalidDefinition(f"Ambiguous target state '{target_state_id}'.")
         return (StatePathRef(path),)
     refs: list[StatePathRef] = []
     for tid in target_state_id.split():
-        path = id_to_path.get(tid)
-        if path is None:
+        if tid not in id_to_path:
             raise InvalidDefinition(f"Unknown target state '{tid}'.")
+        path = id_to_path[tid]
+        if path is None:
+            raise InvalidDefinition(f"Ambiguous target state '{tid}'.")
         refs.append(StatePathRef(path))
     return tuple(refs)
 
 
 def _resolve_dict_transition_events(
-    event_name: "str | None", t_event: "str | None"
-) -> tuple[str, ...]:
+    event_name: "str | None", t_event: Any
+) -> tuple[tuple[str, ...], tuple[EventSpec, ...]]:
     if t_event is None:
         if event_name is None:
-            return ()
+            return (), ()
         if " " not in event_name:
-            return tuple(_expand_event_id(event_name))
+            return tuple(_expand_event_id(event_name)), ()
     raw_parts: list[str] = []
+    inline_specs: list[EventSpec] = []
     if event_name is not None:
         for part in event_name.split():
             raw_parts.extend(_expand_event_id(part))
     if t_event is not None:
-        raw_parts.extend(t_event.split())
-    return tuple(dict.fromkeys(raw_parts))
+        for item in ensure_iterable(t_event):
+            if isinstance(item, Event):
+                for part in item.id.split():
+                    raw_parts.append(part)
+                    inline_specs.append(
+                        EventSpec(
+                            id=part,
+                            name=item._explicit_name,
+                            delay=item._explicit_delay,
+                            internal=item._explicit_internal,
+                        )
+                    )
+            else:
+                raw_parts.extend(str(item).split())
+    return tuple(dict.fromkeys(raw_parts)), tuple(inline_specs)
 
 
 def _extract_transition_callbacks(t_data: TransitionDict) -> tuple[CallbackBinding, ...]:
@@ -192,7 +256,7 @@ def _build_transitions_from_dict(
     on_dict: Mapping[str | None, list[TransitionDict]],
     trans_list: list[TransitionDict],
     *,
-    id_to_path: dict[str, tuple[str, ...]],
+    id_to_path: "dict[str, tuple[str, ...] | None]",
     scope_id: int,
 ) -> tuple[TransitionBlueprint, ...]:
     grouped: Any = on_dict.items()
@@ -200,14 +264,18 @@ def _build_transitions_from_dict(
         grouped = [*grouped, (None, trans_list)]
 
     source_ref = StatePathRef(source_path)
+    owner = ".".join(source_path)
     result: list[TransitionBlueprint] = []
     for event_name, transitions_data in grouped:
         for t_data in transitions_data:
+            _check_unknown_keys(t_data, _TRANSITION_DEF_KEYS, "transition on state", owner)
+            events, inline_specs = _resolve_dict_transition_events(event_name, t_data.get("event"))
             result.append(
                 TransitionBlueprint(
                     source=source_ref,
                     targets=_resolve_target_refs(t_data.get("target"), id_to_path),
-                    events=_resolve_dict_transition_events(event_name, t_data.get("event")),
+                    events=events,
+                    inline_event_specs=inline_specs,
                     internal=bool(t_data.get("internal", False)),
                     initial=bool(t_data.get("initial", False)),
                     callbacks=_extract_transition_callbacks(t_data),
@@ -221,7 +289,7 @@ def _build_state_blueprints(
     states: Mapping[str, Mapping[str, Any]],
     *,
     prefix: tuple[str, ...],
-    id_to_path: dict[str, tuple[str, ...]],
+    id_to_path: "dict[str, tuple[str, ...] | None]",
     parent_scope: int,
 ) -> tuple[tuple[StateBlueprint, ...], list[TransitionBlueprint]]:
     result_states: list[StateBlueprint] = []
@@ -229,6 +297,7 @@ def _build_state_blueprints(
     parent_origin = frozenset({parent_scope})
 
     for state_id, raw_def in states.items():
+        _check_unknown_keys(raw_def, _STATE_DEF_KEYS, "state", state_id)
         path = (*prefix, state_id)
         child_scope = next_scope_id()
 
@@ -248,6 +317,7 @@ def _build_state_blueprints(
         histories: list[HistoryBlueprint] = []
         if inner_history_def:
             for hist_id, h_def in inner_history_def.items():
+                _check_unknown_keys(h_def, _HISTORY_DEF_KEYS, "history state", hist_id)
                 h_path = (*path, hist_id)
                 h_on = h_def.get("on")
                 h_trans_list = h_def.get("transitions")
@@ -311,7 +381,7 @@ def blueprint_from_definition(
     **definition: Any,
 ) -> StateChartBlueprint:
     """Lower a dictionary statechart definition into an immutable :class:`StateChartBlueprint`."""
-    id_to_path: dict[str, tuple[str, ...]] = {}
+    id_to_path: "dict[str, tuple[str, ...] | None]" = {}
     _collect_paths(cast("Mapping[str, Mapping[str, Any]]", states), (), id_to_path)
 
     root_scope = next_scope_id()

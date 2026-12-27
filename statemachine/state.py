@@ -56,7 +56,7 @@ class _ToState(_TransitionBuilder):
         scope = current_body_scope()
         if scope is not None:
             scope.transitions.extend(transitions)
-        if not source._sealed:
+        elif not source._sealed:
             source.transitions.transitions.extend(transitions)
         tl = TransitionList()
         tl.transitions = transitions
@@ -79,7 +79,7 @@ class _FromState(_TransitionBuilder):
             transition = Transition(state, target, **kwargs)
             if scope is not None:
                 scope.transitions.append(transition)
-            if not state._sealed:
+            elif not state._sealed:
                 state.transitions.transitions.append(transition)
             transitions.append(transition)
         tl = TransitionList()
@@ -160,6 +160,33 @@ _STATE_GROUPERS: dict[str, CallbackGroup] = {
     "exit": CallbackGroup.EXIT,
     "invoke": CallbackGroup.INVOKE,
 }
+
+_STATE_RESERVED_ATTRS: frozenset[str] = frozenset(
+    {
+        "name",
+        "value",
+        "id",
+        "initial",
+        "final",
+        "parallel",
+        "parent",
+        "states",
+        "history",
+        "transitions",
+        "enter",
+        "exit",
+        "invoke",
+        "to",
+        "from_",
+        "ancestors",
+        "is_descendant",
+        "is_compound",
+        "is_history",
+        "is_atomic",
+        "is_active",
+        "document_order",
+    }
+)
 
 
 class State:
@@ -255,6 +282,7 @@ class State:
 
     __slots__ = (
         "__dict__",
+        "__weakref__",
         "name",
         "value",
         "_parallel",
@@ -263,7 +291,6 @@ class State:
         "is_atomic",
         "_initial",
         "_final",
-        "is_active",
         "_id",
         "_parent",
         "_sealed",
@@ -307,7 +334,6 @@ class State:
         self.is_atomic = bool(not self.states)
         self._initial = initial
         self._final = final
-        self.is_active = False
         self._id: str = ""
         self._parent: "State | None" = None
         self._sealed: bool = False
@@ -336,6 +362,23 @@ class State:
         self._hash = id(self)
         if self.states or self.history:
             self._init_states()
+
+    def __copy__(self) -> "State":
+        cls = type(self)
+        copied = object.__new__(cls)
+        State.__init__(
+            copied,
+            name=self.name,
+            value=self.value,
+            initial=self._initial,
+            final=self._final,
+            parallel=self._parallel,
+        )
+        for spec in self._specs.items:
+            copied._specs._add(spec, group=spec.group)
+        if self.__dict__:
+            copied.__dict__.update(self.__dict__)
+        return copied
 
     def __getattr__(self, name: str) -> Any:
         group = _STATE_GROUPERS.get(name)
@@ -482,6 +525,7 @@ class State:
         return bool(self.states) and not self.parallel
 
     is_history: bool = False
+    is_active: bool = False
 
     @property
     def parent(self) -> "State | None":
@@ -539,7 +583,6 @@ class _NestedStateShell(State):
         self.is_atomic = not bool(bp.states)
         self._initial = bp.initial
         self._final = bp.final
-        self.is_active = False
         self._id = ""
         self._parent = parent
         self._sealed = True
@@ -576,6 +619,8 @@ class _NestedStateShell(State):
         return stub
 
     def __getattr__(self, name: str) -> Any:
+        if name == "_blueprint" or (name.startswith("__") and name.endswith("__")):
+            raise AttributeError(name)
         bp = self._blueprint
         assert bp is not None
         if name == "states":
@@ -586,6 +631,8 @@ class _NestedStateShell(State):
             h_result = [self._get_history_stub(hist_bp) for hist_bp in bp.history]
             self.history = h_result
             return h_result
+        if name in _STATE_GROUPERS:
+            return super().__getattr__(name)
         for child_bp in bp.states:
             if child_bp.id == name:
                 return self._get_child_stub(child_bp)
@@ -618,6 +665,8 @@ class InstanceState(State):
         # No _init_states(): it would rebind the shared children's ``parent`` to this proxy.
 
     def __getattr__(self, name: str):
+        if name == "_state" or (name.startswith("__") and name.endswith("__")):
+            raise AttributeError(name)
         value = getattr(self._state, name)
         if isinstance(value, State):
             value = self._instance_states.get(value.value, value)
@@ -693,4 +742,3 @@ class HistoryState(State):
     ):
         super().__init__(name=name, value=value)
         self.type = HistoryType(type)
-        self.is_active = False

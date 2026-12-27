@@ -460,22 +460,33 @@ class BaseEngine:
         # Update history
         for info in ordered_states:
             state = info.state
-            for history in state.history:
-                if history.type.is_deep:
-                    history_value = [s for s in self.sm.configuration if s.is_descendant(state)]
-                else:  # shallow history
-                    history_value = [s for s in self.sm.configuration if s._parent == state]
-
-                self._debug(
-                    "%s Saving '%s.%s' history state: '%s'",
-                    self._log_id,
-                    state,
-                    history,
-                    [s.id for s in history_value],
-                )
-                self.sm.history_values[history.value] = history_value
+            if state.history:
+                self._record_history(state)
+        if self._root.history and any(info.state._parent is self._root for info in ordered_states):
+            targeted_histories = {
+                target for t in enabled_transitions for target in t._targets if target.is_history
+            }
+            self._record_history(self._root, skip=targeted_histories)
 
         return ordered_states, result
+
+    def _record_history(self, state: State, *, skip: "set[State] | None" = None) -> None:
+        for history in state.history:
+            if skip and history in skip:
+                continue
+            if history.type.is_deep:
+                history_value = [s for s in self.sm.configuration if s.is_descendant(state)]
+            else:  # shallow history
+                history_value = [s for s in self.sm.configuration if s._parent == state]
+
+            self._debug(
+                "%s Saving '%s.%s' history state: '%s'",
+                self._log_id,
+                state,
+                history,
+                [s.id for s in history_value],
+            )
+            self.sm.history_values[history.value] = history_value
 
     def _remove_state_from_configuration(self, state: State):
         """Remove a state from the configuration if not using atomic updates."""

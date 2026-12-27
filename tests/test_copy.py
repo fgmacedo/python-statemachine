@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import logging
 import pickle
 from copy import deepcopy
@@ -213,3 +214,63 @@ def test_prepare_key_is_not_pickled():
     sm = PreparedSM()
 
     assert sm._engine._prepare_key.encode() not in pickle.dumps(sm)
+
+
+class _PicklableCompoundChart(StateChart):
+    class shire(State.Compound, initial=True):
+        bag_end = State(initial=True)
+        pub = State(final=True)
+        walk = bag_end.to(pub)
+
+    done = State(final=True)
+    leave = shire.to(done)
+
+
+class _PicklableModel:
+    def __init__(self):
+        self.saved_target = None
+
+
+async def test_copy_template_state_used_twice_in_same_body(sm_runner):
+    log: list[str] = []
+    template = State(enter=lambda: log.append("entered"))
+
+    class TwoCopies(StateChart):
+        first = copy.copy(template)
+        first._initial = True
+        second = copy.copy(template)
+        second._final = True
+        go = first.to(second)
+
+    sm = await sm_runner.start(TwoCopies)
+    await sm_runner.send(sm, "go")
+    assert log == ["entered", "entered"]
+
+
+def test_copy_deepcopy_and_pickle_on_states_transitions_and_shells():
+    model = _PicklableModel()
+    sm = _PicklableCompoundChart(model=model)
+    model.saved_target = _PicklableCompoundChart.shire.pub
+
+    assert copy.copy(_PicklableCompoundChart.shire) is not None
+    assert copy.deepcopy(_PicklableCompoundChart.shire) is not None
+    assert copy.deepcopy(sm.shire) is not None
+    assert copy.deepcopy(_PicklableCompoundChart.shire.transitions[0]) is not None
+    assert copy.deepcopy(model).saved_target == _PicklableCompoundChart.shire.pub
+
+    unpickled_state = pickle.loads(pickle.dumps(_PicklableCompoundChart.shire))
+    assert unpickled_state.id == "shire"
+    unpickled_model = pickle.loads(pickle.dumps(model))
+    assert unpickled_model.saved_target == _PicklableCompoundChart.shire.pub
+
+    bundle = States({"a": State(initial=True), "b": State(final=True)})
+    assert copy.deepcopy(bundle).a.initial is True
+    assert pickle.loads(pickle.dumps(bundle)).b.final is True
+
+    class standalone_box(State.Compound):
+        a = State(initial=True)
+        b = State(final=True)
+        go = a.to(b)
+
+    copied_shell = copy.deepcopy(standalone_box)
+    assert copied_shell.a.id == "a"

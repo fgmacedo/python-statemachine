@@ -201,17 +201,17 @@ class Listeners:
                 continue
 
             if isinstance(func, Event):
-                if allow_events:
+                if allow_events and func.id == name:
                     event_matches.append((key, partial(event_method, func)))
                 continue
 
             callable_matches.append((key, partial(callable_method, func)))
 
-        if callable_matches:
+        if callable_matches or event_matches:
             yield from callable_matches
-            yield from attr_matches
-        elif event_matches:
             yield from event_matches
+            if callable_matches:
+                yield from attr_matches
         else:
             yield from attr_matches
 

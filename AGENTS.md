@@ -14,8 +14,9 @@ Django integration, diagram generation, and a flexible callback/listener system.
 ## Architecture
 
 - `statemachine.py` — Core `StateMachine` and `StateChart` classes
-- `blueprint.py` — `BodyScope` (PEP 3115 `__prepare__` + call-stack lookup), immutable Blueprint IR (`StateChartBlueprint`, `StateBlueprint`, `HistoryBlueprint`, `TransitionBlueprint`, `EventSpec`), unified `read_body_blueprint()`, and diamond-safe `merge_mro_blueprints()`
-- `compiler.py` — Single `compile_blueprint()` materializing fresh, sealed runtime state graphs with internal `RootState` and uniform tree-wide validation
+- `_body_scope.py` — `BodyScope` (PEP 3115 `__prepare__` + call-stack lookup) and decorator attachment records
+- `blueprint.py` — Immutable Blueprint IR (`StateChartBlueprint`, `StateBlueprint`, `HistoryBlueprint`, `TransitionBlueprint`, `EventSpec`), unified `read_body_blueprint()`, and diamond-safe `merge_mro_blueprints()`
+- `compiler.py` — Single `compile_blueprint()` materializing fresh, sealed runtime state graphs with an internal root `State` (`_is_root=True`) and uniform tree-wide validation
 - `factory.py` — Thin `StateMachineMetaclass` coordinating `__prepare__`, MRO blueprint resolution, protected API surface (`_PROTECTED_API_ATTRS`), and publishing compiled states/events/methods
 - `state.py` / `event.py` — Descriptor-based `State` (with `State.Compound`/`State.Parallel` via `NestedStateFactory`) and `Event` definitions
 - `transition.py` / `transition_list.py` — Transition logic and composition (`|` operator)

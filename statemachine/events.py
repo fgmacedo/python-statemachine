@@ -1,6 +1,4 @@
 from .event import Event
-from .exceptions import InvalidDefinition
-from .i18n import _
 from .utils import ensure_iterable
 
 
@@ -28,13 +26,6 @@ class Events:
 
         unprepared = ensure_iterable(events)
         for events in unprepared:
-            if isinstance(events, Event) and events._transitions is not None:
-                raise InvalidDefinition(
-                    _(
-                        "Cannot pass an Event with transitions as the 'event' parameter "
-                        "of another transition."
-                    )
-                )
             for event in events.split(" "):
                 if not event or event in self._items:
                     continue

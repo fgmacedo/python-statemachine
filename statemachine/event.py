@@ -172,6 +172,13 @@ class Event(AddCallbacksMixin, str):
                     )
                 )
                 return callback
+            if self._has_real_id:
+                raise InvalidDefinition(
+                    _(
+                        "Cannot attach decorator callback '{}' to compiled event '{}' "
+                        "outside a class body."
+                    ).format(callback, self.id)
+                )
             raise InvalidDefinition(
                 _("Cannot add callback '{}' to an event with no transitions.").format(callback)
             )

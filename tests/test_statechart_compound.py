@@ -1293,3 +1293,105 @@ class TestSubclassingCompoundWithCallbacks:
         sm = await sm_runner.start(Child)
         await sm_runner.send(sm, "kindle")
         assert log == ["base"]
+
+
+class TestCompoundShellAndBodyIsolation:
+    """Nested compound shell APIs, reserved child names, and body scope isolation."""
+
+    async def test_spec_list_grouper_add_on_nested_compound_shell(self, sm_runner):
+        log: list[str] = []
+
+        class Outer(StateChart):
+            class box(State.Compound, initial=True):
+                a = State(initial=True)
+                b = State(final=True)
+                go = a.to(b)
+
+            box.enter.add(lambda: log.append("entered_box"))
+
+        sm = await sm_runner.start(Outer)
+        assert log == ["entered_box"]
+        await sm_runner.send(sm, "go")
+        assert "b" in sm.configuration_values
+
+    async def test_nested_child_named_parent_and_enter_do_not_clobber_state_api(self, sm_runner):
+        from statemachine import HistoryState
+
+        log: list[str] = []
+
+        class WeirdNames(StateChart):
+            class room(State.Compound, initial=True):
+                parent = State(initial=True)
+                enter = State()
+                states = HistoryState()
+                states.to(parent)
+                go = parent.to(enter)
+                back = enter.to(states)
+
+            room.enter.add(lambda: log.append("room_entered"))
+
+        assert WeirdNames.room.parent is None
+        assert len(WeirdNames.room.states) == 2
+        sm = await sm_runner.start(WeirdNames)
+        assert log == ["room_entered"]
+        assert {"room", "parent"} <= set(sm.configuration_values)
+        await sm_runner.send(sm, "go")
+        assert {"room", "enter"} <= set(sm.configuration_values)
+
+    async def test_compound_kwargs_accept_any_iterable(self, sm_runner):
+        log: list[str] = []
+
+        class IterKwargs(StateChart):
+            class box(State.Compound, enter={lambda: log.append("entered")}):
+                a = State(initial=True)
+                b = State(final=True)
+                go = a.to(b)
+
+        await sm_runner.start(IterKwargs)
+        assert log == ["entered"]
+
+    async def test_body_scope_does_not_leak_when_exception_caught_in_class_body(self, sm_runner):
+        class Base(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+        caught = []
+
+        class Outer(Base):
+            c = State(final=True)
+            try:
+
+                class bad(State.Compound):
+                    x = State(initial=True)
+                    raise ValueError("oops")
+            except ValueError as err:
+                caught.append(err)
+                c.from_.any(event="abort")
+
+        assert len(caught) == 1
+        sm = await sm_runner.start(Outer)
+        await sm_runner.send(sm, "abort")
+        assert set(sm.configuration_values) == {"c"}
+
+    async def test_helper_creating_child_chart_in_invoke_does_not_leak_bare_transitions(
+        self, sm_runner
+    ):
+        def make_child_chart():
+            c1 = State(initial=True)
+            c2 = State(final=True)
+            return type("Child", (StateChart,), {"c1": c1, "c2": c2, "go": c1.to(c2)})
+
+        class Parent(StateChart):
+            class active(State.Compound, initial=True, invoke=make_child_chart()):
+                p1 = State(initial=True)
+                p2 = State(final=True)
+                step = p1.to(p2)
+
+            done = State(final=True)
+            finish = active.to(done)
+
+        sm = await sm_runner.start(Parent)
+        assert {"active", "p1"} <= set(sm.configuration_values)
+        await sm_runner.send(sm, "step")
+        assert {"active", "p2"} <= set(sm.configuration_values)

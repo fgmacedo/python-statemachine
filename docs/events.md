@@ -277,13 +277,11 @@ True
 
 ```
 
-The `event` parameter accepts a string, an `Event` instance (without its own
-transitions), a reference to a previously declared `Event` (like `slowdown`
-above), or a **list** of any of these. Passing an `Event` that already carries
-transitions into `event=`, or declaring the same event id with contradictory
-explicit `name`, `delay`, or `internal` settings, raises `InvalidDefinition`. A
-space-separated string is also accepted and split into individual events
-automatically:
+The `event` parameter accepts a string, an `Event` instance, a reference to a
+previously declared `Event` (like `slowdown` above), or a **list** of any of
+these. Declaring the same event id with contradictory explicit `name`, `delay`,
+or `internal` settings raises `InvalidDefinition`. A space-separated string is
+also accepted and split into individual events automatically:
 
 ```py
 >>> class MultiEvent(StateChart):

@@ -23,6 +23,29 @@ from .event import Event
 from .exceptions import InvalidDefinition
 from .i18n import _
 from .state import State
+from .transition import Transition
+from .transition_list import TransitionList
+
+_CALLBACK_SKIP_ATTRS: frozenset[str] = frozenset(
+    {
+        "_abstract",
+        "_events",
+        "_protected_attrs",
+        "_specs",
+        "_class_listeners",
+        "_root_state",
+        "__blueprint__",
+        "__own_blueprint__",
+        "model",
+        "state_field",
+        "start_value",
+        "initial_state",
+        "final_states",
+        "states",
+        "states_map",
+        "send",
+    }
+)
 
 _PROTECTED_API_ATTRS: frozenset[str] = frozenset(
     {
@@ -116,7 +139,14 @@ def _collect_mro_ancestors(cls: type) -> list[tuple[type, StateBlueprint]]:
             continue
         own_bp = base.__dict__.get("__own_blueprint__")
         if isinstance(own_bp, StateBlueprint):
-            if own_bp.states or own_bp.history or own_bp.transitions or own_bp.events:
+            if (
+                own_bp.states
+                or own_bp.history
+                or own_bp.transitions
+                or own_bp.events
+                or own_bp.state_callbacks
+                or own_bp.event_callbacks
+            ):
                 ancestors.append((base, own_bp))
         elif has_statechart_declarations(base.__dict__):
             mixin_bp, _ = read_body_blueprint(
@@ -146,6 +176,23 @@ class StateMachineMetaclass(type):
     @classmethod
     def __prepare__(mcs, _name, _bases, /, **kwargs):  # type: ignore[override]
         return push_body_scope()
+
+    def __new__(mcs, name: str, bases: tuple[type], attrs: dict[str, Any]):
+        shadowed = _PROTECTED_API_ATTRS & attrs.keys()
+        if shadowed:
+            class_attrs = {
+                k: v
+                for k, v in attrs.items()
+                if not (
+                    k in shadowed
+                    and (
+                        isinstance(v, (State, Event, Transition, TransitionList))
+                        or getattr(v, "is_event", False)
+                    )
+                )
+            }
+            return super().__new__(mcs, name, bases, class_attrs)
+        return super().__new__(mcs, name, bases, attrs)
 
     def __init__(
         cls,
@@ -234,10 +281,10 @@ class StateMachineMetaclass(type):
         cls._publish_events(compiled, attrs)
 
         if compiled.abstract:
-            cls._protected_attrs = _PROTECTED_API_ATTRS
+            cls._protected_attrs = _CALLBACK_SKIP_ATTRS
             return
 
-        cls._protected_attrs = _PROTECTED_API_ATTRS | cls.states._states.keys()
+        cls._protected_attrs = _CALLBACK_SKIP_ATTRS | cls.states._states.keys()
 
         if compiled.nested_methods:
             inherited_nested = _collect_inherited_nested_callables(cls)
@@ -251,16 +298,7 @@ class StateMachineMetaclass(type):
         history_default_attrs: list[str],
     ) -> None:
         for attr_name in history_default_attrs:
-            delattr(cls, attr_name)
-        shadowed = _PROTECTED_API_ATTRS & attrs.keys()
-        if shadowed:
-            declared_names = (
-                compiled.states._states.keys()
-                | {h.id for h in compiled.root.history}
-                | compiled.events.keys()
-                | compiled.event_aliases.keys()
-            )
-            for attr_name in declared_names & shadowed:
+            if attr_name in cls.__dict__:
                 delattr(cls, attr_name)
 
     def _publish_states(cls, compiled: CompiledStateChart) -> None:

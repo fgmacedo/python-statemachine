@@ -18,6 +18,7 @@ from statemachine.blueprint import TransitionBlueprint
 from statemachine.compiler import compile_blueprint
 from statemachine.exceptions import InvalidDefinition
 from statemachine.exceptions import TransitionNotAllowed
+from statemachine.factory import _PROTECTED_API_ATTRS
 from statemachine.spec_parser import names_in_boolean_expr
 from statemachine.states import States
 
@@ -332,10 +333,17 @@ class TestStrictStructuralValidation:
             build({"a": a, "b": b})
 
     @pytest.mark.parametrize("build", BODY_BUILDERS)
-    def test_event_with_transitions_passed_as_event_parameter_rejected(self, build):
+    async def test_event_with_transitions_reused_as_event_parameter(self, build, sm_runner):
         a, b, c = State(initial=True), State(), State(final=True)
-        with pytest.raises(InvalidDefinition, match="transitions"):
-            a.to(b, event=Event(b.to(c), id="go"))
+        slow = Event(a.to(b))
+        b.to(c, event=slow)
+        cls = build({"a": a, "b": b, "c": c, "slow": slow})
+        assert [e.id for e in cls.events] == ["slow"]
+        sm = await sm_runner.start(cls)
+        await sm_runner.send(sm, "slow")
+        assert _active_leaf(sm) == {"b"}
+        await sm_runner.send(sm, "slow")
+        assert _active_leaf(sm) == {"c"}
 
     @pytest.mark.parametrize("build", BODY_BUILDERS)
     def test_conflicting_explicit_event_metadata_rejected(self, build):
@@ -430,18 +438,33 @@ class TestStrictStructuralValidation:
             def late_cb(self):
                 pass
 
-    def test_history_state_directly_in_parallel_rejected(self):
-        with pytest.raises(InvalidDefinition, match="parallel"):
+    async def test_history_state_directly_in_parallel_restores_regions(self, sm_runner):
+        class ParallelHistory(StateChart):
+            class work(State.Parallel, initial=True):
+                h = HistoryState(type="deep")
 
-            class BadParallel(StateChart):
-                class p(State.Parallel):
-                    h = HistoryState()
+                class r1(State.Compound):
+                    a1 = State(initial=True)
+                    a2 = State()
+                    step1 = a1.to(a2)
 
-                    class r1(State.Compound):
-                        a = State(initial=True)
+                class r2(State.Compound):
+                    b1 = State(initial=True)
+                    b2 = State()
+                    step2 = b1.to(b2)
 
-                    class r2(State.Compound):
-                        b = State(initial=True)
+            paused = State()
+            pause = work.to(paused)
+            resume = paused.to(work.h)
+
+        sm = await sm_runner.start(ParallelHistory)
+        await sm_runner.send(sm, "step1")
+        await sm_runner.send(sm, "step2")
+        assert {"a2", "b2"} <= set(sm.configuration_values)
+        await sm_runner.send(sm, "pause")
+        assert set(sm.configuration_values) == {"paused"}
+        await sm_runner.send(sm, "resume")
+        assert {"a2", "b2"} <= set(sm.configuration_values)
 
     @pytest.mark.parametrize("build", BODY_BUILDERS)
     def test_history_default_transition_cannot_have_event_or_guard_or_multiple(self, build):
@@ -478,32 +501,44 @@ class TestStrictStructuralValidation:
 class TestTopLevelHistoryState:
     """UML 2.5 allows HistoryState in the top-level region (root compound state)."""
 
-    async def test_top_level_history_takes_default_transition_and_runs_action(self, sm_runner):
+    async def test_top_level_history_takes_default_before_record_and_restores_after(
+        self, sm_runner
+    ):
         log: list[str] = []
 
         class Lamp(StateChart):
             h = HistoryState()
             off = State(initial=True)
+            dim = State(final=True)
             on = State()
 
-            @h.to(off)
+            @h.to(dim)
             def default(self):
                 log.append("default")
 
+            jump_h = off.to(h)
             press = off.to(on)
             reset = on.to(h)
 
         # `default` on a history state declares no event.
-        assert [e.id for e in Lamp.events] == ["press", "reset"]
+        assert [e.id for e in Lamp.events] == ["jump_h", "press", "reset"]
         assert not hasattr(Lamp, "default")
 
-        sm = await sm_runner.start(Lamp)
-        assert set(sm.configuration_values) == {"off"}
-        await sm_runner.send(sm, "press")
-        assert set(sm.configuration_values) == {"on"}
-        await sm_runner.send(sm, "reset")
-        assert set(sm.configuration_values) == {"off"}
+        # Transitioning to h before any top-level exit takes the default transition.
+        sm1 = await sm_runner.start(Lamp)
+        assert set(sm1.configuration_values) == {"off"}
+        await sm_runner.send(sm1, "jump_h")
+        assert set(sm1.configuration_values) == {"dim"}
         assert log == ["default"]
+
+        # Exiting off -> on records root history [off], so on -> h restores off (not dim).
+        log.clear()
+        sm2 = await sm_runner.start(Lamp)
+        await sm_runner.send(sm2, "press")
+        assert set(sm2.configuration_values) == {"on"}
+        await sm_runner.send(sm2, "reset")
+        assert set(sm2.configuration_values) == {"off"}
+        assert log == []
 
     async def test_top_level_history_first_is_not_picked_as_implicit_initial(self, sm_runner):
         class Lamp(StateChart):
@@ -832,3 +867,127 @@ class TestNamespaceAndCallbacks:
         assert len(combined) == 2
         tl1.add_transitions(tl2)
         assert len(tl1) == 2
+
+    async def test_guards_can_read_runtime_machine_properties(self, sm_runner):
+        class GuardProps(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b, cond="current_state_value and configuration_values and allowed_events")
+
+        sm = await sm_runner.start(GuardProps)
+        await sm_runner.send(sm, "go")
+        assert set(sm.configuration_values) == {"b"}
+
+    @pytest.mark.parametrize(
+        "name",
+        sorted(n for n in _PROTECTED_API_ATTRS if not (n.startswith("__") and n.endswith("__"))),
+    )
+    async def test_every_protected_api_name_works_as_state_and_event(self, name, sm_runner):
+        ns_state = {
+            name: State(initial=True),
+            "other": State(final=True),
+        }
+        ns_state["advance"] = ns_state[name].to(ns_state["other"])
+        cls_state = type(f"State_{name}", (StateChart,), ns_state)
+        sm_s = await sm_runner.start(cls_state)
+        assert name in sm_s.configuration_values
+        await sm_runner.send(sm_s, "advance")
+        assert set(sm_s.configuration_values) == {"other"}
+
+        s1 = State(initial=True)
+        s2 = State(final=True)
+        cls_event = type(f"Event_{name}", (StateChart,), {"s1": s1, "s2": s2, name: s1.to(s2)})
+        sm_e = await sm_runner.start(cls_event)
+        await sm_runner.send(sm_e, name)
+        assert set(sm_e.configuration_values) == {"s2"}
+
+    async def test_protected_metaclass_attrs_and_top_level_protected_history(self, sm_runner):
+        class EventNamedStatesMap(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            states_map = a.to(b)
+
+        assert set(EventNamedStatesMap.states_map) == {"a", "b"}
+        sm = await sm_runner.start(EventNamedStatesMap)
+        await sm_runner.send(sm, "states_map")
+        assert set(sm.configuration_values) == {"b"}
+
+        class ProtectedNames(StateChart):
+            name = State(initial=True)
+            id = State(final=True)
+            model = HistoryState()
+            send = model.to(name)
+            go = name.to(id)
+
+        assert ProtectedNames.name == "ProtectedNames"
+        assert ProtectedNames.id == "protectednames"
+        assert not hasattr(ProtectedNames, "model")
+        assert callable(ProtectedNames.send)
+        sm2 = await sm_runner.start(ProtectedNames)
+        await sm_runner.send(sm2, "go")
+        assert set(sm2.configuration_values) == {"id"}
+
+    def test_graph_validation_multi_target_and_undefaulted_top_level_history(self):
+        from statemachine.io import create_machine_class_from_definition
+
+        cls = create_machine_class_from_definition(
+            "MultiTargetReachable",
+            states={
+                "start": {"initial": True, "on": {"go": [{"target": "a2 b2"}]}},
+                "p": {
+                    "parallel": True,
+                    "states": {
+                        "r1": {"states": {"a1": {"initial": True}, "a2": {"final": True}}},
+                        "r2": {"states": {"b1": {"initial": True}, "b2": {"final": True}}},
+                    },
+                    "on": {"reset": [{"target": "start"}]},
+                },
+            },
+            validate_disconnected_states=True,
+            validate_trap_states=False,
+            validate_final_reachability=False,
+        )
+        assert {"a2", "b2"} <= set(cls.states_map)
+
+        class TopHistReachable(StateChart):
+            validate_trap_states = False
+            off = State(initial=True)
+            on = State()
+            done = State(final=True)
+            h = HistoryState()
+
+            press = off.to(on)
+            finish = off.to(done)
+            reset = on.to(h)
+
+        assert TopHistReachable.initial_state.id == "off"
+
+    def test_read_body_blueprint_reuses_tokenless_io_state_blueprint(self):
+        from statemachine.blueprint import _all_descendant_tokens
+        from statemachine.blueprint import read_body_blueprint
+        from statemachine.io import create_machine_class_from_definition
+
+        IOBase = create_machine_class_from_definition(
+            "IOCompoundBase",
+            states={
+                "outer": {
+                    "initial": True,
+                    "states": {
+                        "x": {"initial": True, "on": {"step": [{"target": "y"}]}},
+                        "y": {},
+                    },
+                    "history": {"h": {"type": "shallow"}},
+                    "on": {"leave": [{"target": "end"}]},
+                },
+                "end": {"final": True},
+            },
+            validate_trap_states=False,
+        )
+        io_outer_bp = IOBase.__blueprint__.root.states[0]
+        assert _all_descendant_tokens(io_outer_bp) == set()
+        stub_io_outer = State()
+        stub_io_outer._blueprint = io_outer_bp
+        bp_reused, _ = read_body_blueprint(
+            state_id="__root__", attrs={"outer": stub_io_outer}, nested=False
+        )
+        assert bp_reused.states[0].id == "outer"

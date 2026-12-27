@@ -150,13 +150,39 @@ class SpecListGrouper:
         self.key = group.build_key(list)
 
     def add(self, callbacks, **kwargs):
+        if self.list._sealed:
+            if callbacks is None:
+                return self
+            from ._body_scope import CallbackAttachment
+            from ._body_scope import current_body_scope
+
+            scope = current_body_scope()
+            if scope is None or self.list._owner is None:
+                from .exceptions import InvalidDefinition
+
+                raise InvalidDefinition(
+                    _("Cannot attach callback to a sealed state outside a class body.")
+                )
+            priority = kwargs.get("priority", CallbackPriority.INLINE)
+            expected_value = kwargs.get("expected_value")
+            for callback in ensure_iterable(callbacks):
+                scope.record_callback(
+                    CallbackAttachment(
+                        target=self.list._owner,
+                        group=self.group,
+                        func=callback,
+                        priority=priority,
+                        expected_value=expected_value,
+                    )
+                )
+            return self
         self.list.add(callbacks, group=self.group, **kwargs)
         return self
 
     def __call__(self, callback):
         if self.list._sealed:
-            from .blueprint import CallbackAttachment
-            from .blueprint import current_body_scope
+            from ._body_scope import CallbackAttachment
+            from ._body_scope import current_body_scope
 
             scope = current_body_scope()
             if scope is None or self.list._owner is None:

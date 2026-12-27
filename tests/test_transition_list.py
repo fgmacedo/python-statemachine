@@ -5,6 +5,7 @@ from statemachine.transition import Transition
 from statemachine.transition_list import TransitionList
 
 from statemachine import State
+from statemachine import StateChart
 
 
 def test_transition_list_or_operator():
@@ -103,3 +104,17 @@ def test_transition_list_call_with_non_callable_raises():
 
     with pytest.raises(TypeError, match="only supports the decorator syntax"):
         tl("not_a_callable", "extra_arg")
+
+
+async def test_transition_list_add_event_in_class_body(sm_runner):
+    class MultiEvent(StateChart):
+        a = State(initial=True)
+        b = State(final=True)
+
+        go = a.to(b)
+        go.add_event("alt")
+
+    assert {"go", "alt"} == {e.id for e in MultiEvent.events}
+    sm = await sm_runner.start(MultiEvent)
+    await sm_runner.send(sm, "alt")
+    assert set(sm.configuration_values) == {"b"}

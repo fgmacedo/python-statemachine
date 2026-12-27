@@ -1,3 +1,4 @@
+from itertools import count
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -13,6 +14,9 @@ from .i18n import _
 if TYPE_CHECKING:
     from .statemachine import State
 
+
+_transition_order_gen = count(1)
+_next_transition_order = _transition_order_gen.__next__
 
 _TRANSITION_GROUPERS: dict[str, CallbackGroup] = {
     "validators": CallbackGroup.VALIDATOR,
@@ -54,6 +58,7 @@ class Transition:
     """
 
     __slots__ = (
+        "__weakref__",
         "source",
         "_targets",
         "internal",
@@ -61,6 +66,7 @@ class Transition:
         "is_self",
         "_events",
         "_specs",
+        "_order",
         "validators",
         "before",
         "on",
@@ -116,6 +122,7 @@ class Transition:
 
         self._events = Events() if event is None else Events().add(event)
         self._specs = CallbackSpecList()
+        self._order: int = _next_transition_order()
         if (
             validators is not None
             or before is not None

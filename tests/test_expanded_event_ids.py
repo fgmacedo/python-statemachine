@@ -52,8 +52,6 @@ NESTED = [pytest.param(False, id="top-level"), pytest.param(True, id="nested")]
 
 def build_chart(attr, declare, nested):
     """Build a chart where ``attr`` holds the declaration of ``bag_end -> green_dragon``."""
-    if nested and declare is declare_then_reference:
-        pytest.skip("an Event with no transitions is not supported inside a nested body")
     bag_end = State(initial=True)
     green_dragon = State(final=True)
     body = {"bag_end": bag_end, "green_dragon": green_dragon, attr: declare(bag_end, green_dragon)}
