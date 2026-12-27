@@ -117,8 +117,20 @@ class Transition:
                 ).format(source=source, target=first_target)
             )
 
-        if initial and (cond or unless or event):
-            raise InvalidDefinition("Initial transitions should not have conditions or events.")
+        if initial:
+            if cond or unless or event or validators:
+                raise InvalidDefinition(
+                    _("Initial transitions should not have conditions or events.")
+                )
+            if before or after:
+                raise InvalidDefinition(
+                    _(
+                        "Initial transitions do not support 'before' or 'after' callbacks; "
+                        "use 'on'."
+                    )
+                )
+            if internal:
+                raise InvalidDefinition(_("Initial transitions cannot be marked internal."))
 
         self._events = Events() if event is None else Events().add(event)
         self._specs = CallbackSpecList()
@@ -194,6 +206,12 @@ class Transition:
 
     def _setup(self):
         specs = self._specs
+        if self.initial:
+            specs._add_convention(
+                f"on_init_{self.source.id}", CallbackGroup.ON, CallbackPriority.NAMING
+            )
+            return
+
         events = self._events._items
         if not specs.items and len(events) == 1 and events[0] != "transition":
             event = events[0]

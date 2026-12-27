@@ -77,7 +77,7 @@ def parse_scxml(scxml_content: str) -> StateMachineDefinition:  # noqa: C901
     name = scxml.get("name")
 
     initial_states = _parse_initial(scxml.get("initial"))
-    all_initial_states = set(initial_states)
+    top_initial_states = set(initial_states)
 
     definition = StateMachineDefinition(name=name, initial_states=initial_states)
 
@@ -89,17 +89,21 @@ def parse_scxml(scxml_content: str) -> StateMachineDefinition:  # noqa: C901
     # Parse states
     for state_elem in scxml:
         if state_elem.tag == "state":
-            state = parse_state(state_elem, all_initial_states)
+            state = parse_state(state_elem, initial=state_elem.get("id") in top_initial_states)
             definition.states[state.id] = state
         elif state_elem.tag == "final":
-            state = parse_state(state_elem, all_initial_states, is_final=True)
+            state = parse_state(
+                state_elem, initial=state_elem.get("id") in top_initial_states, is_final=True
+            )
             definition.states[state.id] = state
         elif state_elem.tag == "parallel":
-            state = parse_state(state_elem, all_initial_states, is_parallel=True)
+            state = parse_state(
+                state_elem, initial=state_elem.get("id") in top_initial_states, is_parallel=True
+            )
             definition.states[state.id] = state
 
     # If no initial state was specified, pick the first state
-    if not all_initial_states and definition.states:
+    if not top_initial_states and definition.states:
         first_state = next(iter(definition.states.keys()))
         definition.initial_states = [first_state]
         definition.states[first_state].initial = True
@@ -173,7 +177,7 @@ def parse_history(state_elem: ET.Element) -> HistoryState:
 
 def parse_state(  # noqa: C901
     state_elem: ET.Element,
-    initial_states: set[str],
+    initial: bool = False,
     is_final: bool = False,
     is_parallel: bool = False,
 ) -> State:
@@ -184,7 +188,6 @@ def parse_state(  # noqa: C901
 
         state_id = f"__auto_{uuid4().hex[:8]}"
 
-    initial = state_id in initial_states
     state = State(id=state_id, initial=initial, final=is_final, parallel=is_parallel)
 
     # Parse onentry actions
@@ -204,33 +207,30 @@ def parse_state(  # noqa: C901
         state.transitions.append(transition)
 
     # Parse child states — handle initial attribute and <initial> element
-    # Per SCXML spec, the initial attribute is equivalent to an <initial> element
-    # with a <transition> whose target is the attribute value.
+    # Per SCXML §3.3, a state must not specify both an initial attribute and an <initial> element.
     initial_attr = state_elem.get("initial")
-    if initial_attr:
-        initial_states.update(_parse_initial(initial_attr))
-
     initial_elem = state_elem.find("initial")
+    if initial_attr and initial_elem is not None:
+        raise InvalidDefinition(
+            f"State '{state_id}' cannot have both an 'initial' attribute and an <initial> element."
+        )
     if initial_elem is not None:
         for trans_elem in initial_elem.findall("transition"):
             transition = parse_transition(trans_elem, initial=True)
             state.transitions.append(transition)
-            initial_states.update(_parse_initial(trans_elem.get("target")))
     elif initial_attr:
         # Convert initial attribute to an initial transition
         transition = Transition(target=initial_attr, initial=True)
         state.transitions.append(transition)
 
     for child_state_elem in state_elem.findall("state"):
-        child_state = parse_state(child_state_elem, initial_states=initial_states)
+        child_state = parse_state(child_state_elem)
         state.states[child_state.id] = child_state
     for child_state_elem in state_elem.findall("final"):
-        child_state = parse_state(child_state_elem, initial_states=initial_states, is_final=True)
+        child_state = parse_state(child_state_elem, is_final=True)
         state.states[child_state.id] = child_state
     for child_state_elem in state_elem.findall("parallel"):
-        child_state = parse_state(
-            child_state_elem, initial_states=initial_states, is_parallel=True
-        )
+        child_state = parse_state(child_state_elem, is_parallel=True)
         state.states[child_state.id] = child_state
     for child_state_elem in state_elem.findall("history"):
         child_history_state = parse_history(child_state_elem)

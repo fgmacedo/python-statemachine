@@ -1,4 +1,5 @@
 import warnings
+from collections.abc import Iterable
 from collections.abc import MutableSet
 from inspect import isawaitable
 from typing import TYPE_CHECKING
@@ -9,6 +10,8 @@ from typing import cast
 
 from statemachine.orderedset import OrderedSet
 
+from .callback_names import check_callback_names
+from .callback_names import is_convention_callable
 from .callbacks import SPECS_ALL
 from .callbacks import SPECS_SAFE
 from .callbacks import CallbackSpecList
@@ -137,6 +140,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     _protected_attrs: frozenset[str]
     _specs: CallbackSpecList
     _class_listeners: list[Any]
+    _ambiguous_callback_names: frozenset[str]
     _root_state: "State"
     _scoped_specs: "dict[int, tuple[str, dict[str, Any]]]"
 
@@ -281,9 +285,9 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
         # _listeners already contained both class-level and runtime listeners
         # when serialized, so just re-register them all.
-        self._register_callbacks([])
+        self._register_callbacks([], check_names=False)
         if listeners:
-            self.add_listener(*listeners.values())
+            self._attach_listeners(listeners.values(), check_names=False)
         self._engine = self._get_engine()
         self._engine.start()
 
@@ -324,13 +328,16 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
         return self
 
-    def _register_callbacks(self, listeners: list[object]):
-        self._listeners.update({id(listener): listener for listener in listeners})
-        machine_listener = Listener.from_obj(self, skip_attrs=self._protected_attrs)
+    def _register_callbacks(self, listeners: list[object], check_names: bool = True):
         tail_listeners = (
             Listener.from_obj(self.model, skip_attrs={self.state_field}),
             *(Listener.from_obj(listener) for listener in listeners),
         )
+        if check_names:
+            self._check_instance_callback_names(stacklevel=3)
+            self._check_listener_names(tail_listeners, stacklevel=3)
+        self._listeners.update({id(listener): listener for listener in listeners})
+        machine_listener = Listener.from_obj(self, skip_attrs=self._protected_attrs)
         base_listeners = Listeners.from_listeners((machine_listener, *tail_listeners))
 
         if not self._scoped_specs:
@@ -392,11 +399,47 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
             :ref:`listeners`.
         """
+        return self._attach_listeners(listeners, check_names=True)
+
+    def _attach_listeners(self, listeners: "Iterable[object]", check_names: bool):
+        listeners = list(listeners)
+        added = [Listener.from_obj(listener) for listener in listeners]
+        if check_names:
+            self._check_listener_names(added, stacklevel=3)
         self._listeners.update({id(listener): listener for listener in listeners})
         return self._add_listener(
-            Listeners.from_listeners(Listener.from_obj(listener) for listener in listeners),
+            Listeners.from_listeners(added),
             allowed_references=SPECS_SAFE,
         )
+
+    def _check_instance_callback_names(self, stacklevel: int):
+        ambiguous = self._ambiguous_callback_names
+        if not ambiguous:
+            return
+        cls = type(self)
+        own_attrs = vars(self)
+        dynamic = [
+            name
+            for name in ambiguous
+            if (name in own_attrs or isinstance(getattr(cls, name, None), property))
+            and is_convention_callable(getattr(self, name, None))
+        ]
+        check_callback_names(cls.__name__, dynamic, stacklevel=stacklevel + 1)
+
+    def _check_listener_names(self, listeners: "Iterable[Listener]", stacklevel: int):
+        ambiguous = self._ambiguous_callback_names
+        if not ambiguous:
+            return
+        for listener in listeners:
+            check_callback_names(
+                type(listener.obj).__name__,
+                (
+                    name
+                    for name in ambiguous & listener.all_attrs
+                    if is_convention_callable(getattr(listener.obj, name, None))
+                ),
+                stacklevel=stacklevel + 1,
+            )
 
     def _repr_html_(self):
         return f'<div class="statemachine">{self._repr_svg_()}</div>'

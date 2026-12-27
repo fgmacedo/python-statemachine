@@ -13,6 +13,9 @@ from .blueprint import merge_mro_blueprints
 from .blueprint import pop_body_scope
 from .blueprint import push_body_scope
 from .blueprint import read_body_blueprint
+from .callback_names import check_callback_names
+from .callback_names import is_convention_callable
+from .callback_names import scoped_ambiguous_callback_names
 from .callbacks import CallbackGroup
 from .callbacks import CallbackPriority
 from .callbacks import CallbackSpecList
@@ -41,6 +44,7 @@ _INTERNAL_METADATA_ATTRS: frozenset[str] = frozenset(
         "final_states",
         "_class_listeners",
         "_scoped_specs",
+        "_ambiguous_callback_names",
     }
 )
 
@@ -148,6 +152,13 @@ class StateMachineMetaclass(type):
     """If ``True`` and final states exist, non-final states without a path to any final
     state raise ``InvalidDefinition``."""
 
+    validate_callback_name_conflicts: bool = True
+    """If ``True``, a method that the machine, its model or a listener defines under a name
+    bound both to an event (``on_<event>``) and to a state (``on_enter_<state>``,
+    ``on_exit_<state>``, ``on_invoke_<state>``, ``on_init_<state>``) is reported:
+    ``on_init_<state>`` raises ``InvalidDefinition``, the others emit a
+    ``DeprecationWarning``."""
+
     @classmethod
     def __prepare__(mcs, _name, _bases, /, **kwargs):  # type: ignore[override]
         return push_body_scope()
@@ -184,7 +195,13 @@ class StateMachineMetaclass(type):
         blueprint, own_root, history_default_attrs, clash_blueprints = cls._resolve_blueprint(
             cleaned_attrs, scope, rebuilt_bp, rebuilt_own
         )
-        cls._apply_compiled_blueprint(blueprint, own_root, cleaned_attrs, history_default_attrs)
+        cls._apply_compiled_blueprint(
+            blueprint,
+            own_root,
+            cleaned_attrs,
+            history_default_attrs,
+            check_names=rebuilt_bp is None,
+        )
         if clash_blueprints:
             cls._warn_name_clashes(clash_blueprints)
 
@@ -220,6 +237,7 @@ class StateMachineMetaclass(type):
             validate_disconnected_states=cls.validate_disconnected_states,
             validate_trap_states=cls.validate_trap_states,
             validate_final_reachability=cls.validate_final_reachability,
+            validate_callback_name_conflicts=cls.validate_callback_name_conflicts,
         )
         clash_blueprints = [
             *_direct_plain_mixin_blueprints(cls, ancestors),
@@ -233,6 +251,8 @@ class StateMachineMetaclass(type):
         own_root: StateBlueprint,
         attrs: dict[str, Any],
         history_default_attrs: list[str],
+        *,
+        check_names: bool = True,
     ) -> None:
         compiled = compile_blueprint(blueprint, owner_cls=cls)
 
@@ -253,6 +273,7 @@ class StateMachineMetaclass(type):
         cls.final_states = compiled.final_states
         cls._abstract = compiled.abstract
         cls._scoped_specs: dict[int, tuple[str, dict[str, Any]]] = {}
+        cls._ambiguous_callback_names = compiled.ambiguous_callback_names
 
         cls._publish_states(compiled)
         cls._publish_events(compiled, attrs)
@@ -270,6 +291,15 @@ class StateMachineMetaclass(type):
                 cls._scoped_specs = _build_scoped_specs(
                     compiled.root, compiled.transition_owners, scoped_by_state
                 )
+        if check_names and cls._ambiguous_callback_names:
+            defined = {
+                name
+                for name in cls._ambiguous_callback_names
+                if is_convention_callable(getattr(cls, name, None))
+            }
+            if cls._scoped_specs:
+                defined |= scoped_ambiguous_callback_names(compiled.root, cls._scoped_specs)
+            check_callback_names(cls.__name__, defined, stacklevel=3)
         cls._expand_docstring()
 
     def _strip_shadowed_body_attrs(cls, history_default_attrs: list[str]) -> None:
