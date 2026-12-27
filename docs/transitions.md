@@ -142,8 +142,10 @@ True
 ```
 
 `from_.any()` is independent of declaration order (states declared after it in the same
-scope are included), works with `event=` and as a bare statement, and covers inherited
-non-final states when declared in a subclass without leaking across sibling base classes:
+scope are included), works with `event=` and as a bare statement inside `StateChart` or
+nested state bodies (in a plain Python mixin, assign it to an attribute such as
+`cancel = cancelled.from_.any()`), and covers inherited non-final states when declared in
+a subclass without leaking across sibling base classes:
 
 ```py
 >>> class BareFromAny(StateChart):

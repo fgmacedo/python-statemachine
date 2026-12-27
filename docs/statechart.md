@@ -351,6 +351,9 @@ subclasses:
 
 Plain Python mixins that declare states, events, or transitions are supported as well,
 and diamond inheritance merges each ancestor's declarations once without duplication.
+Note that plain Python mixins do not run under `StateChart`'s class-body scope, so bare
+`from_.any()` statements and decorators on sealed base states or events (`@Base.state.enter`,
+`@Base.event.on`) require subclassing `StateChart`.
 
 
 (reserved-names)=

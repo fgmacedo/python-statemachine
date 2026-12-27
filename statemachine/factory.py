@@ -14,6 +14,7 @@ from .blueprint import read_body_blueprint
 from .callbacks import CallbackGroup
 from .callbacks import CallbackPriority
 from .callbacks import CallbackSpecList
+from .callbacks import is_unbounded_reference
 from .compiler import CompiledStateChart
 from .compiler import can_store_apart
 from .compiler import compile_blueprint
@@ -23,86 +24,58 @@ from .event import Event
 from .exceptions import InvalidDefinition
 from .i18n import _
 from .state import State
+from .states import States
 from .transition import Transition
 from .transition_list import TransitionList
 
-_CALLBACK_SKIP_ATTRS: frozenset[str] = frozenset(
+_INTERNAL_METADATA_ATTRS: frozenset[str] = frozenset(
     {
-        "_abstract",
+        "__blueprint__",
+        "__own_blueprint__",
+        "_root_state",
+        "states",
+        "states_map",
+        "_state_aliases",
         "_events",
         "_protected_attrs",
         "_specs",
-        "_class_listeners",
-        "_root_state",
-        "__blueprint__",
-        "__own_blueprint__",
-        "model",
-        "state_field",
-        "start_value",
+        "_abstract",
         "initial_state",
         "final_states",
-        "states",
-        "states_map",
-        "send",
+        "_class_listeners",
     }
 )
 
-_PROTECTED_API_ATTRS: frozenset[str] = frozenset(
-    {
-        "_abstract",
-        "_events",
-        "_protected_attrs",
-        "_specs",
-        "_class_listeners",
-        "_root_state",
-        "__blueprint__",
-        "__own_blueprint__",
-        "name",
-        "id",
-        "model",
-        "state_field",
-        "start_value",
-        "start_configuration_values",
-        "history_values",
-        "TransitionNotAllowed",
-        "initial_state",
-        "final_states",
-        "states",
-        "states_map",
-        "events",
-        "allowed_events",
-        "enabled_events",
-        "configuration",
-        "configuration_values",
-        "current_state",
-        "current_state_value",
-        "is_terminated",
-        "send",
-        "raise_",
-        "cancel_event",
-        "activate_initial_state",
-        "add_listener",
-        "active_listeners",
-        "bind_events_to",
-    }
-)
+_CALLBACK_SKIP_ATTRS: frozenset[str] = _INTERNAL_METADATA_ATTRS | {
+    "model",
+    "state_field",
+    "start_value",
+    "send",
+}
 
-_REBUILT_INTERNAL_KEYS: frozenset[str] = frozenset(
-    {
-        "__blueprint__",
-        "__own_blueprint__",
-        "_root_state",
-        "states",
-        "states_map",
-        "_events",
-        "_protected_attrs",
-        "_specs",
-        "_abstract",
-        "initial_state",
-        "final_states",
-        "_class_listeners",
-    }
-)
+_PROTECTED_API_ATTRS: frozenset[str] = _CALLBACK_SKIP_ATTRS | {
+    "name",
+    "id",
+    "start_configuration_values",
+    "history_values",
+    "TransitionNotAllowed",
+    "events",
+    "allowed_events",
+    "enabled_events",
+    "configuration",
+    "configuration_values",
+    "current_state",
+    "current_state_value",
+    "is_terminated",
+    "raise_",
+    "cancel_event",
+    "activate_initial_state",
+    "add_listener",
+    "active_listeners",
+    "bind_events_to",
+}
+
+_REBUILT_INTERNAL_KEYS: frozenset[str] = _INTERNAL_METADATA_ATTRS
 
 
 def root_state(cls: "StateMachineMetaclass") -> State:
@@ -186,7 +159,7 @@ class StateMachineMetaclass(type):
                 if not (
                     k in shadowed
                     and (
-                        isinstance(v, (State, Event, Transition, TransitionList))
+                        isinstance(v, (State, States, Event, Transition, TransitionList))
                         or getattr(v, "is_event", False)
                     )
                 )
@@ -212,10 +185,12 @@ class StateMachineMetaclass(type):
         cls._warn_deprecated_attributes(bases, cleaned_attrs)
         cls._collect_class_listeners(cleaned_attrs, bases)
 
-        blueprint, own_root, history_default_attrs = cls._resolve_blueprint(
+        blueprint, own_root, history_default_attrs, ancestors = cls._resolve_blueprint(
             cleaned_attrs, scope, rebuilt_bp, rebuilt_own
         )
-        cls._apply_compiled_blueprint(blueprint, own_root, cleaned_attrs, history_default_attrs)
+        cls._apply_compiled_blueprint(
+            blueprint, own_root, cleaned_attrs, history_default_attrs, ancestors
+        )
 
     def _resolve_blueprint(
         cls,
@@ -223,14 +198,14 @@ class StateMachineMetaclass(type):
         scope: Any,
         rebuilt_bp: "StateChartBlueprint | None",
         rebuilt_own: "StateBlueprint | None",
-    ) -> tuple[StateChartBlueprint, StateBlueprint, list[str]]:
+    ) -> tuple[StateChartBlueprint, StateBlueprint, list[str], list[tuple[type, StateBlueprint]]]:
         if rebuilt_bp is not None:
-            return rebuilt_bp, rebuilt_own or rebuilt_bp.root, []
+            return rebuilt_bp, rebuilt_own or rebuilt_bp.root, [], []
 
         pre_blueprint: "StateChartBlueprint | None" = cleaned_attrs.pop("_pre_blueprint", None)
         if pre_blueprint is not None:
             delattr(cls, "_pre_blueprint")
-            return pre_blueprint, pre_blueprint.root, []
+            return pre_blueprint, pre_blueprint.root, [], []
 
         own_root, history_default_attrs = read_body_blueprint(
             state_id="__root__",
@@ -250,7 +225,7 @@ class StateMachineMetaclass(type):
             validate_trap_states=cls.validate_trap_states,
             validate_final_reachability=cls.validate_final_reachability,
         )
-        return blueprint, own_root, history_default_attrs
+        return blueprint, own_root, history_default_attrs, ancestors
 
     def _apply_compiled_blueprint(
         cls,
@@ -258,6 +233,7 @@ class StateMachineMetaclass(type):
         own_root: StateBlueprint,
         attrs: dict[str, Any],
         history_default_attrs: list[str],
+        ancestors: list[tuple[type, StateBlueprint]],
     ) -> None:
         compiled = compile_blueprint(blueprint, owner_cls=cls)
 
@@ -272,6 +248,7 @@ class StateMachineMetaclass(type):
         cls._root_state = compiled.root
         cls.states = compiled.states
         cls.states_map = compiled.states_map
+        cls._state_aliases = compiled.state_aliases
         cls._events = compiled.events
         cls.initial_state = compiled.initial_state
         cls.final_states = compiled.final_states
@@ -287,7 +264,7 @@ class StateMachineMetaclass(type):
         cls._protected_attrs = _CALLBACK_SKIP_ATTRS | cls.states._states.keys()
 
         if compiled.nested_methods:
-            inherited_nested = _collect_inherited_nested_callables(cls)
+            inherited_nested = _collect_inherited_nested_callables(ancestors)
             cls._unpack_nested_methods(compiled.nested_methods, attrs, inherited_nested)
         cls._expand_docstring()
 
@@ -304,6 +281,10 @@ class StateMachineMetaclass(type):
             for hist in compiled.root.history:
                 if hist.id not in _PROTECTED_API_ATTRS:
                     setattr(cls, hist.id, hist)
+        if compiled.state_aliases:
+            for alias, state in compiled.state_aliases.items():
+                if alias not in _PROTECTED_API_ATTRS:
+                    setattr(cls, alias, state)
 
     def _publish_events(cls, compiled: CompiledStateChart, attrs: dict[str, Any]) -> None:
         for event_id, event in compiled.events.items():
@@ -346,21 +327,46 @@ class StateMachineMetaclass(type):
         if not claims:
             return
 
-        resolved_by_name = names_resolved_by_name(cls._specs, cls.states)
+        resolved_by_name = names_resolved_by_name(cls._specs, cls._root_state)
         for attr_name, owners in claims.items():
             existing = cls.__dict__.get(attr_name)
             owners = [(s, f) for s, f in owners if not same_callable(f, existing)]
             if not owners:
                 continue
-            if existing is None and _handled_inherited_nested_clash(
-                attr_name, owners, inherited_nested, resolved_by_name
+            cls._unpack_single_nested_claim(
+                attr_name, existing, owners, attrs, inherited_nested, resolved_by_name
+            )
+
+    def _unpack_single_nested_claim(
+        cls,
+        attr_name: str,
+        existing: Any,
+        owners: list[tuple[State, Any]],
+        attrs: dict[str, Any],
+        inherited_nested: dict[str, list[tuple[str, Any]]],
+        resolved_by_name: set[str],
+    ) -> None:
+        if existing is None and _handled_inherited_nested_clash(
+            attr_name, owners, inherited_nested, resolved_by_name
+        ):
+            return
+        all_decorated = all(is_unbounded_reference(f) for _, f in owners)
+        if attr_name in _PROTECTED_API_ATTRS:
+            if all_decorated and attr_name not in resolved_by_name:
+                return
+            cls._raise_callback_collision(attr_name, getattr(cls, attr_name, None), owners, attrs)
+        if existing is None:
+            if (
+                all_decorated
+                and attr_name in resolved_by_name
+                and _lookup_inherited_attr(cls, attr_name) is not None
             ):
-                continue
-            if existing is None and len(owners) == 1:
+                return
+            if len(owners) == 1:
                 setattr(cls, attr_name, owners[0][1])
-                continue
-            if attr_name in resolved_by_name or not can_store_apart(existing, owners):
-                cls._raise_callback_collision(attr_name, existing, owners, attrs)
+                return
+        if attr_name in resolved_by_name or not can_store_apart(existing, owners):
+            cls._raise_callback_collision(attr_name, existing, owners, attrs)
 
     def _raise_callback_collision(
         cls,
@@ -493,7 +499,16 @@ def _collect_own_nested_claims(
     return claims
 
 
-def _collect_inherited_nested_callables(cls: type) -> dict[str, list[tuple[str, Any]]]:
+def _lookup_inherited_attr(cls: type, attr_name: str) -> Any:
+    for base in cls.__mro__[1:]:
+        if attr_name in base.__dict__:
+            return base.__dict__[attr_name]
+    return None
+
+
+def _collect_inherited_nested_callables(
+    ancestors: list[tuple[type, StateBlueprint]],
+) -> dict[str, list[tuple[str, Any]]]:
     """Collect ``attr_name -> [(owner_state_id, func)]`` already unpacked on ancestor classes."""
     seen: dict[str, list[tuple[str, Any]]] = {}
 
@@ -505,10 +520,8 @@ def _collect_inherited_nested_callables(cls: type) -> dict[str, list[tuple[str, 
                     entries.append((child.id, func))
             _walk(child)
 
-    for base in reversed(cls.__mro__[1:]):
-        own_bp = base.__dict__.get("__own_blueprint__")
-        if isinstance(own_bp, StateBlueprint):
-            _walk(own_bp)
+    for _base, own_bp in ancestors:
+        _walk(own_bp)
     return seen
 
 

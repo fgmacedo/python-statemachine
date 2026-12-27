@@ -28,7 +28,9 @@ from ..event import Event
 from ..event import _expand_event_id
 from ..exceptions import InvalidDefinition
 from ..factory import StateMachineMetaclass
+from ..i18n import _
 from ..invoke import normalize_invoke_callbacks
+from ..state import validate_donedata_final
 from ..statemachine import StateChart
 from ..utils import ensure_iterable
 
@@ -185,6 +187,31 @@ def _resolve_target_refs(
     return tuple(refs)
 
 
+def _append_transition_event_item(
+    item: Any, raw_parts: list[str], inline_specs: list[EventSpec]
+) -> None:
+    if isinstance(item, Event):
+        if not item._has_real_id:
+            raise InvalidDefinition(
+                _(
+                    "An event in a transition has no id. Give it one with "
+                    "`Event(id=...)`, or bind it to a name in the class body."
+                )
+            )
+        for part in item.id.split():
+            raw_parts.append(part)
+            inline_specs.append(
+                EventSpec(
+                    id=part,
+                    name=item._explicit_name,
+                    delay=item._explicit_delay,
+                    internal=item._explicit_internal,
+                )
+            )
+    else:
+        raw_parts.extend(str(item).split())
+
+
 def _resolve_dict_transition_events(
     event_name: "str | None", t_event: Any
 ) -> tuple[tuple[str, ...], tuple[EventSpec, ...]]:
@@ -200,19 +227,7 @@ def _resolve_dict_transition_events(
             raw_parts.extend(_expand_event_id(part))
     if t_event is not None:
         for item in ensure_iterable(t_event):
-            if isinstance(item, Event):
-                for part in item.id.split():
-                    raw_parts.append(part)
-                    inline_specs.append(
-                        EventSpec(
-                            id=part,
-                            name=item._explicit_name,
-                            delay=item._explicit_delay,
-                            internal=item._explicit_internal,
-                        )
-                    )
-            else:
-                raw_parts.extend(str(item).split())
+            _append_transition_event_item(item, raw_parts, inline_specs)
     return tuple(dict.fromkeys(raw_parts)), tuple(inline_specs)
 
 
@@ -245,8 +260,7 @@ def _extract_state_callbacks(
         callbacks.extend(_callback_bindings(normalize_invoke_callbacks(val), CallbackGroup.INVOKE))
     donedata = raw_def.get("donedata")
     if donedata is not None:
-        if not is_final:
-            raise InvalidDefinition("'donedata' can only be specified on final states.")
+        validate_donedata_final(is_final)
         callbacks.extend(_callback_bindings(donedata, CallbackGroup.ENTER))
     return tuple(callbacks)
 

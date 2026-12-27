@@ -1395,3 +1395,109 @@ class TestCompoundShellAndBodyIsolation:
         assert {"active", "p1"} <= set(sm.configuration_values)
         await sm_runner.send(sm, "step")
         assert {"active", "p2"} <= set(sm.configuration_values)
+
+    async def test_subclass_nested_decorator_does_not_hijack_inherited_method_or_protected_api(
+        self, sm_runner
+    ):
+        calls: list[str] = []
+
+        class Base(StateChart):
+            a = State(initial=True)
+            b = State()
+            go = a.to(b, on="log")
+            back = b.to(a)
+
+            def log(self):
+                calls.append("base_top_log")
+
+        class Sub(Base):
+            class box(State.Compound):
+                c = State(initial=True)
+                d = State(final=True)
+
+                @c.enter
+                def log(self):
+                    calls.append("sub_box_enter_c")
+
+                @c.enter
+                def send(self):
+                    calls.append("sub_box_enter_send")
+
+                finish = c.to(d)
+
+            enter_box = Base.b.to(box)
+            leave_box = box.to(Base.a)
+
+        sm = await sm_runner.start(Sub)
+        await sm_runner.send(sm, "go")
+        assert calls == ["base_top_log"]
+        await sm_runner.send(sm, "enter_box")
+        assert calls == ["base_top_log", "sub_box_enter_c", "sub_box_enter_send"]
+        await sm_runner.send(sm, "finish")
+        assert {"box", "d"} <= set(sm.configuration_values)
+
+        with pytest.raises(InvalidDefinition, match="clashes with the 'send' attribute"):
+
+            class BadProtectedMethod(StateChart):
+                class box(State.Compound, initial=True):
+                    a = State(initial=True)
+                    b = State(final=True)
+                    go = a.to(b)
+
+                    def send(self):
+                        return "clash"
+
+    async def test_programmatic_compound_state_preserves_child_and_history_transitions(
+        self, sm_runner
+    ):
+        from statemachine import HistoryState
+
+        a = State(initial=True)._set_id("a")
+        b = State(final=True)._set_id("b")
+        h = HistoryState()._set_id("h")
+        h2 = HistoryState()._set_id("h2")
+        h.to(a)
+        h2_default = h2.to(a)
+        a.to(b, event="finish")
+        shared_t = a.to(b)
+        comp = State(initial=True, states=[a, b], history=[h, h2])
+
+        class ProgChart(StateChart):
+            active = comp
+            done = State(final=True)
+            manual = shared_t
+            h2_def = h2_default
+            end = active.to(done)
+
+        sm = await sm_runner.start(ProgChart)
+        await sm_runner.send(sm, "finish")
+        assert {"active", "b"} <= set(sm.configuration_values)
+
+    async def test_nested_child_state_aliases_bind_to_compiled_state_and_instance_state(
+        self, sm_runner
+    ):
+        class Base(StateChart):
+            class shire(State.Compound, initial=True):
+                bag_end = State(initial=True)
+                pub = State(final=True)
+                walk = bag_end.to(pub)
+
+            home = shire.bag_end
+            done = State(final=True)
+            leave = shire.to(done)
+
+        class Sub(Base):
+            tavern = Base.shire.pub
+            send = Base.shire.bag_end
+
+        assert Base.home is Base.shire.bag_end
+        assert len(Base.home.transitions) == 1
+        assert Sub.home is Sub.shire.bag_end
+        assert Sub.tavern is Sub.shire.pub
+        assert callable(Sub.send)
+
+        sm = await sm_runner.start(Sub)
+        assert sm.home is sm.shire.bag_end
+        assert sm.home.is_active is True
+        await sm_runner.send(sm, "walk")
+        assert sm.tavern.is_active is True

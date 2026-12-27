@@ -189,6 +189,42 @@ _STATE_RESERVED_ATTRS: frozenset[str] = frozenset(
 )
 
 
+def validate_donedata_final(final: bool) -> None:
+    """Reject ``donedata`` on any state that is not marked ``final=True``."""
+    if not final:
+        raise InvalidDefinition(_("'donedata' can only be specified on final states."))
+
+
+def _subclass_extra_slot_names(cls: type) -> tuple[str, ...]:
+    """Return custom ``__slots__`` declared on ``State`` subclasses (excluding ``State``'s own)."""
+    slots: list[str] = []
+    mro = cls.__mro__
+    for base in mro[: mro.index(State)]:
+        raw = base.__dict__.get("__slots__", ())
+        if isinstance(raw, str):
+            raw = (raw,)
+        for name in raw:
+            if name not in slots:
+                slots.append(name)
+    return tuple(slots)
+
+
+def extra_state_attrs(state: "State") -> tuple[tuple[str, Any], ...]:
+    """Collect custom attributes from both ``__dict__`` and custom subclass ``__slots__``."""
+    items: list[tuple[str, Any]] = []
+    if state.__dict__:
+        items.extend((k, v) for k, v in state.__dict__.items() if not isinstance(v, State))
+    if type(state) is not State:
+        for slot in _subclass_extra_slot_names(type(state)):
+            try:
+                val = getattr(state, slot)
+            except AttributeError:
+                continue
+            if not isinstance(val, State):
+                items.append((slot, val))
+    return tuple(items)
+
+
 class State:
     """
     A State in a :ref:`StateMachine` describes a particular behavior of the machine.
@@ -355,8 +391,7 @@ class State:
                 priority=CallbackPriority.INLINE,
             )
         if donedata is not None:
-            if not final:
-                raise InvalidDefinition(_("'donedata' can only be specified on final states."))
+            validate_donedata_final(final)
             self._specs.add(donedata, group=CallbackGroup.ENTER, priority=CallbackPriority.INLINE)
         self.document_order = 0
         self._hash = id(self)
@@ -378,6 +413,12 @@ class State:
             copied._specs._add(spec, group=spec.group)
         if self.__dict__:
             copied.__dict__.update(self.__dict__)
+        if cls is not State:
+            for slot in _subclass_extra_slot_names(cls):
+                try:
+                    setattr(copied, slot, getattr(self, slot))
+                except AttributeError:
+                    pass
         return copied
 
     def __getattr__(self, name: str) -> Any:
@@ -602,6 +643,14 @@ class _NestedStateShell(State):
         if parent is not None:
             self._set_id(bp.id)
 
+    def __copy__(self) -> "_NestedStateShell":
+        assert self._blueprint is not None
+        return _NestedStateShell(
+            self._blueprint,
+            parent=self._parent,
+            token=_next_state_token(),
+        )
+
     def _get_child_stub(self, child_bp: "StateBlueprint") -> "State":
         existing = self.__dict__.get(child_bp.id)
         if existing is not None:
@@ -681,6 +730,14 @@ class InstanceState(State):
 
     def __repr__(self):
         return repr(self._state)
+
+    def __copy__(self) -> "InstanceState":
+        copied = object.__new__(type(self))
+        copied._state = self._state
+        copied._machine = self._machine
+        copied._instance_states = self._instance_states
+        copied._hash = self._hash
+        return copied
 
     @property
     def id(self) -> str:

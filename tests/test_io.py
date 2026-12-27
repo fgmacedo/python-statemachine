@@ -285,3 +285,13 @@ class TestDefinitionValidationAndEvents:
         )
         bp, _ = builder.build_blueprint(defn, name="EmptyExit", is_invoked=False)
         assert bp.root.states[0].callbacks == ()
+
+    def test_unnamed_event_object_in_definition_rejected(self):
+        with pytest.raises(InvalidDefinition, match="has no id"):
+            create_machine_class_from_definition(
+                "UnnamedEventDef",
+                {
+                    "a": {"initial": True, "transitions": [{"target": "b", "event": Event()}]},
+                    "b": {"final": True},
+                },
+            )

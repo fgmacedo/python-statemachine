@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 from typing import Any
 
 from .callbacks import SPECS_ALL
-from .callbacks import CallbackGroup
 from .callbacks import SpecReference
 from .callbacks import allways_true
 from .event import Event
@@ -86,7 +85,7 @@ class Listeners:
 
     def _take_callback(self, name: str, names_not_found_handler: Callable) -> Callable:
         callbacks: list[Callable] = []
-        for key, builder in self.search_name(name):
+        for key, builder in self.search_name(name, allow_events=False):
             callback = builder()
             callback.unique_key = key  # type: ignore[attr-defined]
             callbacks.append(callback)
@@ -135,7 +134,7 @@ class Listeners:
 
     def search(self, spec: "CallbackSpec"):
         if spec.reference is SpecReference.NAME:
-            allow_events = not spec.is_convention and spec.group != CallbackGroup.COND
+            allow_events = not spec.is_convention
             yield from self.search_name(spec.attr_name, allow_events=allow_events)
         elif spec.reference is SpecReference.CALLABLE:
             yield from self._search_callable(spec)
@@ -186,6 +185,8 @@ class Listeners:
         yield f"{spec.attr_name}-{id(spec.func)}@None", partial(callable_method, spec.func)
 
     def search_name(self, name, *, allow_events: bool = True):
+        if name not in self.all_attrs:
+            return
         callable_matches: list[tuple[str, Callable]] = []
         event_matches: list[tuple[str, Callable]] = []
         attr_matches: list[tuple[str, Callable]] = []

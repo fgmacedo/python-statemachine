@@ -175,8 +175,7 @@ class Event(AddCallbacksMixin, str):
             if self._has_real_id:
                 raise InvalidDefinition(
                     _(
-                        "Cannot attach decorator callback '{}' to compiled event '{}' "
-                        "outside a class body."
+                        "Cannot attach decorator callback '{}' to event '{}' outside a class body."
                     ).format(callback, self.id)
                 )
             raise InvalidDefinition(
@@ -247,7 +246,10 @@ class Event(AddCallbacksMixin, str):
         result = super().split(sep, maxsplit)
         if len(result) == 1:
             return [self]
-        return [Event(event) for event in result]
+        return [
+            Event(event, delay=self._explicit_delay, internal=self._explicit_internal)
+            for event in result
+        ]
 
     def match(self, event: str) -> bool:
         if self == "*":

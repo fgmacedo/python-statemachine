@@ -538,3 +538,36 @@ class TestCallbackResolutionAndEventChaining:
         sm = await sm_runner.start(AfterEvent, model=ModelWithField())
         await sm_runner.send(sm, "go")
         assert set(sm.configuration_values) == {"c"}
+
+    async def test_guard_expression_does_not_fire_same_named_event(self, sm_runner):
+        class GuardVsEvent(StateChart):
+            catch_errors_as_events = False
+            a = State(initial=True)
+            b = State(final=True)
+            c = State(final=True)
+            go = a.to(b, cond="finish")
+            finish = a.to(c)
+
+        with pytest.raises(InvalidDefinition, match="Did not found name 'finish'"):
+            await sm_runner.start(GuardVsEvent)
+
+    async def test_callable_object_instance_in_class_body_works_without_descriptor(
+        self, sm_runner
+    ):
+        from functools import partial
+
+        log: list[str] = []
+
+        def record(tag):
+            log.append(tag)
+
+        class WithCallableObj(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            my_cb = partial(record, "acted")
+            go = a.to(b, on=my_cb)
+
+        sm = await sm_runner.start(WithCallableObj)
+        await sm_runner.send(sm, "go")
+        assert log == ["acted"]
+        assert set(sm.configuration_values) == {"b"}

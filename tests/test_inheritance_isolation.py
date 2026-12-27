@@ -559,3 +559,68 @@ class TestInheritanceIsolation:
         sm_io = await sm_runner.start(PyChildOfIO)
         await sm_runner.send(sm_io, "leave")
         assert set(sm_io.configuration_values) == {"end"}
+
+    async def test_plain_mixin_decorated_event_nested_override_and_from_any_scoping(
+        self, sm_runner
+    ):
+        # 1. Decorator-only event in a plain mixin is picked up.
+        class Base(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+        class EventMixin:
+            @Base.a.to(Base.b)
+            def alt_go(self):
+                return "from_mixin"
+
+        class WithEventMixin(EventMixin, Base):
+            pass
+
+        sm = await sm_runner.start(WithEventMixin)
+        assert await sm_runner.send(sm, "alt_go") == "from_mixin"
+
+        # 2. Subclass overriding a method defined inside a plain mixin's compound state.
+        class NestedMixin:
+            class box(State.Compound, initial=True):
+                x = State(initial=True)
+                y = State(final=True)
+                step = x.to(y, on="helper")
+
+                def helper(self):
+                    return "mixin"
+
+        class BaseWithNestedMixin(NestedMixin, StateChart):
+            pass
+
+        class SubOverride(BaseWithNestedMixin):
+            def helper(self):
+                return "override"
+
+        sm_ov = await sm_runner.start(SubOverride)
+        assert await sm_runner.send(sm_ov, "step") == "override"
+
+        # 3. Mixin `from_.any()` covers states of its host class and bases, without leaking down.
+        class OrderBase(StateChart):
+            pending = State(initial=True)
+            paid = State(final=True)
+            pay = pending.to(paid)
+
+        class CancelMixin:
+            cancelled = State(final=True)
+            cancel = cancelled.from_.any()
+
+        class CancellableOrder(OrderBase, CancelMixin):
+            shipped = State()
+            ship = OrderBase.pending.to(shipped)
+            deliver = shipped.to(OrderBase.paid)
+
+        assert "cancel" in _state_events(CancellableOrder.pending)
+        assert "cancel" in _state_events(CancellableOrder.shipped)
+
+        class ChildOfCancellable(CancellableOrder):
+            archived = State()
+            archive = CancellableOrder.shipped.to(archived)
+            finish_archive = archived.to(OrderBase.paid)
+
+        assert "cancel" not in _state_events(ChildOfCancellable.archived)

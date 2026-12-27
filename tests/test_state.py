@@ -1,9 +1,12 @@
+import copy
 import weakref
 
 import pytest
+from statemachine.exceptions import InvalidDefinition
 from statemachine.orderedset import OrderedSet
 from statemachine.states import States
 
+from statemachine import HistoryState
 from statemachine import State
 from statemachine import StateChart
 
@@ -166,3 +169,74 @@ class TestStateIdentityAndCustomization:
         assert len(tl1) == 1
         assert len(tl2) == 1
         assert len(Sealed.a.transitions) == before
+
+    def test_redeclaring_compiled_state_from_another_machine_rejected(self):
+        class MachineA(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+        with pytest.raises(InvalidDefinition, match="already-compiled state"):
+
+            class MachineB(StateChart):
+                x = MachineA.a
+                y = MachineA.b
+                go = x.to(y)
+
+    def test_copy_on_history_instance_state_nested_shell_and_slotted_state_subclass(self):
+        class SlottedState(State):
+            __slots__ = ("metadata", "unset_slot", "related")
+
+            def __init__(self, *args, metadata=None, related=None, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.metadata = metadata
+                self.related = related
+
+        class SubSlottedState(SlottedState):
+            __slots__ = ("metadata",)
+
+        class SingleSlotState(State):
+            __slots__ = "tag"
+
+            def __init__(self, *args, tag=None, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.tag = tag
+
+        # copy.copy on HistoryState preserves `type`
+        h = HistoryState(type="deep")
+        h_copy = copy.copy(h)
+        assert h_copy.type == h.type
+        assert h_copy._token != h._token
+
+        # copy.copy on slotted State subclasses preserves custom slots and skips unset slots
+        s_single = SingleSlotState(final=True, tag="end")
+        s_slotted = SubSlottedState(initial=True, metadata="v1", related=s_single)
+        s_copy = copy.copy(s_slotted)
+        assert s_copy.metadata == "v1"
+        assert not hasattr(s_copy, "unset_slot")
+
+        assert copy.copy(s_single).tag == "end"
+
+        class Chart(StateChart):
+            start = s_slotted
+            finish = s_single
+            go = start.to(finish)
+
+        assert Chart.start.metadata == "v1"
+        assert Chart.finish.tag == "end"
+
+        # copy.copy on InstanceState and standalone _NestedStateShell
+        sm = Chart()
+        ist_copy = copy.copy(sm.start)
+        assert ist_copy == Chart.start
+        assert ist_copy.is_active is True
+
+        class StandaloneBox(State.Compound):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+        shell_copy = copy.copy(StandaloneBox)
+        assert shell_copy._blueprint is StandaloneBox._blueprint
+        assert shell_copy._token != StandaloneBox._token
+        assert [s.id for s in shell_copy.states] == ["a", "b"]

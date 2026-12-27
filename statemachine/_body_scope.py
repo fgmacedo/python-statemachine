@@ -78,8 +78,9 @@ def current_body_scope() -> "BodyScope | None":
     """Return the innermost active :class:`BodyScope` on the live call stack, or ``None``."""
     frame: FrameType | None = sys._getframe(1)
     while frame is not None:
-        local_ns = frame.f_locals
-        if isinstance(local_ns, _BodyNamespace):
-            return local_ns._body_scope
+        if not (frame.f_code.co_flags & 0x01):
+            local_ns = frame.f_locals
+            if isinstance(local_ns, _BodyNamespace):
+                return local_ns._body_scope
         frame = frame.f_back
     return None

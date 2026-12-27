@@ -28,7 +28,7 @@ from .exceptions import StateMachineError
 from .exceptions import TransitionNotAllowed
 from .factory import _PROTECTED_API_ATTRS
 from .factory import StateMachineMetaclass
-from .graph import iterate_states_and_transitions
+from .graph import iterate_root_states_and_transitions
 from .i18n import _
 from .model import Model
 from .signature import SignatureAdapter
@@ -212,6 +212,11 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
             instance_states[state.value] = ist
             if state.id not in events and state.id not in _PROTECTED_API_ATTRS:
                 vars(self)[state.id] = ist
+        state_aliases = self.__class__._state_aliases
+        if state_aliases:
+            for alias, state in state_aliases.items():
+                if alias not in events and alias not in _PROTECTED_API_ATTRS:
+                    vars(self)[alias] = instance_states[state.value]
         return Configuration(
             instance_states=instance_states,
             model=self.model,
@@ -309,19 +314,12 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     def _add_listener(self, listeners: "Listeners", allowed_references: SpecReference = SPECS_ALL):
         registry = self._callbacks
         listeners.resolve(self._specs, registry=registry, allowed_references=allowed_references)
-        for visited in iterate_states_and_transitions(self.states):
+        for visited in iterate_root_states_and_transitions(self._root_state):
             listeners.resolve(
                 visited._specs,
                 registry=registry,
                 allowed_references=allowed_references,
             )
-        if self._root_state.history:
-            for visited in iterate_states_and_transitions(self._root_state.history):
-                listeners.resolve(
-                    visited._specs,
-                    registry=registry,
-                    allowed_references=allowed_references,
-                )
 
         return self
 
@@ -338,21 +336,13 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         )
 
         check_callbacks = self._callbacks.check
-        for visited in iterate_states_and_transitions(self.states):
+        for visited in iterate_root_states_and_transitions(self._root_state):
             try:
                 check_callbacks(visited._specs)
             except Exception as err:
                 raise InvalidDefinition(
                     f"Error on {visited!s} when resolving callbacks: {err}"
                 ) from err
-        if self._root_state.history:
-            for visited in iterate_states_and_transitions(self._root_state.history):
-                try:
-                    check_callbacks(visited._specs)
-                except Exception as err:
-                    raise InvalidDefinition(
-                        f"Error on {visited!s} when resolving callbacks: {err}"
-                    ) from err
 
         self._callbacks.async_or_sync()
 

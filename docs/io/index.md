@@ -91,7 +91,10 @@ states, or transitions without mutating the loaded base class (see
 
 ```py
 >>> class LoggedToggle(Toggle):
-...     log: list[str] = []
+...     def __init__(self, *args, **kwargs):
+...         self.log: list[str] = []
+...         super().__init__(*args, **kwargs)
+...
 ...     def on_enter_dark(self):
 ...         self.log.append("dark")
 

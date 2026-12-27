@@ -26,8 +26,8 @@ from .callbacks import is_unbounded_reference
 from .event import Event
 from .exceptions import InvalidDefinition
 from .graph import disconnected_states
+from .graph import iterate_root_states_and_transitions
 from .graph import iterate_states
-from .graph import iterate_states_and_transitions
 from .graph import states_without_path_to_final_states
 from .i18n import _
 from .spec_parser import names_in_boolean_expr
@@ -47,6 +47,7 @@ class CompiledStateChart:
     states_map: dict[Any, State]
     events: dict[str, Event]
     event_aliases: dict[str, Event]
+    state_aliases: dict[str, State]
     nested_event_aliases: frozenset[str]
     initial_state: "State | None"
     final_states: list[State]
@@ -94,6 +95,7 @@ class _BlueprintCompiler:
                 states_map={},
                 events=self._build_events_only(broot),
                 event_aliases={},
+                state_aliases={},
                 nested_event_aliases=frozenset(),
                 initial_state=None,
                 final_states=[],
@@ -127,10 +129,11 @@ class _BlueprintCompiler:
         self._wire_state_callbacks()
         self._wire_event_callbacks(compiled_transitions)
 
-        # 5. Build explicit event aliases.
+        # 5. Build explicit event and nested-state aliases.
         event_aliases = {
             attr_name: events[eid] for attr_name, eid in self.raw_aliases if eid in events
         }
+        state_aliases = {alias: self._resolve_ref(ref) for alias, ref in broot.state_aliases}
 
         # 6. Assign document order and default initial states/transitions across the whole tree.
         self._assign_order_and_initials(self.root)
@@ -142,11 +145,8 @@ class _BlueprintCompiler:
         self._validate(top_states, initial_state)
 
         # 8. Setup convention callbacks and seal all states against future mutation.
-        for visited in iterate_states_and_transitions(top_states):
+        for visited in iterate_root_states_and_transitions(self.root):
             visited._setup()
-        for hist in self.root.history:
-            for t in hist.transitions:
-                t._setup()
         self._seal_tree(self.root)
 
         return CompiledStateChart(
@@ -155,6 +155,7 @@ class _BlueprintCompiler:
             states_map=self.states_map,
             events=events,
             event_aliases=event_aliases,
+            state_aliases=state_aliases,
             nested_event_aliases=frozenset(self.nested_event_aliases),
             initial_state=initial_state,
             final_states=final_states,
@@ -197,7 +198,8 @@ class _BlueprintCompiler:
                 parallel=bp.parallel,
             )
         if bp.extra_attrs:
-            state.__dict__.update(bp.extra_attrs)
+            for attr_name, attr_val in bp.extra_attrs:
+                setattr(state, attr_name, attr_val)
         return state
 
     def _materialize_state(
@@ -405,11 +407,17 @@ class _BlueprintCompiler:
                     internal=t_bp.internal,
                     initial=t_bp.initial,
                 )
+                if t_bp.initial and (
+                    event_objs is not None
+                    or any(
+                        cb.group in (CallbackGroup.COND, CallbackGroup.VALIDATOR)
+                        for cb in t_bp.callbacks
+                    )
+                ):
+                    raise InvalidDefinition(
+                        "Initial transitions should not have conditions or events."
+                    )
                 if event_objs is not None:
-                    if t_bp.initial:
-                        raise InvalidDefinition(
-                            "Initial transitions should not have conditions or events."
-                        )
                     transition._events._items = list(event_objs)
                 if t_bp.callbacks:
                     self._apply_callbacks(transition._specs, t_bp.callbacks)
@@ -420,6 +428,10 @@ class _BlueprintCompiler:
     def _validate_history_transition(
         self, source: State, events: "tuple[str, ...] | list[str]", t_bp: TransitionBlueprint
     ) -> None:
+        if not t_bp.targets:
+            raise InvalidDefinition(
+                _("History state '{}' default transition must specify a target.").format(source.id)
+            )
         if events:
             raise InvalidDefinition(
                 _("History state '{}' default transition cannot have an event.").format(source.id)
@@ -576,10 +588,13 @@ def compile_blueprint(
     return _BlueprintCompiler(blueprint, owner_cls=owner_cls).compile()
 
 
-def names_resolved_by_name(root_specs: CallbackSpecList, states: States) -> set[str]:
+def names_resolved_by_name(root_specs: CallbackSpecList, root_state: State) -> set[str]:
     """Return every identifier referenced by string name or boolean expression."""
     names: set[str] = set()
-    for specs in (root_specs, *(v._specs for v in iterate_states_and_transitions(states))):
+    for specs in (
+        root_specs,
+        *(v._specs for v in iterate_root_states_and_transitions(root_state)),
+    ):
         for spec in specs:
             if spec.may_contain_boolean_expression:
                 names.update(names_in_boolean_expr(spec.attr_name))

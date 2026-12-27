@@ -41,6 +41,8 @@ from .state import AnyState
 from .state import HistoryState
 from .state import HistoryType
 from .state import State
+from .state import extra_state_attrs
+from .state import validate_donedata_final
 from .states import States
 from .transition import Transition
 from .transition_list import TransitionList
@@ -144,8 +146,8 @@ class EventSpec:
         return Event(
             id=self.id,
             name=self.name,
-            delay=self.delay if self.delay is not None else 0,
-            internal=self.internal if self.internal is not None else False,
+            delay=self.delay,
+            internal=self.internal,
         )
 
 
@@ -231,6 +233,7 @@ class StateBlueprint:
     transitions: tuple[TransitionBlueprint, ...] = ()
     events: tuple[EventSpec, ...] = ()
     event_aliases: tuple[tuple[str, str], ...] = ()
+    state_aliases: tuple[tuple[str, StateRef], ...] = ()
     unnamed_events: tuple[tuple[int, tuple[str, ...]], ...] = ()
     callbacks: tuple[CallbackBinding, ...] = ()
     state_callbacks: tuple[tuple[StateRef, CallbackBinding], ...] = ()
@@ -255,6 +258,7 @@ class StateBlueprint:
             transitions=self.transitions,
             events=self.events,
             event_aliases=self.event_aliases,
+            state_aliases=self.state_aliases,
             unnamed_events=self.unnamed_events,
             callbacks=self.callbacks,
             state_callbacks=self.state_callbacks,
@@ -282,6 +286,7 @@ class StateBlueprint:
             transitions=self.transitions,
             events=self.events,
             event_aliases=self.event_aliases,
+            state_aliases=self.state_aliases,
             unnamed_events=self.unnamed_events,
             callbacks=self.callbacks,
             state_callbacks=self.state_callbacks,
@@ -323,6 +328,7 @@ def has_statechart_declarations(attrs: Mapping[str, Any]) -> bool:
     """Whether a plain mixin namespace declares states, events, or transitions."""
     return any(
         isinstance(val, (State, States, Event, Transition, TransitionList))
+        or getattr(val, "is_event", False)
         for key, val in attrs.items()
         if not _is_ignored_body_key(key)
     )
@@ -442,6 +448,8 @@ def _state_to_blueprint(
     *,
     scope_id: int,
     machine_owned_funcs: set[int],
+    known_tokens: Container[int],
+    bound_transition_index: dict[int, int],
 ) -> StateBlueprint:
     existing_bp = state._blueprint
     if existing_bp is not None:
@@ -450,21 +458,46 @@ def _state_to_blueprint(
     if not state._sealed and not state._id:
         state._set_id(state_id)
     child_scope = next_scope_id()
-    children = (
+    child_transitions: list[TransitionBlueprint] = []
+    children_list: list[StateBlueprint] = []
+    if state.states:
+        for child in state.states:
+            children_list.append(
+                _state_to_blueprint(
+                    child.id,
+                    child,
+                    scope_id=child_scope,
+                    machine_owned_funcs=machine_owned_funcs,
+                    known_tokens=known_tokens,
+                    bound_transition_index=bound_transition_index,
+                )
+            )
+            for t in child.transitions.transitions:
+                tid = id(t)
+                if tid in bound_transition_index:
+                    continue
+                bound_transition_index[tid] = -1
+                child_transitions.append(
+                    _transition_to_blueprint(
+                        t,
+                        extra_events=(),
+                        scope_id=child_scope,
+                        machine_owned_funcs=machine_owned_funcs,
+                        known_tokens=known_tokens,
+                    )
+                )
+    histories = (
         tuple(
-            _state_to_blueprint(
-                child.id,
-                child,
+            _history_to_blueprint(
+                hist.id,
+                hist,
                 scope_id=child_scope,
                 machine_owned_funcs=machine_owned_funcs,
+                known_tokens=known_tokens,
+                bound_transition_index=bound_transition_index,
             )
-            for child in state.states
+            for hist in state.history
         )
-        if state.states
-        else ()
-    )
-    histories = (
-        tuple(_history_to_blueprint(hist.id, hist) for hist in state.history)
         if state.history
         else ()
     )
@@ -474,11 +507,6 @@ def _state_to_blueprint(
         if spec_items
         else ()
     )
-    extra_attrs = (
-        tuple((k, v) for k, v in state.__dict__.items() if not isinstance(v, State))
-        if state.__dict__
-        else ()
-    )
     return StateBlueprint(
         id=state_id,
         name=state.name,
@@ -486,26 +514,59 @@ def _state_to_blueprint(
         initial=state.initial,
         final=state.final,
         parallel=state.parallel,
-        states=children,
+        states=tuple(children_list),
         history=histories,
+        transitions=tuple(child_transitions),
         callbacks=callbacks,
         token=state._token,
         scope_id=child_scope,
         origin_scopes=frozenset({scope_id}),
         state_cls=type(state),
-        extra_attrs=extra_attrs,
+        extra_attrs=extra_state_attrs(state),
     )
 
 
-def _history_to_blueprint(hist_id: str, hist: State) -> HistoryBlueprint:
+def _history_to_blueprint(
+    hist_id: str,
+    hist: State,
+    *,
+    scope_id: int,
+    machine_owned_funcs: set[int],
+    known_tokens: Container[int],
+    bound_transition_index: dict[int, int],
+) -> HistoryBlueprint:
     assert isinstance(hist, HistoryState)
+    hist_transitions: list[TransitionBlueprint] = []
+    for t in hist.transitions.transitions:
+        tid = id(t)
+        if tid in bound_transition_index:
+            continue
+        bound_transition_index[tid] = -1
+        hist_transitions.append(
+            _transition_to_blueprint(
+                t,
+                extra_events=(),
+                scope_id=scope_id,
+                machine_owned_funcs=machine_owned_funcs,
+                known_tokens=known_tokens,
+            )
+        )
     return HistoryBlueprint(
         id=hist_id,
         name=hist.name,
         value=hist.value,
         type=hist.type,
+        transitions=tuple(hist_transitions),
         token=hist._token,
     )
+
+
+def _collect_state_obj_descendant_tokens(st: State, target: set[int]) -> None:
+    for child in st.states:
+        target.add(child._token)
+        _collect_state_obj_descendant_tokens(child, target)
+    for hist in st.history:
+        target.add(hist._token)
 
 
 def _all_descendant_tokens(bp: StateBlueprint) -> set[int]:
@@ -568,6 +629,8 @@ def read_body_blueprint(  # noqa: C901
             for hist in bp.history:
                 if hist.token is not None:
                     nested_child_tokens.add(hist.token)
+        elif not st._sealed and (st.states or st.history):
+            _collect_state_obj_descendant_tokens(st, nested_child_tokens)
 
     non_state_items: list[tuple[str, Any]] = []
     for key, val in attrs.items():
@@ -580,27 +643,33 @@ def read_body_blueprint(  # noqa: C901
                 _register_state_entry(sid, st)
         else:
             non_state_items.append((key, val))
-            if callable(val) and not isinstance(val, (Event, type)):
+            if callable(val) and hasattr(val, "__get__") and not isinstance(val, (Event, type)):
                 machine_owned_funcs.add(id(val))
 
-    # Filter out states that are already children of a compound/parallel declared in this body
-    # (e.g., `home = shire.bag_end`) so they are never re-parented or duplicated.
-    child_states: list[StateBlueprint] = []
-    child_histories: list[HistoryBlueprint] = []
-    direct_state_objects: list[State] = []
+    # Classify declared states:
+    # - Aliases to nested children (e.g. `home = shire.bag_end` or `home = Base.shire.bag_end`)
+    #   are recorded in `state_aliases` so they resolve to the compiled child state.
+    # - Already-compiled top-level states from another class cannot be re-declared as new states.
+    direct_state_entries: list[tuple[str, State]] = []
+    state_aliases: list[tuple[str, StateRef]] = []
 
     for sid, st in raw_states:
-        if st._token in nested_child_tokens or st._parent is not None:
+        if st._token in nested_child_tokens:
+            state_aliases.append((sid, StateTokenRef(st._token)))
             continue
-        direct_state_objects.append(st)
-        if st.is_history:
-            child_histories.append(_history_to_blueprint(sid, st))
-        else:
-            child_states.append(
-                _state_to_blueprint(
-                    sid, st, scope_id=scope_id, machine_owned_funcs=machine_owned_funcs
-                )
+        if st._sealed and st._blueprint is None:
+            if st.parent is not None and st._blueprint_path is not None:
+                state_aliases.append((sid, StatePathRef(st._blueprint_path)))
+                continue
+            raise InvalidDefinition(
+                _(
+                    "Cannot declare state '{}' using already-compiled state {!r}. "
+                    "Create a new State() instance instead."
+                ).format(sid, st)
             )
+        direct_state_entries.append((sid, st))
+
+    all_known_tokens = seen_tokens.keys() | nested_child_tokens
 
     # Second pass: read events, transitions, callbacks, methods, and reject invalid nested attrs.
     transitions: list[TransitionBlueprint] = []
@@ -692,11 +761,12 @@ def read_body_blueprint(  # noqa: C901
                 key, _as_transition_list(val), specs, is_explicit_event_obj=False
             )
         elif isinstance(val, Event):
-            ids = (
-                [part for part in val.id.split(" ") if part]
-                if val._has_real_id
-                else _expand_event_id(key)
-            )
+            if val._has_real_id:
+                ids = [part for part in val.id.split(" ") if part]
+                if not ids:
+                    raise InvalidDefinition(_("Event '{}' cannot have an empty id.").format(key))
+            else:
+                ids = _expand_event_id(key)
             specs = [_event_spec_from_event(eid, val) for eid in ids]
             raw_trans = _as_transition_list(val._transitions)
             if not val._has_real_id:
@@ -723,6 +793,38 @@ def read_body_blueprint(  # noqa: C901
                 ).format(key, state_id or name or "compound")
             )
 
+    # Build blueprints for direct states/histories now that named transitions are indexed,
+    # so programmatic `State(states=[...], history=[...])` child/history transitions are lowered
+    # without duplicating transitions already bound to named events.
+    child_states: list[StateBlueprint] = []
+    child_histories: list[HistoryBlueprint] = []
+    direct_state_objects: list[State] = []
+
+    for sid, st in direct_state_entries:
+        direct_state_objects.append(st)
+        if st.is_history:
+            child_histories.append(
+                _history_to_blueprint(
+                    sid,
+                    st,
+                    scope_id=scope_id,
+                    machine_owned_funcs=machine_owned_funcs,
+                    known_tokens=all_known_tokens,
+                    bound_transition_index=bound_transition_index,
+                )
+            )
+        else:
+            child_states.append(
+                _state_to_blueprint(
+                    sid,
+                    st,
+                    scope_id=scope_id,
+                    machine_owned_funcs=machine_owned_funcs,
+                    known_tokens=all_known_tokens,
+                    bound_transition_index=bound_transition_index,
+                )
+            )
+
     # Third pass: capture bare (unassigned) transitions!
     if scope is not None and scope.transitions:
         for t in scope.transitions:
@@ -734,9 +836,10 @@ def read_body_blueprint(  # noqa: C901
                 if (
                     not isinstance(src, AnyState)
                     and not src._sealed
-                    and src._token not in seen_tokens
+                    and src._token not in all_known_tokens
                     and all(
-                        not tgt._sealed and tgt._token not in seen_tokens for tgt in t._targets
+                        not tgt._sealed and tgt._token not in all_known_tokens
+                        for tgt in t._targets
                     )
                 ):
                     continue
@@ -747,7 +850,7 @@ def read_body_blueprint(  # noqa: C901
                         extra_events=(),
                         scope_id=scope_id,
                         machine_owned_funcs=machine_owned_funcs,
-                        known_tokens=seen_tokens,
+                        known_tokens=all_known_tokens,
                     )
                 )
     for st in direct_state_objects:
@@ -764,7 +867,7 @@ def read_body_blueprint(  # noqa: C901
                         extra_events=(),
                         scope_id=scope_id,
                         machine_owned_funcs=machine_owned_funcs,
-                        known_tokens=seen_tokens,
+                        known_tokens=all_known_tokens,
                     )
                 )
 
@@ -816,8 +919,7 @@ def read_body_blueprint(  # noqa: C901
         for item in ensure_iterable(normalize_invoke_callbacks(invoke)):
             own_callbacks.append(CallbackBinding(group=CallbackGroup.INVOKE, func=item))
     if donedata is not None:
-        if not final:
-            raise InvalidDefinition(_("'donedata' can only be specified on final states."))
+        validate_donedata_final(final)
         for item in ensure_iterable(donedata):
             own_callbacks.append(CallbackBinding(group=CallbackGroup.ENTER, func=item))
 
@@ -833,6 +935,7 @@ def read_body_blueprint(  # noqa: C901
         transitions=tuple(transitions),
         events=tuple(events),
         event_aliases=tuple(event_aliases),
+        state_aliases=tuple(state_aliases),
         unnamed_events=tuple(unnamed_events),
         callbacks=tuple(own_callbacks),
         state_callbacks=tuple(state_callbacks),
@@ -888,15 +991,29 @@ def merge_mro_blueprints(
     merged_history: list[HistoryBlueprint] = []
     member_owners: dict[str, str] = {}
 
+    # A plain Python mixin (no `__blueprint__`) acts as if mixed into the earliest
+    # concrete StateChart class in the lineage that inherits from it.
+    scope_owners: dict[type, type] = {}
+    for other_cls, _other_bp in entries:
+        if other_cls is own_cls or hasattr(other_cls, "__blueprint__"):
+            scope_owners[other_cls] = other_cls
+        else:
+            host = next(
+                (
+                    candidate
+                    for candidate, _cbp in entries
+                    if (candidate is own_cls or hasattr(candidate, "__blueprint__"))
+                    and issubclass(candidate, other_cls)
+                ),
+                own_cls,
+            )
+            scope_owners[other_cls] = host
+
     for cls_entry, bp in entries:
         sub_scopes = frozenset(
             other_bp.scope_id
             for other_cls, other_bp in entries
-            if other_bp.scope_id is not None
-            and (
-                issubclass(other_cls, cls_entry)
-                or (not hasattr(other_cls, "__blueprint__") and issubclass(cls_entry, other_cls))
-            )
+            if other_bp.scope_id is not None and issubclass(scope_owners[other_cls], cls_entry)
         )
         for st in _tag_root_children_with_scopes(bp.states, sub_scopes):
             if st.id in member_owners:
@@ -930,6 +1047,7 @@ def merge_mro_blueprints(
         transitions=tuple(t for r in roots for t in r.transitions),
         events=tuple(e for r in roots for e in r.events),
         event_aliases=tuple(a for r in roots for a in r.event_aliases),
+        state_aliases=tuple(sa for r in roots for sa in r.state_aliases),
         unnamed_events=tuple(u for r in roots for u in r.unnamed_events),
         callbacks=own_root.callbacks,
         state_callbacks=tuple(sc for r in roots for sc in r.state_callbacks),

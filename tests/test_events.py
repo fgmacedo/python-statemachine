@@ -400,10 +400,16 @@ class TestEventBindingAndAliases:
             b = State(final=True)
             go = a.to(b)
 
-        with pytest.raises(InvalidDefinition, match="compiled event"):
+        with pytest.raises(InvalidDefinition, match="outside a class body"):
 
             @Simple.go.on
             def late_cb(self):
+                pass
+
+        with pytest.raises(InvalidDefinition, match="outside a class body"):
+
+            @Event("standalone").on
+            def late_standalone(self):
                 pass
 
     def test_event_with_space_separated_id_splits_and_preserves_metadata(self):
@@ -482,3 +488,37 @@ class TestEventBindingAndAliases:
         assert {"t", "go", "finish", "extra", "ev", "back"} == {
             e.id for e in EdgeDeclarations.events
         }
+
+    def test_inherited_event_without_explicit_delay_does_not_conflict_in_subclass(self):
+        class Base(StateChart):
+            a = State(initial=True)
+            b = State()
+            c = State(final=True)
+            go = a.to(b)
+            finish = b.to(c)
+
+        class Sub(Base):
+            extra = Event(Base.b.to(Base.c), id="go", delay=10)
+            also = Base.a.to(Base.c, event=Base.go)
+
+        assert Sub._events["go"].delay == 10
+
+    def test_empty_event_id_rejected(self):
+        with pytest.raises(InvalidDefinition, match="cannot have an empty id"):
+
+            class EmptyEventId(StateChart):
+                a = State(initial=True)
+                b = State(final=True)
+                go = Event(a.to(b), id="   ")
+
+    def test_event_split_preserves_delay_and_internal(self):
+        parts = Event("ev1 ev2", delay=25).split()
+        assert [(e.id, e.delay, e.internal) for e in parts] == [
+            ("ev1", 25, False),
+            ("ev2", 25, False),
+        ]
+        parts_internal = Event("i1 i2", internal=True).split()
+        assert [(e.id, e.delay, e.internal) for e in parts_internal] == [
+            ("i1", 0, True),
+            ("i2", 0, True),
+        ]

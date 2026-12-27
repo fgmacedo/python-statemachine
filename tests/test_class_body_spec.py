@@ -991,3 +991,67 @@ class TestNamespaceAndCallbacks:
             state_id="__root__", attrs={"outer": stub_io_outer}, nested=False
         )
         assert bp_reused.states[0].id == "outer"
+
+    async def test_states_collection_named_like_protected_api_does_not_overwrite_method(
+        self, sm_runner
+    ):
+        class E(Enum):
+            a = 1
+            b = 2
+
+        class ProtectedBundle(StateChart):
+            send = States.from_enum(E, initial=E.a, final=E.b)
+            go = send.a.to(send.b)
+
+        sm = await sm_runner.start(ProtectedBundle)
+        await sm_runner.send(sm, "go")
+        assert set(sm.configuration_values) == {E.b}
+
+    def test_initial_transition_with_cond_and_targetless_history_default_rejected(self):
+        from statemachine.io import create_machine_class_from_definition
+
+        with pytest.raises(InvalidDefinition, match="Initial transitions"):
+            create_machine_class_from_definition(
+                "BadInitialCond",
+                {
+                    "box": {
+                        "initial": True,
+                        "states": {"a": {"initial": True}, "b": {"final": True}},
+                        "transitions": [{"target": "b", "initial": True, "cond": "flag"}],
+                    }
+                },
+            )
+
+        with pytest.raises(InvalidDefinition, match="must specify a target"):
+
+            class TargetlessHistory(StateChart):
+                a = State(initial=True)
+                b = State()
+                h = HistoryState()
+                h.to(None)
+                go = a.to(b)
+                back = b.to(h)
+
+    def test_names_resolved_by_name_includes_root_history_default_callbacks(self):
+        with pytest.raises(InvalidDefinition, match="Callback 'setup'"):
+
+            class RootHistoryCallbackClash(StateChart):
+                h = HistoryState()
+
+                class work(State.Compound, initial=True):
+                    s1 = State(initial=True)
+                    s2 = State(final=True)
+                    step = s1.to(s2)
+
+                    @s1.enter
+                    def setup(self):
+                        pass
+
+                other = State()
+                h.to(work, on="setup")
+                leave = work.to(other)
+                resume = other.to(h)
+
+                @other.enter
+                def setup(self):
+                    pass

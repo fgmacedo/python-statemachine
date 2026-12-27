@@ -65,6 +65,13 @@ def iterate_states_and_transitions(states: Iterable["State"]):
             yield from iterate_states_and_transitions(state.history)
 
 
+def iterate_root_states_and_transitions(root: "State"):
+    """Yield every state, history state, and transition below ``root``."""
+    yield from iterate_states_and_transitions(root.states)
+    if root.history:
+        yield from iterate_states_and_transitions(root.history)
+
+
 def iterate_states(states: Iterable["State"]):
     for state in states:
         yield state
