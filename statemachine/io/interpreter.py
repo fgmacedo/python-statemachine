@@ -18,7 +18,7 @@ from typing import Any
 from ..exceptions import InvalidDefinition
 from ..statemachine import StateChart
 from .builder import DefinitionBuilder
-from .class_factory import create_machine_class_from_definition
+from .class_factory import build_class_from_blueprint
 from .evaluators import Evaluator
 from .invoke import Invoker
 from .model import InvokeDefinition
@@ -47,8 +47,10 @@ class Interpreter:
     def process_definition(
         self, definition: StateMachineDefinition, location: str, is_invoked: bool = False
     ):
-        kwargs = self._builder.build_class_kwargs(definition, is_invoked=is_invoked)
-        self._add(location, kwargs)
+        blueprint, extra_kwargs = self._builder.build_blueprint(
+            definition, name=location, is_invoked=is_invoked
+        )
+        self._add(location, blueprint, extra_kwargs)
 
     def start(self, **kwargs):
         self.root_cls = next(iter(self.scs.values()))
@@ -117,12 +119,12 @@ class Interpreter:
         self.process_definition(definition, location=child_name, is_invoked=True)
         return self.scs[child_name]
 
-    def _add(self, location: str, definition: dict[str, Any]):
+    def _add(self, location: str, blueprint, extra_kwargs: dict[str, Any]):
         try:
-            sc_class = create_machine_class_from_definition(location, **definition)
+            sc_class = build_class_from_blueprint(blueprint, **extra_kwargs)
             self.scs[location] = sc_class
             return sc_class
         except Exception as e:  # pragma: no cover
             raise InvalidDefinition(
-                f"Failed to create state machine class: {e} from definition: {definition}"
+                f"Failed to create state machine class: {e} from blueprint: {blueprint.name}"
             ) from e

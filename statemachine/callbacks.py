@@ -55,7 +55,10 @@ class CallbackGroup(IntEnum):
     COND = auto()
 
     def build_key(self, specs: "CallbackSpecList") -> str:
-        return f"{self.name}@{id(specs)}"
+        return f"{_GROUP_NAMES[self]}@{id(specs)}"
+
+
+_GROUP_NAMES: dict[int, str] = {group: group.name for group in CallbackGroup}
 
 
 class CallbackSpec:
@@ -110,9 +113,9 @@ class CallbackSpec:
             and self.reference == SpecReference.NAME
         )
 
-        self.lookup_name: str = self.attr_name
-        """Attribute of the machine holding an unbounded callable. Differs from `attr_name`
-        when nested state bodies share the name and each function is stored apart."""
+        self.bind_to_machine: bool = False
+        """Whether an unbounded callable declared in a statechart or nested body should bind
+        directly to the statechart instance if its class attribute was shadowed or stored apart."""
 
     def __repr__(self):
         return f"{type(self).__name__}({self.func!r}, is_convention={self.is_convention!r})"
@@ -141,6 +144,26 @@ class SpecListGrouper:
         return self
 
     def __call__(self, callback):
+        if self.list._sealed:
+            from .blueprint import CallbackAttachment
+            from .blueprint import current_body_scope
+
+            scope = current_body_scope()
+            if scope is None or self.list._owner is None:
+                from .exceptions import InvalidDefinition
+
+                raise InvalidDefinition(
+                    _("Cannot attach decorator callback to a sealed state outside a class body.")
+                )
+            scope.record_callback(
+                CallbackAttachment(
+                    target=self.list._owner,
+                    group=self.group,
+                    func=callback,
+                    priority=CallbackPriority.DECORATOR,
+                )
+            )
+            return callback
         return self.list._add_unbounded_callback(callback, group=self.group)
 
     def _add_unbounded_callback(self, func, is_event=False, transitions=None, **kwargs):
@@ -164,6 +187,8 @@ class CallbackSpecList:
         self.conventional_specs = set()
         self._groupers: dict[CallbackGroup, SpecListGrouper] = {}
         self.factory = factory
+        self._sealed: bool = False
+        self._owner: Any = None
 
     def __repr__(self):
         return f"{type(self).__name__}({self.items!r}, factory={self.factory!r})"

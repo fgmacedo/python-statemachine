@@ -7,6 +7,20 @@ if TYPE_CHECKING:
     from .state import State
 
 
+def _adjacent_states(state: "State"):
+    for t in state.transitions:
+        yield from t.targets
+    # An un-defaulted history state falls back to its parent's initial child(ren).
+    if state.is_history and not state.transitions and state._parent is not None:
+        yield from (child for child in state._parent.states if child.initial)
+    # Entering a compound/parallel state implicitly enters its initial children.
+    yield from (child for child in state.states if child.initial)
+    yield from state.history
+    # Being in a child state implies being in all ancestor states (excluding internal root).
+    if state.parent:
+        yield state.parent
+
+
 def visit_connected_states(state: "State"):
     visit = deque["State"]()
     already_visited = set()
@@ -17,17 +31,7 @@ def visit_connected_states(state: "State"):
             continue
         already_visited.add(state)
         yield state
-        visit.extend(t.target for t in state.transitions if t.target)
-        # Traverse the state hierarchy: entering a compound/parallel state
-        # implicitly enters its initial children (all children for parallel).
-        for child in state.states:
-            if child.initial:
-                visit.append(child)
-        for child in state.history:
-            visit.append(child)
-        # Being in a child state implies being in all ancestor states.
-        if state.parent:
-            visit.append(state.parent)
+        visit.extend(_adjacent_states(state))
 
 
 def disconnected_states(starting_state: "State", all_states: MutableSet["State"]):

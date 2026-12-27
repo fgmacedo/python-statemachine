@@ -1,14 +1,10 @@
-"""Build a :class:`~statemachine.statemachine.StateChart` class from a dict definition.
+"""Build a :class:`~statemachine.statemachine.StateChart` class from a blueprint or dict.
 
-This is the lowest layer of the IO stack: it turns a plain mapping (the ``TransitionDict`` /
-``StateDefinition`` schema declared here) into a concrete ``StateChart`` subclass via the
-:class:`~statemachine.factory.StateMachineMetaclass`. The higher layers (the format readers,
-the :class:`~statemachine.io.builder.DefinitionBuilder`, the
-:class:`~statemachine.io.interpreter.Interpreter`) compile their neutral IR down to this
-schema and call :func:`create_machine_class_from_definition`.
-
-It depends only on the core (``factory``/``state``/``statemachine``/``transition``), never on
-the loader stack, so importing it never triggers an import cycle.
+This is the lowest layer of the IO stack: :func:`build_class_from_blueprint` compiles a
+format-neutral :class:`~statemachine.blueprint.StateChartBlueprint` into a concrete
+``StateChart`` subclass via :class:`~statemachine.factory.StateMachineMetaclass`.
+:func:`create_machine_class_from_definition` adapts the public dictionary schema into a
+:class:`~statemachine.blueprint.StateChartBlueprint` and delegates to the same compiler.
 """
 
 from collections.abc import Mapping
@@ -18,12 +14,21 @@ from typing import Protocol
 from typing import TypedDict
 from typing import cast
 
+from ..blueprint import CallbackBinding
+from ..blueprint import HistoryBlueprint
+from ..blueprint import StateBlueprint
+from ..blueprint import StateChartBlueprint
+from ..blueprint import StatePathRef
+from ..blueprint import TransitionBlueprint
+from ..blueprint import next_scope_id
+from ..callbacks import CallbackGroup
+from ..callbacks import CallbackPriority
+from ..event import _expand_event_id
+from ..exceptions import InvalidDefinition
 from ..factory import StateMachineMetaclass
-from ..state import HistoryState
-from ..state import State
+from ..invoke import normalize_invoke_callbacks
 from ..statemachine import StateChart
-from ..transition import Transition
-from ..transition_list import TransitionList
+from ..utils import ensure_iterable
 
 
 class ActionProtocol(Protocol):  # pragma: no cover
@@ -35,12 +40,12 @@ class TransitionDict(TypedDict, total=False):
     event: "str | None"
     internal: bool
     initial: bool
-    validators: "str | ActionProtocol | Sequence[str] | Sequence[ActionProtocol]"
-    cond: "str | ActionProtocol | Sequence[str] | Sequence[ActionProtocol]"
-    unless: "str | ActionProtocol | Sequence[str] | Sequence[ActionProtocol]"
-    on: "str | ActionProtocol | Sequence[str] | Sequence[ActionProtocol]"
-    before: "str | ActionProtocol | Sequence[str] | Sequence[ActionProtocol]"
-    after: "str | ActionProtocol | Sequence[str] | Sequence[ActionProtocol]"
+    validators: "str | ActionProtocol | Sequence[str | ActionProtocol]"
+    cond: "str | ActionProtocol | Sequence[str | ActionProtocol]"
+    unless: "str | ActionProtocol | Sequence[str | ActionProtocol]"
+    on: "str | ActionProtocol | Sequence[str | ActionProtocol]"
+    before: "str | ActionProtocol | Sequence[str | ActionProtocol]"
+    after: "str | ActionProtocol | Sequence[str | ActionProtocol]"
 
 
 TransitionsDict = dict["str | None", list[TransitionDict]]
@@ -53,14 +58,10 @@ class BaseStateKwargs(TypedDict, total=False):
     initial: bool
     final: bool
     parallel: bool
-    enter: "str | ActionProtocol | Sequence[str] | Sequence[ActionProtocol]"
-    exit: "str | ActionProtocol | Sequence[str] | Sequence[ActionProtocol]"
+    enter: "str | ActionProtocol | Sequence[str | ActionProtocol]"
+    exit: "str | ActionProtocol | Sequence[str | ActionProtocol]"
+    invoke: Any
     donedata: "ActionProtocol | None"
-
-
-class StateKwargs(BaseStateKwargs, total=False):
-    states: list[State]
-    history: list[HistoryState]
 
 
 class HistoryKwargs(TypedDict, total=False):
@@ -81,81 +82,251 @@ class StateDefinition(BaseStateKwargs, total=False):
     transitions: TransitionsList
 
 
-def _parse_history(
-    states: Mapping[str, "HistoryKwargs |HistoryDefinition"],
-) -> tuple[dict[str, HistoryState], dict[str, dict]]:
-    states_instances: dict[str, HistoryState] = {}
-    events_definitions: dict[str, dict] = {}
-    for state_id, state_definition in states.items():
-        state_definition = cast(HistoryDefinition, state_definition)
-        transition_defs = state_definition.pop("on", {})
-        transition_list = state_definition.pop("transitions", [])
-        if transition_list:
-            transition_defs[None] = transition_list
-
-        if transition_defs:
-            events_definitions[state_id] = transition_defs
-
-        state_definition = cast(HistoryKwargs, state_definition)
-        states_instances[state_id] = HistoryState(**state_definition)
-
-    return (states_instances, events_definitions)
+def _collect_paths(
+    states: Mapping[str, Mapping[str, Any]],
+    prefix: tuple[str, ...],
+    id_to_path: dict[str, tuple[str, ...]],
+) -> None:
+    for state_id, state_def in states.items():
+        path = (*prefix, state_id)
+        id_to_path[state_id] = path
+        inner_states = state_def.get("states")
+        if inner_states:
+            _collect_paths(inner_states, path, id_to_path)
+        inner_history = state_def.get("history")
+        if inner_history:
+            for hist_id in inner_history:
+                id_to_path[hist_id] = (*path, hist_id)
 
 
-def _parse_states(
+def _callback_bindings(
+    value: Any,
+    group: CallbackGroup,
+    *,
+    expected_value: "bool | None" = None,
+) -> list[CallbackBinding]:
+    if value is None:
+        return []
+    return [
+        CallbackBinding(
+            group=group,
+            func=item,
+            priority=CallbackPriority.INLINE,
+            expected_value=expected_value,
+        )
+        for item in ensure_iterable(value)
+    ]
+
+
+def _resolve_target_refs(
+    target_state_id: "str | None", id_to_path: dict[str, tuple[str, ...]]
+) -> tuple[StatePathRef, ...]:
+    if not target_state_id:
+        return ()
+    target_ids = target_state_id.split() if " " in target_state_id else [target_state_id]
+    refs: list[StatePathRef] = []
+    for tid in target_ids:
+        if tid not in id_to_path:
+            raise InvalidDefinition(f"Unknown target state '{tid}'.")
+        refs.append(StatePathRef(id_to_path[tid]))
+    return tuple(refs)
+
+
+def _build_transitions_from_dict(
+    source_path: tuple[str, ...],
+    on_dict: Mapping[str | None, list[TransitionDict]],
+    trans_list: list[TransitionDict],
+    *,
+    id_to_path: dict[str, tuple[str, ...]],
+    scope_id: int,
+) -> tuple[TransitionBlueprint, ...]:
+    grouped: list[tuple[str | None, list[TransitionDict]]] = list(on_dict.items())
+    if trans_list:
+        grouped.append((None, trans_list))
+
+    result: list[TransitionBlueprint] = []
+    for event_name, transitions_data in grouped:
+        for t_data in transitions_data:
+            t_event = t_data.get("event")
+            raw_parts: list[str] = []
+            if event_name is not None:
+                for part in event_name.split():
+                    raw_parts.extend(_expand_event_id(part))
+            if t_event is not None:
+                raw_parts.extend(t_event.split())
+            events = tuple(dict.fromkeys(raw_parts))
+
+            callbacks: list[CallbackBinding] = []
+            callbacks.extend(_callback_bindings(t_data.get("validators"), CallbackGroup.VALIDATOR))
+            callbacks.extend(
+                _callback_bindings(t_data.get("cond"), CallbackGroup.COND, expected_value=True)
+            )
+            callbacks.extend(
+                _callback_bindings(t_data.get("unless"), CallbackGroup.COND, expected_value=False)
+            )
+            callbacks.extend(_callback_bindings(t_data.get("before"), CallbackGroup.BEFORE))
+            callbacks.extend(_callback_bindings(t_data.get("on"), CallbackGroup.ON))
+            callbacks.extend(_callback_bindings(t_data.get("after"), CallbackGroup.AFTER))
+
+            result.append(
+                TransitionBlueprint(
+                    source=StatePathRef(source_path),
+                    targets=_resolve_target_refs(t_data.get("target"), id_to_path),
+                    events=events,
+                    internal=bool(t_data.get("internal", False)),
+                    initial=bool(t_data.get("initial", False)),
+                    callbacks=tuple(callbacks),
+                    scope_id=scope_id,
+                )
+            )
+    return tuple(result)
+
+
+def _build_state_blueprints(
+    states: Mapping[str, Mapping[str, Any]],
+    *,
+    prefix: tuple[str, ...],
+    id_to_path: dict[str, tuple[str, ...]],
+    parent_scope: int,
+) -> tuple[tuple[StateBlueprint, ...], list[TransitionBlueprint]]:
+    result_states: list[StateBlueprint] = []
+    collected_transitions: list[TransitionBlueprint] = []
+
+    for state_id, raw_def in states.items():
+        path = (*prefix, state_id)
+        child_scope = next_scope_id()
+
+        inner_states_def = raw_def.get("states") or {}
+        inner_history_def = raw_def.get("history") or {}
+        on_dict = raw_def.get("on") or {}
+        trans_list = raw_def.get("transitions") or []
+
+        child_states, child_transitions = _build_state_blueprints(
+            inner_states_def,
+            prefix=path,
+            id_to_path=id_to_path,
+            parent_scope=child_scope,
+        )
+
+        histories: list[HistoryBlueprint] = []
+        for hist_id, h_def in inner_history_def.items():
+            h_path = (*path, hist_id)
+            h_trans = _build_transitions_from_dict(
+                h_path,
+                h_def.get("on") or {},
+                h_def.get("transitions") or [],
+                id_to_path=id_to_path,
+                scope_id=child_scope,
+            )
+            histories.append(
+                HistoryBlueprint(
+                    id=hist_id,
+                    name=h_def.get("name", ""),
+                    value=h_def.get("value"),
+                    type=h_def.get("type", "shallow"),
+                    transitions=h_trans,
+                )
+            )
+
+        own_transitions = _build_transitions_from_dict(
+            path,
+            on_dict,
+            trans_list,
+            id_to_path=id_to_path,
+            scope_id=parent_scope,
+        )
+        collected_transitions.extend(own_transitions)
+
+        callbacks: list[CallbackBinding] = []
+        callbacks.extend(_callback_bindings(raw_def.get("enter"), CallbackGroup.ENTER))
+        callbacks.extend(_callback_bindings(raw_def.get("exit"), CallbackGroup.EXIT))
+        callbacks.extend(
+            _callback_bindings(
+                normalize_invoke_callbacks(raw_def.get("invoke")), CallbackGroup.INVOKE
+            )
+        )
+        donedata = raw_def.get("donedata")
+        is_final = bool(raw_def.get("final", False))
+        if donedata is not None:
+            if not is_final:
+                raise InvalidDefinition("'donedata' can only be specified on final states.")
+            callbacks.extend(_callback_bindings(donedata, CallbackGroup.ENTER))
+
+        result_states.append(
+            StateBlueprint(
+                id=state_id,
+                name=raw_def.get("name", ""),
+                value=raw_def.get("value"),
+                initial=bool(raw_def.get("initial", False)),
+                final=is_final,
+                parallel=bool(raw_def.get("parallel", False)),
+                states=child_states,
+                history=tuple(histories),
+                transitions=tuple(child_transitions),
+                callbacks=tuple(callbacks),
+                scope_id=child_scope,
+                origin_scopes=frozenset({parent_scope}),
+            )
+        )
+
+    return tuple(result_states), collected_transitions
+
+
+def blueprint_from_definition(
+    name: str,
     states: Mapping[str, "BaseStateKwargs | StateDefinition"],
-) -> tuple[dict[str, State], dict[str, dict]]:
-    states_instances: dict[str, State] = {}
-    events_definitions: dict[str, dict] = {}
+    **definition: Any,
+) -> StateChartBlueprint:
+    """Lower a dictionary statechart definition into an immutable :class:`StateChartBlueprint`."""
+    id_to_path: dict[str, tuple[str, ...]] = {}
+    _collect_paths(cast("Mapping[str, Mapping[str, Any]]", states), (), id_to_path)
 
-    for state_id, state_definition in states.items():
-        # Process nested states. Replaces `states` as a definition by a list of `State` instances.
-        state_definition = cast(StateDefinition, state_definition)
+    root_scope = next_scope_id()
+    top_states, top_transitions = _build_state_blueprints(
+        cast("Mapping[str, Mapping[str, Any]]", states),
+        prefix=(),
+        id_to_path=id_to_path,
+        parent_scope=root_scope,
+    )
 
-        # pop the nested states, history and transitions definitions
-        inner_states_defs: dict[str, StateDefinition] = state_definition.pop("states", {})
-        inner_history_defs: dict[str, HistoryDefinition] = state_definition.pop("history", {})
-        transition_defs = state_definition.pop("on", {})
-        transition_list = state_definition.pop("transitions", [])
-        if transition_list:
-            transition_defs[None] = transition_list
+    root_bp = StateBlueprint(
+        id="__root__",
+        name=name,
+        states=top_states,
+        transitions=tuple(top_transitions),
+        scope_id=root_scope,
+        origin_scopes=frozenset({root_scope}),
+    )
 
-        if inner_states_defs:
-            inner_states, inner_events = _parse_states(inner_states_defs)
+    return StateChartBlueprint(
+        name=name,
+        root=root_bp,
+        start_configuration_values=tuple(definition.get("start_configuration_values", ())),
+        validate_disconnected_states=definition.get("validate_disconnected_states", True),
+        validate_trap_states=definition.get("validate_trap_states", True),
+        validate_final_reachability=definition.get("validate_final_reachability", True),
+    )
 
-            top_level_states = [
-                state._set_id(state_id)
-                for state_id, state in inner_states.items()
-                if not state.parent
-            ]
-            state_definition["states"] = top_level_states  # type: ignore
-            states_instances.update(inner_states)
-            events_definitions.update(inner_events)
 
-        if inner_history_defs:
-            inner_history, inner_events = _parse_history(inner_history_defs)
-
-            top_level_history = [
-                state._set_id(state_id)
-                for state_id, state in inner_history.items()
-                if not state.parent
-            ]
-            state_definition["history"] = top_level_history  # type: ignore
-            states_instances.update(inner_history)
-            events_definitions.update(inner_events)
-
-        if transition_defs:
-            events_definitions[state_id] = transition_defs
-
-        state_definition = cast(BaseStateKwargs, state_definition)
-        states_instances[state_id] = State(**state_definition)
-
-    return (states_instances, events_definitions)
+def build_class_from_blueprint(
+    blueprint: StateChartBlueprint, **extra_attrs: Any
+) -> "type[StateChart]":
+    """Compile a :class:`StateChartBlueprint` into a concrete :class:`StateChart` subclass."""
+    attrs: dict[str, Any] = {
+        **extra_attrs,
+        "validate_disconnected_states": blueprint.validate_disconnected_states,
+        "validate_trap_states": blueprint.validate_trap_states,
+        "validate_final_reachability": blueprint.validate_final_reachability,
+        "_pre_blueprint": blueprint,
+    }
+    if blueprint.start_configuration_values:
+        attrs["start_configuration_values"] = list(blueprint.start_configuration_values)
+    return cast("type[StateChart]", StateMachineMetaclass(blueprint.name, (StateChart,), attrs))
 
 
 def create_machine_class_from_definition(
-    name: str, states: Mapping[str, "StateKwargs | StateDefinition"], **definition
-) -> "type[StateChart]":  # noqa: C901
+    name: str, states: Mapping[str, "BaseStateKwargs | StateDefinition"], **definition
+) -> "type[StateChart]":
     """Create a StateChart class dynamically from a dictionary definition.
 
     Args:
@@ -185,52 +356,5 @@ def create_machine_class_from_definition(
     ... )
 
     """
-    states_instances, events_definitions = _parse_states(states)
-
-    events: dict[str, TransitionList] = {}
-    for state_id, state_events in events_definitions.items():
-        for event_name, transitions_data in state_events.items():
-            for transition_data in transitions_data:
-                source = states_instances[state_id]
-
-                target_state_id = transition_data["target"]
-                transition_event_name = transition_data.get("event")
-                if event_name is not None and transition_event_name is not None:
-                    transition_event_name = f"{event_name} {transition_event_name}"
-                elif event_name is not None:
-                    transition_event_name = event_name
-
-                transition_kwargs = {
-                    "event": transition_event_name,
-                    "internal": transition_data.get("internal"),
-                    "initial": transition_data.get("initial"),
-                    "validators": transition_data.get("validators"),
-                    "cond": transition_data.get("cond"),
-                    "unless": transition_data.get("unless"),
-                    "on": transition_data.get("on"),
-                    "before": transition_data.get("before"),
-                    "after": transition_data.get("after"),
-                }
-
-                # Handle multi-target transitions (space-separated target IDs)
-                if target_state_id and isinstance(target_state_id, str) and " " in target_state_id:
-                    target_ids = target_state_id.split()
-                    targets = [states_instances[tid] for tid in target_ids]
-                    t = Transition(source, target=targets, **transition_kwargs)
-                    source.transitions.add_transitions(t)
-                    transition = TransitionList([t])
-                else:
-                    target = states_instances[target_state_id] if target_state_id else None
-                    transition = source.to(target, **transition_kwargs)
-
-                if event_name in events:
-                    events[event_name] |= transition
-                elif event_name is not None:
-                    events[event_name] = transition
-
-    top_level_states = {
-        state_id: state for state_id, state in states_instances.items() if not state.parent
-    }
-
-    attrs_mapper = {**definition, **top_level_states, **events}
-    return StateMachineMetaclass(name, (StateChart,), attrs_mapper)  # type: ignore[return-value]
+    blueprint = blueprint_from_definition(name, states, **definition)
+    return build_class_from_blueprint(blueprint, **definition)

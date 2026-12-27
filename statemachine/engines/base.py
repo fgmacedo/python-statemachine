@@ -19,6 +19,7 @@ from ..event_data import EventData
 from ..event_data import TriggerData
 from ..exceptions import InvalidDefinition
 from ..exceptions import TransitionNotAllowed
+from ..factory import root_state
 from ..invoke import InvokeManager
 from ..orderedset import OrderedSet
 from ..state import HistoryState
@@ -58,7 +59,7 @@ class StateTransition:
 #: What entering states needs, worked out before any callback runs: the states in entry order,
 #: those entered by default, the default history content, and the new configuration.
 _EntryPlan = tuple[
-    list[StateTransition], OrderedSet[StateTransition], dict[str, Any], OrderedSet[State]
+    list[StateTransition], OrderedSet[StateTransition], dict[State, Any], OrderedSet[State]
 ]
 
 
@@ -147,6 +148,7 @@ class BaseEngine:
         self.external_queue = EventQueue()
         self.internal_queue = EventQueue()
         self._sentinel = object()
+        self._root = root_state(type(sm))
         self.running = True
         self._processing = Lock()
         self._cache: dict = {}  # Cache for _get_args_kwargs results
@@ -265,6 +267,7 @@ class BaseEngine:
 
     def _initial_transitions(self, trigger_data):
         empty_state = State()
+        empty_state._parent = self._root
         configuration = self.sm._get_initial_configuration()
         transitions = [
             Transition(empty_state, state, event="__initial__") for state in configuration
@@ -323,11 +326,11 @@ class BaseEngine:
         states_to_exit = OrderedSet[StateTransition]()
 
         for transition in transitions:
-            if not transition.targets:
-                continue
             domain = self.get_transition_domain(transition)
+            if domain is None:
+                continue
             for state in self.sm.configuration:
-                if domain is None or state.is_descendant(domain):
+                if domain is self._root or state.is_descendant(domain):
                     info = StateTransition(transition=transition, state=state)
                     states_to_exit.add(info)
 
@@ -340,10 +343,12 @@ class BaseEngine:
            descendants of it
         2) no descendant of it has this property.
         """
+        if not transition.targets:
+            return None
         states = self.get_effective_target_states(transition)
         source = transition.source
-        if not states:
-            return None
+        if not states:  # pragma: no cover - defensive when history recorded empty set
+            return self._root
         elif (
             transition.internal
             and source.is_compound
@@ -355,7 +360,7 @@ class BaseEngine:
         elif transition.is_atomic_internal_self:
             return source
         else:
-            return self.find_lcca([transition.source] + list(states))
+            return self.find_lcca([transition.source] + list(states)) or self._root
 
     @staticmethod
     def find_lcca(states: list[State]) -> "State | None":
@@ -371,12 +376,8 @@ class BaseEngine:
         """
         # Get ancestors of the first state in the list, filtering for compound or SCXML elements
         head, *tail = states
-        ancestors = [anc for anc in head.ancestors() if anc.is_compound]
-
-        # Find the first ancestor that is also an ancestor of all other states in the list
-        ancestor: State
-        for ancestor in ancestors:
-            if all(state.is_descendant(ancestor) for state in tail):
+        for ancestor in head.ancestors():
+            if ancestor.is_compound and all(state.is_descendant(ancestor) for state in tail):
                 return ancestor
 
         return None
@@ -385,8 +386,8 @@ class BaseEngine:
         targets = OrderedSet[State]()
         for state in transition.targets:
             if state.is_history:
-                if state.id in self.sm.history_values:
-                    targets.update(self.sm.history_values[state.id])
+                if state.value in self.sm.history_values:
+                    targets.update(self.sm.history_values[state.value])
                 elif state.transitions:
                     targets.update(
                         state
@@ -394,7 +395,7 @@ class BaseEngine:
                         for state in self.get_effective_target_states(t)
                     )
                 else:
-                    targets.add(cast(State, state.parent))
+                    targets.add(cast(State, state._parent))
             else:
                 targets.add(state)
 
@@ -463,7 +464,7 @@ class BaseEngine:
                 if history.type.is_deep:
                     history_value = [s for s in self.sm.configuration if s.is_descendant(state)]
                 else:  # shallow history
-                    history_value = [s for s in self.sm.configuration if s.parent == state]
+                    history_value = [s for s in self.sm.configuration if s._parent == state]
 
                 self._debug(
                     "%s Saving '%s.%s' history state: '%s'",
@@ -472,7 +473,7 @@ class BaseEngine:
                     history,
                     [s.id for s in history_value],
                 )
-                self.sm.history_values[history.id] = history_value
+                self.sm.history_values[history.value] = history_value
 
         return ordered_states, result
 
@@ -503,6 +504,16 @@ class BaseEngine:
 
         return result
 
+    def _execute_default_history_content(
+        self, parent: State, default_history_content: dict[State, Any], trigger_data, **kwargs
+    ):
+        """Run the default transition of a history state of ``parent`` entered in its place."""
+        infos = default_history_content.get(parent)
+        if infos:
+            self._execute_transition_content(
+                [info.transition for info in infos], trigger_data, lambda t: t.on.key, **kwargs
+            )
+
     def _prepare_entry_states(
         self,
         enabled_transitions: list[Transition],
@@ -516,7 +527,7 @@ class BaseEngine:
         """
         states_to_enter = OrderedSet[StateTransition]()
         states_for_default_entry = OrderedSet[StateTransition]()
-        default_history_content: dict[str, Any] = {}
+        default_history_content: dict[State, Any] = {}
 
         self.compute_entry_set(
             enabled_transitions, states_to_enter, states_for_default_entry, default_history_content
@@ -561,12 +572,12 @@ class BaseEngine:
     def _handle_final_state(self, target: State, on_entry_result: list):
         """Handle final state entry: queue done events. No direct callback dispatch."""
         self._debug("%s Reached final state: %s", self._log_id, target)
-        if target.parent is None:
+        if target._parent is None or target._parent._is_root:
             self._invoke_manager.cancel_all()
             self.running = False
         else:
-            parent = target.parent
-            grandparent = parent.parent
+            parent = target._parent
+            grandparent = parent._parent
 
             donedata_args: tuple = ()
             donedata_kwargs: dict = {}
@@ -589,7 +600,7 @@ class BaseEngine:
                     BoundEvent(f"done.state.{grandparent.id}", _sm=self.sm, internal=True).put(
                         *donedata_args, **donedata_kwargs
                     )
-                    if grandparent.parent is None:
+                    if grandparent._parent is None or grandparent._parent._is_root:
                         self._root_parallel_final_pending = grandparent
 
     def _enter_states(
@@ -630,7 +641,17 @@ class BaseEngine:
         if self.sm.atomic_configuration_update:
             self.sm.configuration = new_configuration
 
-        initial_transitions = {i.state.id: i.transition for i in states_for_default_entry}
+        # The root is never entered, so its default history content runs before its children.
+        if default_history_content:
+            self._execute_default_history_content(
+                self._root,
+                default_history_content,
+                trigger_data,
+                previous_configuration=previous_configuration,
+                new_configuration=new_configuration,
+            )
+
+        initial_transitions = {i.state: i.transition for i in states_for_default_entry}
         for info in ordered_states:
             target = info.state
             transition = info.transition
@@ -649,19 +670,15 @@ class BaseEngine:
                 target.enter.key, *args, on_error=on_error, **kwargs
             )
 
-            initial_transition = initial_transitions.get(target.id)
+            initial_transition = initial_transitions.get(target)
             if initial_transition is not None:
                 result += self.sm._callbacks.call(initial_transition.on.key, *args, **kwargs)
 
-            # Handle default history states
-            default_history_transitions = [
-                i.transition for i in default_history_content.get(target.id, [])
-            ]
-            if default_history_transitions:
-                self._execute_transition_content(
-                    default_history_transitions,
+            if default_history_content:
+                self._execute_default_history_content(
+                    target,
+                    default_history_content,
                     trigger_data,
-                    lambda t: t.on.key,
                     previous_configuration=previous_configuration,
                     new_configuration=new_configuration,
                 )
@@ -692,7 +709,7 @@ class BaseEngine:
         for transition in transitions:
             # Determine the ancestor state (transition domain)
             ancestor = self.get_transition_domain(transition)
-            if ancestor is not None and ancestor in transition.targets:
+            if ancestor is not None and not ancestor._is_root and ancestor in transition.targets:
                 continue
 
             # Process each target state of the transition
@@ -770,19 +787,19 @@ class BaseEngine:
         Those it recorded; else its default transition's targets, whose content runs on entry
         of the parent; else the parent's own default entry.
         """
-        parent = cast(State, state.parent)
-        if state.id in self.sm.history_values:
+        parent = cast(State, state._parent)
+        if state.value in self.sm.history_values:
             self._debug(
                 "%s History state '%s.%s' %s restoring: '%s'",
                 self._log_id,
                 parent,
                 state,
                 state.type.value,
-                [s.id for s in self.sm.history_values[state.id]],
+                [s.id for s in self.sm.history_values[state.value]],
             )
             infos = [
                 StateTransition(transition=info.transition, state=history_state)
-                for history_state in self.sm.history_values[state.id]
+                for history_state in self.sm.history_values[state.value]
             ]
             for info_to_add in infos:
                 if state.type.is_deep:
@@ -806,7 +823,7 @@ class BaseEngine:
                 StateTransition(transition=transition, state=cast(State, transition.target))
                 for transition in state.transitions
             ]
-            default_history_content[parent.id] = infos
+            default_history_content[parent] = infos
             for info_to_add in infos:
                 self.add_descendant_states_to_enter(
                     info_to_add,

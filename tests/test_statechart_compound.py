@@ -424,8 +424,8 @@ class TestEventClassInsideCompound:
         await sm_runner.send(sm, "victory")
         assert {"war", "quest", "end", "battle", "won"} == set(sm.configuration_values)
 
-    def test_transition_less_event_declares_nothing(self):
-        """A nested ``Event`` carries only its id, so with no transitions it is dropped."""
+    def test_transition_less_event_is_declared(self):
+        """A nested ``Event`` with no transitions is declared and accessible, as at top level."""
 
         class Placeholder(StateChart):
             class shire(State.Compound):
@@ -435,8 +435,8 @@ class TestEventClassInsideCompound:
                 visit_pub = bag_end.to(green_dragon)
                 knock = Event(name="Knock on the door")
 
-        assert [event.id for event in Placeholder.events] == ["visit_pub"]
-        assert not hasattr(Placeholder, "knock")
+        assert [event.id for event in Placeholder.events] == ["visit_pub", "knock"]
+        assert Placeholder.knock.name == "Knock on the door"
 
 
 @pytest.mark.timeout(5)
@@ -1183,7 +1183,8 @@ class TestSubclassingCompoundWithCallbacks:
         class Child(Journey):
             pass
 
-        assert Child.shire is Journey.shire
+        assert Child.shire == Journey.shire
+        assert Child.shire is not Journey.shire
 
         sm = await sm_runner.start(Child)
         await sm_runner.send(sm, "visit_pub")

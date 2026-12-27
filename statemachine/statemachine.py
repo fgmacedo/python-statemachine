@@ -20,11 +20,13 @@ from .dispatcher import Listeners
 from .engines.async_ import AsyncEngine
 from .engines.sync import SyncEngine
 from .event import BoundEvent
+from .event import Event
 from .event_data import TriggerData
 from .exceptions import InvalidDefinition
 from .exceptions import InvalidStateValue
 from .exceptions import StateMachineError
 from .exceptions import TransitionNotAllowed
+from .factory import _PROTECTED_API_ATTRS
 from .factory import StateMachineMetaclass
 from .graph import iterate_states_and_transitions
 from .i18n import _
@@ -34,7 +36,6 @@ from .state import InstanceState
 from .utils import run_async_from_sync
 
 if TYPE_CHECKING:
-    from .event import Event
     from .state import State
     from .states import States
 
@@ -132,10 +133,11 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     """List of top-level :ref:`State` objects marked as ``final``."""
 
     _abstract: bool
-    _events: "dict[Event, None]"
+    _events: "dict[str, Event]"
     _protected_attrs: set
     _specs: CallbackSpecList
     _class_listeners: list[Any]
+    _root_state: "State"
 
     def __init__(
         self,
@@ -208,7 +210,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         for state in self.states_map.values():
             ist = InstanceState(state, self, instance_states)
             instance_states[state.value] = ist
-            if state.id not in events:
+            if state.id not in events and state.id not in _PROTECTED_API_ATTRS:
                 vars(self)[state.id] = ist
         return Configuration(
             instance_states=instance_states,
@@ -235,7 +237,11 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
     def __setattr__(self, name, value):
         # Fast path: internal/private attributes are never state IDs.
-        if not name.startswith("_") and name in self.__class__.states_map:
+        if (
+            not name.startswith("_")
+            and name not in _PROTECTED_API_ATTRS
+            and name in self.__class__.states_map
+        ):
             raise StateMachineError(
                 _("State overriding is not allowed. Trying to add '{}' to {}").format(value, name)
             )
@@ -290,7 +296,6 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         """Bind the state machine events to the target objects."""
 
         for event in self.events:
-            trigger = getattr(self, event)
             for target in targets:
                 if hasattr(target, event):
                     warnings.warn(
@@ -299,7 +304,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
                         stacklevel=2,
                     )
                     continue
-                setattr(target, event, trigger)
+                setattr(target, event, event)
 
     def _add_listener(self, listeners: "Listeners", allowed_references: SpecReference = SPECS_ALL):
         registry = self._callbacks
@@ -310,6 +315,13 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
                 registry=registry,
                 allowed_references=allowed_references,
             )
+        if self._root_state.history:
+            for visited in iterate_states_and_transitions(self._root_state.history):
+                listeners.resolve(
+                    visited._specs,
+                    registry=registry,
+                    allowed_references=allowed_references,
+                )
 
         return self
 
@@ -333,6 +345,14 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
                 raise InvalidDefinition(
                     f"Error on {visited!s} when resolving callbacks: {err}"
                 ) from err
+        if self._root_state.history:
+            for visited in iterate_states_and_transitions(self._root_state.history):
+                try:
+                    check_callbacks(visited._specs)
+                except Exception as err:
+                    raise InvalidDefinition(
+                        f"Error on {visited!s} when resolving callbacks: {err}"
+                    ) from err
 
         self._callbacks.async_or_sync()
 
@@ -426,13 +446,17 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     @property
     def events(self) -> "list[Event]":
         """List of all :ref:`Event` instances declared on this state machine."""
-        return [getattr(self, event) for event in self.__class__._events]
+        return [self._bind_event(event) for event in self.__class__._events.values()]
+
+    def _bind_event(self, event: Event) -> Event:
+        """Bind the canonical Event for this id to ``self``."""
+        return self.__class__._events.get(event, event).__get__(self, None)
 
     @property
     def allowed_events(self) -> "list[Event]":
         """List of the current allowed events."""
         return [
-            getattr(self, event)
+            self._bind_event(event)
             for state in self.configuration
             for event in state.transitions.unique_events
         ]
@@ -486,7 +510,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
             See: :ref:`triggering events`.
         """
-        know_event = getattr(self, event, None)
+        know_event = self.__class__._events.get(event)
         event_name = know_event.name if know_event else event
         if delay is None:
             delay = cast(float, know_event.delay if know_event else 0)
