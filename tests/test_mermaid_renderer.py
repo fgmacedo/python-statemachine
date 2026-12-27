@@ -231,6 +231,32 @@ class TestMermaidRendererActiveState:
 class TestMermaidRendererCompound:
     """Compound and parallel state tests."""
 
+    def test_compound_state_actions(self):
+        class Chart(StateChart):
+            class work(State.Compound, enter="setup", exit="cleanup"):
+                ready = State(initial=True)
+
+            done = State(final=True)
+            finish = work.to(done)
+
+            def setup(self):
+                pass
+
+            def cleanup(self):
+                pass
+
+        result = format(Chart, "mermaid")
+        assert "work {" in result
+        assert "        [*] --> ready" in result
+        assert (
+            "    }\n"
+            "    note right of work\n"
+            "        entry / setup\n"
+            "        exit / cleanup\n"
+            "    end note\n"
+        ) in result
+        assert "work : " not in result
+
     def test_compound_state(self):
         class SM(StateChart):
             class parent(State.Compound, name="Parent"):
