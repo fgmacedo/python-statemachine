@@ -1,9 +1,17 @@
+from collections.abc import Mapping
 from enum import Enum
+from typing import TYPE_CHECKING
+from typing import Any
+from typing import overload
 
 from .state import State
 from .utils import ensure_iterable
 
 EnumType = type[Enum]
+
+_INTERNAL_STATES_ATTRS: frozenset[str] = frozenset(
+    {"_states", "_lookup", "_instance_states", "_from_enum"}
+)
 
 
 class States:
@@ -33,7 +41,14 @@ class States:
 
     """
 
-    def __init__(self, states: "dict[str, State] | None" = None) -> None:
+    def __init__(
+        self,
+        states: "dict[str, State] | None" = None,
+        *,
+        _lookup: "Mapping[str, State | None] | None" = None,
+        _instance_states: "Mapping[Any, State] | None" = None,
+        _from_enum: bool = False,
+    ) -> None:
         """
         Initializes a new instance of the States class.
 
@@ -44,6 +59,24 @@ class States:
             None.
         """
         self._states: dict[str, State] = states if states is not None else {}
+        self._lookup: "Mapping[str, State | None] | None" = _lookup
+        self._instance_states: "Mapping[Any, State] | None" = _instance_states
+        self._from_enum: bool = _from_enum
+
+    def _wrap(self, state: State) -> State:
+        if self._instance_states is None:
+            return state
+        return self._instance_states.get(state.value, state)
+
+    def __get__(self, instance: Any, owner: Any = None) -> "States":
+        if instance is None or not hasattr(instance, "_config"):
+            return self
+        return States(
+            self._states,
+            _lookup=self._lookup,
+            _instance_states=instance._config._instance_states,
+            _from_enum=self._from_enum,
+        )
 
     def __repr__(self):
         return f"{list(self)}"
@@ -52,20 +85,45 @@ class States:
         return list(self) == list(other)
 
     def __getattr__(self, name: str) -> "State":
-        if name == "_states" or (name.startswith("__") and name.endswith("__")):
+        if name in _INTERNAL_STATES_ATTRS or (name.startswith("__") and name.endswith("__")):
             raise AttributeError(name)
         if name in self._states:
-            return self._states[name]
+            return self._wrap(self._states[name])
         raise AttributeError(f"{name} not found in {self.__class__.__name__}")
 
     def __len__(self):
         return len(self._states)
 
-    def __getitem__(self, index):
+    def _lookup_by_id(self, state_id: str) -> State:
+        if state_id in self._states:
+            return self._states[state_id]
+        if self._lookup is not None and state_id in self._lookup:
+            found = self._lookup[state_id]
+            if found is None:
+                raise KeyError(
+                    f"Ambiguous state id {state_id!r}; "
+                    f"use a qualified path like 'parent.{state_id}'."
+                )
+            return found
+        raise KeyError(state_id)
+
+    if TYPE_CHECKING:
+
+        @overload
+        def __getitem__(self, index: "int | str") -> State: ...
+
+        @overload
+        def __getitem__(self, index: slice) -> list[State]: ...
+
+    def __getitem__(self, index: "int | str | slice") -> "State | list[State]":
+        if isinstance(index, str):
+            return self._wrap(self._lookup_by_id(index))
         return list(self)[index]
 
     def __iter__(self):
-        return iter(self._states.values())
+        if self._instance_states is None:
+            return iter(self._states.values())
+        return (self._wrap(state) for state in self._states.values())
 
     def append(self, state):
         self._states[state.id] = state
@@ -80,7 +138,9 @@ class States:
         Returns:
             A view object of the items in the the instance.
         """
-        return self._states.items()
+        if self._instance_states is None:
+            return self._states.items()
+        return {k: self._wrap(v) for k, v in self._states.items()}.items()
 
     @classmethod
     def from_enum(cls, enum_type: EnumType, initial, final=None, use_enum_instance: bool = True):
@@ -160,5 +220,6 @@ class States:
                     final=e in final_set,
                 )
                 for e in enum_type
-            }
+            },
+            _from_enum=True,
         )

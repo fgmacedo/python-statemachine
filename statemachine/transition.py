@@ -67,6 +67,7 @@ class Transition:
         "_events",
         "_specs",
         "_order",
+        "_scope_state",
         "validators",
         "before",
         "on",
@@ -106,6 +107,7 @@ class Transition:
         first_target = self._targets[0] if self._targets else None
         self.is_self = first_target is source
         """Is the target state the same as the source state?"""
+        self._scope_state: "State | None" = None
 
         if internal and not (
             self.is_self or (first_target and first_target.is_descendant(source))

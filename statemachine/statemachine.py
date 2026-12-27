@@ -33,10 +33,10 @@ from .i18n import _
 from .model import Model
 from .signature import SignatureAdapter
 from .state import InstanceState
+from .state import State
 from .utils import run_async_from_sync
 
 if TYPE_CHECKING:
-    from .state import State
     from .states import States
 
 TModel = TypeVar("TModel")
@@ -138,6 +138,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     _specs: CallbackSpecList
     _class_listeners: list[Any]
     _root_state: "State"
+    _has_scoped_methods: bool
 
     def __init__(
         self,
@@ -325,15 +326,17 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
     def _register_callbacks(self, listeners: list[object]):
         self._listeners.update({id(listener): listener for listener in listeners})
-        self._add_listener(
-            Listeners.from_listeners(
-                (
-                    Listener.from_obj(self, skip_attrs=self._protected_attrs),
-                    Listener.from_obj(self.model, skip_attrs={self.state_field}),
-                    *(Listener.from_obj(listener) for listener in listeners),
-                )
-            )
+        machine_listener = Listener.from_obj(self, skip_attrs=self._protected_attrs)
+        tail_listeners = (
+            Listener.from_obj(self.model, skip_attrs={self.state_field}),
+            *(Listener.from_obj(listener) for listener in listeners),
         )
+        base_listeners = Listeners.from_listeners((machine_listener, *tail_listeners))
+
+        if not self._has_scoped_methods:
+            self._add_listener(base_listeners)
+        else:
+            self._resolve_with_scoped_methods(machine_listener, tail_listeners, base_listeners)
 
         check_callbacks = self._callbacks.check
         for visited in iterate_root_states_and_transitions(self._root_state):
@@ -345,6 +348,40 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
                 ) from err
 
         self._callbacks.async_or_sync()
+
+    def _resolve_with_scoped_methods(
+        self,
+        machine_listener: Listener,
+        tail_listeners: tuple[Listener, ...],
+        base_listeners: Listeners,
+    ) -> None:
+        registry = self._callbacks
+        base_listeners.resolve(self._specs, registry=registry)
+        scope_cache: dict[State, Listeners] = {}
+
+        def _listeners_for(scope_state: "State | None") -> Listeners:
+            if scope_state is None:
+                return base_listeners
+            cached = scope_cache.get(scope_state)
+            if cached is not None:
+                return cached
+            merged: dict[str, Any] = {}
+            cur: "State | None" = scope_state
+            while cur is not None and not cur._is_root:
+                if cur._scoped_methods:
+                    for name, func in cur._scoped_methods.items():
+                        merged.setdefault(name, func)
+                cur = cur._parent
+            scoped = machine_listener.with_overrides(merged, str(id(scope_state)))
+            resolved = (
+                Listeners.from_listeners((scoped, *tail_listeners)) if merged else base_listeners
+            )
+            scope_cache[scope_state] = resolved
+            return resolved
+
+        for visited in iterate_root_states_and_transitions(self._root_state):
+            scope_state = visited if isinstance(visited, State) else visited._scope_state
+            _listeners_for(scope_state).resolve(visited._specs, registry=registry)
 
     @property
     def active_listeners(self) -> list[object]:

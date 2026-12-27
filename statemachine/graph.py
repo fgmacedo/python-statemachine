@@ -82,8 +82,33 @@ def iterate_states(states: Iterable["State"]):
 
 
 def states_without_path_to_final_states(states: Iterable["State"]):
-    return (
-        state
-        for state in states
-        if not state.final and not any(s.final for s in visit_connected_states(state))
-    )
+    top_states = list(states)
+    all_nodes: set[State] = set()
+    discover: deque[State] = deque(iterate_states(top_states))
+    reverse: dict[State, list[State]] = {}
+    finals: deque[State] = deque()
+    adj: deque[State] = deque()
+
+    while discover:
+        node = discover.popleft()
+        if node in all_nodes:
+            continue
+        all_nodes.add(node)
+        if node.final:
+            finals.append(node)
+        adj.clear()
+        _enqueue_adjacent(node, adj)
+        for nxt in adj:
+            reverse.setdefault(nxt, []).append(node)
+            if nxt not in all_nodes:
+                discover.append(nxt)
+
+    can_reach_final: set[State] = set(finals)
+    while finals:
+        current = finals.popleft()
+        for prev in reverse.get(current, ()):
+            if prev not in can_reach_final:
+                can_reach_final.add(prev)
+                finals.append(prev)
+
+    return (state for state in top_states if not state.final and state not in can_reach_final)

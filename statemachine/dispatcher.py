@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from collections.abc import Iterable
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import partial
 from functools import reduce
@@ -37,6 +38,7 @@ class Listener:
     obj: object
     all_attrs: set[str]
     resolver_id: str
+    overrides: "Mapping[str, Any] | None" = None
 
     @classmethod
     def from_obj(cls, obj, skip_attrs=None) -> "Listener":
@@ -47,6 +49,14 @@ class Listener:
                 skip_attrs = set()
             all_attrs = set(dir(obj)) - skip_attrs
             return cls(obj, all_attrs, str(id(obj)))
+
+    def with_overrides(self, overrides: "Mapping[str, Any]", scope_id: str) -> "Listener":
+        return Listener(
+            obj=self.obj,
+            all_attrs=self.all_attrs | overrides.keys(),
+            resolver_id=f"{self.resolver_id}:{scope_id}",
+            overrides=overrides,
+        )
 
     def build_key(self, attr_name) -> str:
         return f"{attr_name}@{self.resolver_id}"
@@ -135,7 +145,12 @@ class Listeners:
     def search(self, spec: "CallbackSpec"):
         if spec.reference is SpecReference.NAME:
             allow_events = not spec.is_convention
-            yield from self.search_name(spec.attr_name, allow_events=allow_events)
+            allow_non_callable = not spec.is_convention
+            yield from self.search_name(
+                spec.attr_name,
+                allow_events=allow_events,
+                allow_non_callable=allow_non_callable,
+            )
         elif spec.reference is SpecReference.CALLABLE:
             yield from self._search_callable(spec)
         elif spec.reference is SpecReference.PROPERTY:
@@ -164,6 +179,12 @@ class Listeners:
         if not spec.is_bounded:
             attr_name = spec.attr_name
             for listener in self.items:
+                if listener.overrides is not None and attr_name in listener.overrides:
+                    raw = listener.overrides[attr_name]
+                    if raw is spec.func:
+                        bound = raw.__get__(listener.obj, type(listener.obj))
+                        yield listener.build_key(attr_name), partial(callable_method, bound)
+                        return
                 func = getattr(listener.obj, attr_name, None)
                 # ``getattr`` may return a non-method that happens to share the name
                 # (e.g. a model attribute named like a compiled guard); it is not the
@@ -190,21 +211,29 @@ class Listeners:
         name: str,
         *,
         allow_events: bool,
+        allow_non_callable: bool,
         callable_matches: list[tuple[str, Callable]],
         event_matches: list[tuple[str, Callable]],
         attr_matches: list[tuple[str, Callable]],
     ) -> None:
         key = listener.build_key(name)
-        func = getattr(listener.obj, name)
+        if listener.overrides is not None and name in listener.overrides:
+            raw = listener.overrides[name]
+            func = (
+                raw.__get__(listener.obj, type(listener.obj)) if hasattr(raw, "__get__") else raw
+            )
+        else:
+            func = getattr(listener.obj, name)
         if not callable(func):
-            attr_matches.append((key, partial(attr_method, name, listener.obj)))
+            if allow_non_callable:
+                attr_matches.append((key, partial(attr_method, name, listener.obj)))
         elif isinstance(func, Event):
             if allow_events and func.id == name:
                 event_matches.append((key, partial(event_method, func)))
         else:
             callable_matches.append((key, partial(callable_method, func)))
 
-    def search_name(self, name, *, allow_events: bool = True):
+    def search_name(self, name, *, allow_events: bool = True, allow_non_callable: bool = True):
         if name not in self.all_attrs:
             return
         callable_matches: list[tuple[str, Callable]] = []
@@ -217,6 +246,7 @@ class Listeners:
                     listener,
                     name,
                     allow_events=allow_events,
+                    allow_non_callable=allow_non_callable,
                     callable_matches=callable_matches,
                     event_matches=event_matches,
                     attr_matches=attr_matches,

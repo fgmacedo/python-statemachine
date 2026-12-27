@@ -410,18 +410,21 @@ class TestInheritanceIsolation:
                 def helper(self):
                     return "base_s1"
 
-        with pytest.raises(InvalidDefinition, match="Callback 'helper' is declared in both"):
+        class Child(Base):
+            class s2(State.Compound):
+                c = State(initial=True)
+                d = State(final=True)
+                go2 = c.to(d, on="helper")
 
-            class Child(Base):
-                class s2(State.Compound):
-                    c = State(initial=True)
-                    d = State(final=True)
-                    go2 = c.to(d, on="helper")
+                def helper(self):
+                    return "child_s2"
 
-                    def helper(self):
-                        return "child_s2"
+            switch = Base.s1.to(s2)
 
-                switch = Base.s1.to(s2)
+        assert Child().send("go") == "base_s1"
+        sm_child = Child()
+        sm_child.send("switch")
+        assert sm_child.send("go2") == "child_s2"
 
         class BaseDec(StateChart):
             class s1(State.Compound, initial=True):

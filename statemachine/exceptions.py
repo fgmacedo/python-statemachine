@@ -41,3 +41,7 @@ class TransitionNotAllowed(StateMachineError):
             self.event and self.event.name or "transition", name
         )
         super().__init__(msg)
+
+
+class NameClashWarning(UserWarning):
+    "Emitted when a state or event declared in a class body shares a protected API name."

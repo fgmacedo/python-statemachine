@@ -1032,26 +1032,31 @@ class TestNamespaceAndCallbacks:
                 go = a.to(b)
                 back = b.to(h)
 
-    def test_names_resolved_by_name_includes_root_history_default_callbacks(self):
-        with pytest.raises(InvalidDefinition, match="Callback 'setup'"):
+    async def test_root_history_default_callback_resolves_top_level_scope(self, sm_runner):
+        log: list[str] = []
 
-            class RootHistoryCallbackClash(StateChart):
-                h = HistoryState()
+        class RootHistoryScoped(StateChart):
+            h = HistoryState()
 
-                class work(State.Compound, initial=True):
-                    s1 = State(initial=True)
-                    s2 = State(final=True)
-                    step = s1.to(s2)
+            class work(State.Compound, initial=True):
+                s1 = State(initial=True)
+                s2 = State(final=True)
+                step = s1.to(s2)
 
-                    @s1.enter
-                    def setup(self):
-                        pass
-
-                other = State()
-                h.to(work, on="setup")
-                leave = work.to(other)
-                resume = other.to(h)
-
-                @other.enter
+                @s1.enter
                 def setup(self):
-                    pass
+                    log.append("work_s1")
+
+            other = State()
+            h.to(work, on="setup")
+            leave = work.to(other)
+            resume = other.to(h)
+
+            @other.enter
+            def setup(self):
+                log.append("top_setup")
+
+        sm = await sm_runner.start(RootHistoryScoped)
+        assert log == ["work_s1"]
+        await sm_runner.send(sm, "leave")
+        assert log == ["work_s1", "top_setup"]

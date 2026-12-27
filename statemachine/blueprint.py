@@ -244,6 +244,7 @@ class StateBlueprint:
     origin_scopes: frozenset[int] = field(default_factory=frozenset)
     state_cls: type = State
     extra_attrs: tuple[tuple[str, Any], ...] = ()
+    from_enum: bool = False
 
     def with_id_and_scope(self, new_id: str, scope_id: int) -> "StateBlueprint":
         return StateBlueprint(
@@ -269,6 +270,7 @@ class StateBlueprint:
             origin_scopes=self.origin_scopes | {scope_id},
             state_cls=self.state_cls,
             extra_attrs=self.extra_attrs,
+            from_enum=self.from_enum,
         )
 
     def with_origin_scopes(self, extra_scopes: frozenset[int]) -> "StateBlueprint":
@@ -297,6 +299,7 @@ class StateBlueprint:
             origin_scopes=self.origin_scopes | extra_scopes,
             state_cls=self.state_cls,
             extra_attrs=self.extra_attrs,
+            from_enum=self.from_enum,
         )
 
 
@@ -450,6 +453,7 @@ def _state_to_blueprint(
     machine_owned_funcs: set[int],
     known_tokens: Container[int],
     bound_transition_index: dict[int, int],
+    from_enum: bool = False,
 ) -> StateBlueprint:
     existing_bp = state._blueprint
     if existing_bp is not None:
@@ -523,6 +527,7 @@ def _state_to_blueprint(
         origin_scopes=frozenset({scope_id}),
         state_cls=type(state),
         extra_attrs=extra_state_attrs(state),
+        from_enum=from_enum,
     )
 
 
@@ -648,6 +653,7 @@ class _BodyBlueprintReader:
         "machine_owned_funcs",
         "raw_states",
         "seen_tokens",
+        "from_enum_tokens",
         "nested_child_tokens",
         "non_state_items",
         "direct_state_entries",
@@ -682,6 +688,7 @@ class _BodyBlueprintReader:
         self.machine_owned_funcs: set[int] = set()
         self.raw_states: list[tuple[str, State]] = []
         self.seen_tokens: dict[int, str] = {}
+        self.from_enum_tokens: set[int] = set()
         self.nested_child_tokens: set[int] = set()
         self.non_state_items: list[tuple[str, Any]] = []
         self.direct_state_entries: list[tuple[str, State]] = []
@@ -757,7 +764,10 @@ class _BodyBlueprintReader:
             if isinstance(val, State):
                 self._register_state_entry(key, val)
             elif isinstance(val, States):
+                is_from_enum = getattr(val, "_from_enum", False)
                 for sid, st in val.items():
+                    if is_from_enum:
+                        self.from_enum_tokens.add(st._token)
                     self._register_state_entry(sid, st)
             else:
                 self.non_state_items.append((key, val))
@@ -922,6 +932,7 @@ class _BodyBlueprintReader:
                         machine_owned_funcs=self.machine_owned_funcs,
                         known_tokens=self.all_known_tokens,
                         bound_transition_index=self.bound_transition_index,
+                        from_enum=st._token in self.from_enum_tokens,
                     )
                 )
         return child_states, child_histories

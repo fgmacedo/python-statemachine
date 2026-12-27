@@ -14,14 +14,12 @@ from .blueprint import read_body_blueprint
 from .callbacks import CallbackGroup
 from .callbacks import CallbackPriority
 from .callbacks import CallbackSpecList
-from .callbacks import is_unbounded_reference
 from .compiler import CompiledStateChart
-from .compiler import can_store_apart
 from .compiler import compile_blueprint
-from .compiler import names_resolved_by_name
 from .compiler import same_callable
 from .event import Event
 from .exceptions import InvalidDefinition
+from .exceptions import NameClashWarning
 from .i18n import _
 from .state import State
 from .states import States
@@ -43,6 +41,7 @@ _INTERNAL_METADATA_ATTRS: frozenset[str] = frozenset(
         "initial_state",
         "final_states",
         "_class_listeners",
+        "_has_scoped_methods",
     }
 )
 
@@ -185,12 +184,12 @@ class StateMachineMetaclass(type):
         cls._warn_deprecated_attributes(bases, cleaned_attrs)
         cls._collect_class_listeners(cleaned_attrs, bases)
 
-        blueprint, own_root, history_default_attrs, ancestors = cls._resolve_blueprint(
+        blueprint, own_root, history_default_attrs, is_python_class_body = cls._resolve_blueprint(
             cleaned_attrs, scope, rebuilt_bp, rebuilt_own
         )
-        cls._apply_compiled_blueprint(
-            blueprint, own_root, cleaned_attrs, history_default_attrs, ancestors
-        )
+        cls._apply_compiled_blueprint(blueprint, own_root, cleaned_attrs, history_default_attrs)
+        if is_python_class_body:
+            cls._warn_name_clashes(own_root)
 
     def _resolve_blueprint(
         cls,
@@ -198,14 +197,14 @@ class StateMachineMetaclass(type):
         scope: Any,
         rebuilt_bp: "StateChartBlueprint | None",
         rebuilt_own: "StateBlueprint | None",
-    ) -> tuple[StateChartBlueprint, StateBlueprint, list[str], list[tuple[type, StateBlueprint]]]:
+    ) -> tuple[StateChartBlueprint, StateBlueprint, list[str], bool]:
         if rebuilt_bp is not None:
-            return rebuilt_bp, rebuilt_own or rebuilt_bp.root, [], []
+            return rebuilt_bp, rebuilt_own or rebuilt_bp.root, [], False
 
         pre_blueprint: "StateChartBlueprint | None" = cleaned_attrs.pop("_pre_blueprint", None)
         if pre_blueprint is not None:
             delattr(cls, "_pre_blueprint")
-            return pre_blueprint, pre_blueprint.root, [], []
+            return pre_blueprint, pre_blueprint.root, [], False
 
         own_root, history_default_attrs = read_body_blueprint(
             state_id="__root__",
@@ -225,7 +224,7 @@ class StateMachineMetaclass(type):
             validate_trap_states=cls.validate_trap_states,
             validate_final_reachability=cls.validate_final_reachability,
         )
-        return blueprint, own_root, history_default_attrs, ancestors
+        return blueprint, own_root, history_default_attrs, True
 
     def _apply_compiled_blueprint(
         cls,
@@ -233,7 +232,6 @@ class StateMachineMetaclass(type):
         own_root: StateBlueprint,
         attrs: dict[str, Any],
         history_default_attrs: list[str],
-        ancestors: list[tuple[type, StateBlueprint]],
     ) -> None:
         compiled = compile_blueprint(blueprint, owner_cls=cls)
 
@@ -253,6 +251,7 @@ class StateMachineMetaclass(type):
         cls.initial_state = compiled.initial_state
         cls.final_states = compiled.final_states
         cls._abstract = compiled.abstract
+        cls._has_scoped_methods = False
 
         cls._publish_states(compiled)
         cls._publish_events(compiled, attrs)
@@ -264,8 +263,10 @@ class StateMachineMetaclass(type):
         cls._protected_attrs = _CALLBACK_SKIP_ATTRS | cls.states._states.keys()
 
         if compiled.nested_methods:
-            inherited_nested = _collect_inherited_nested_callables(ancestors)
-            cls._unpack_nested_methods(compiled.nested_methods, attrs, inherited_nested)
+            all_state_ids = {s.id for s in compiled.states_map.values()}
+            cls._has_scoped_methods = cls._unpack_nested_methods(
+                compiled.nested_methods, all_state_ids
+            )
         cls._expand_docstring()
 
     def _strip_shadowed_body_attrs(cls, history_default_attrs: list[str]) -> None:
@@ -324,89 +325,64 @@ class StateMachineMetaclass(type):
     def _unpack_nested_methods(
         cls,
         nested_methods: list[tuple[State, str, Any]],
-        attrs: dict[str, Any],
-        inherited_nested: dict[str, list[tuple[str, Any]]],
-    ) -> None:
-        claims = _collect_own_nested_claims(nested_methods, inherited_nested)
-        if not claims:
-            return
+        all_state_ids: set[str],
+    ) -> bool:
+        grouped: dict[str, list[tuple[State, Any]]] = {}
+        for state, attr_name, func in nested_methods:
+            grouped.setdefault(attr_name, []).append((state, func))
 
-        resolved_by_name = names_resolved_by_name(cls._specs, cls._root_state)
-        for attr_name, owners in claims.items():
-            existing = cls.__dict__.get(attr_name)
-            owners = [(s, f) for s, f in owners if not same_callable(f, existing)]
-            if not owners:
+        has_scoped = False
+        for attr_name, entries in grouped.items():
+            unpacked_ancestors = [
+                (s, f) for s, f in entries if _was_unpacked_on_ancestor(cls, attr_name, f)
+            ]
+            remaining = [
+                (s, f) for s, f in entries if not _was_unpacked_on_ancestor(cls, attr_name, f)
+            ]
+            if not remaining:
                 continue
-            cls._unpack_single_nested_claim(
-                attr_name, existing, owners, attrs, inherited_nested, resolved_by_name
-            )
 
-    def _unpack_single_nested_claim(
-        cls,
-        attr_name: str,
-        existing: Any,
-        owners: list[tuple[State, Any]],
-        attrs: dict[str, Any],
-        inherited_nested: dict[str, list[tuple[str, Any]]],
-        resolved_by_name: set[str],
-    ) -> None:
-        if existing is None and _handled_inherited_nested_clash(
-            attr_name, owners, inherited_nested, resolved_by_name
-        ):
-            return
-        all_decorated = all(is_unbounded_reference(f) for _, f in owners)
-        if attr_name in _PROTECTED_API_ATTRS:
-            if all_decorated and attr_name not in resolved_by_name:
-                return
-            cls._raise_callback_collision(attr_name, getattr(cls, attr_name, None), owners, attrs)
-        if existing is None:
-            if (
-                all_decorated
-                and attr_name in resolved_by_name
-                and _lookup_inherited_attr(cls, attr_name) is not None
-            ):
-                return
-            if len(owners) == 1:
-                setattr(cls, attr_name, owners[0][1])
-                return
-        if attr_name in resolved_by_name or not can_store_apart(existing, owners):
-            cls._raise_callback_collision(attr_name, existing, owners, attrs)
+            own_existing = cls.__dict__.get(attr_name)
+            if own_existing is not None:
+                remaining = [(s, f) for s, f in remaining if not same_callable(f, own_existing)]
+                if not remaining:
+                    continue
 
-    def _raise_callback_collision(
-        cls,
-        attr_name: str,
-        existing: Any,
-        owners: list[tuple[State, Any]],
-        attrs: dict[str, Any],
-    ):
-        class_body_names = set(attrs)
-        class_body_names.update(
-            value.attr_name for value in attrs.values() if getattr(value, "attr_name", None)
-        )
-        state, func = owners[0]
-        if existing is None:
-            conflict = _("is declared in both the '{}' and the '{}' state bodies").format(
-                state.id, owners[1][0].id
+            collides = (
+                attr_name in _PROTECTED_API_ATTRS
+                or attr_name in all_state_ids
+                or own_existing is not None
+                or bool(unpacked_ancestors)
+                or _has_ancestor_statechart_attr(cls, attr_name)
+                or not all(same_callable(f, remaining[0][1]) for _, f in remaining[1:])
             )
-        elif isinstance(existing, Event):
-            conflict = _("in the '{}' state body clashes with the event '{}'").format(
-                state.id, existing.id
+            if collides:
+                for state, func in remaining:
+                    if state._scoped_methods is None:
+                        state._scoped_methods = {}
+                    state._scoped_methods[attr_name] = func
+                has_scoped = True
+            else:
+                setattr(cls, attr_name, remaining[0][1])
+
+        return has_scoped
+
+    def _warn_name_clashes(cls, own_root: StateBlueprint) -> None:
+        for kind, attr_name in _collect_protected_clashes(own_root):
+            if kind == "Event":
+                hint = f"trigger it via `sm.send({attr_name!r})`"
+            elif kind == "State":
+                hint = f"access it via `sm.states[{attr_name!r}]`"
+            else:
+                hint = "rename it or reference it directly"
+            warnings.warn(
+                _(
+                    "{kind} '{attr}' in '{cls_name}' shares a name with a protected "
+                    "StateChart API attribute and will not overwrite it; {hint} (or rename it)."
+                ).format(kind=kind, attr=attr_name, cls_name=cls.__name__, hint=hint),
+                NameClashWarning,
+                stacklevel=3,
             )
-        elif attr_name in class_body_names:
-            conflict = _("is declared in both the '{}' state body and the '{}' class body").format(
-                state.id, cls.__name__
-            )
-        else:
-            conflict = _("in the '{}' state body clashes with the '{}' attribute of '{}'").format(
-                state.id, attr_name, cls.__name__
-            )
-        name = func.__name__ if getattr(func, "is_event", False) else attr_name
-        raise InvalidDefinition(
-            _(
-                "Callback '{}' {}. Nested state bodies share the class namespace. "
-                "Rename one of them."
-            ).format(name, conflict)
-        )
 
     @staticmethod
     def _warn_deprecated_attributes(bases: tuple[type], attrs: dict[str, Any]) -> None:
@@ -484,68 +460,45 @@ class StateMachineMetaclass(type):
         return list(self._events.values())
 
 
-def _collect_own_nested_claims(
-    nested_methods: list[tuple[State, str, Any]],
-    inherited_nested: dict[str, list[tuple[str, Any]]],
-) -> dict[str, list[tuple[State, Any]]]:
-    inherited_pairs = {
-        (attr_name, id(func))
-        for attr_name, entries in inherited_nested.items()
-        for _owner_id, func in entries
-    }
-    claims: dict[str, list[tuple[State, Any]]] = {}
-    for state, attr_name, func in nested_methods:
-        if (attr_name, id(func)) in inherited_pairs:
-            continue
-        owners = claims.setdefault(attr_name, [])
-        if not any(same_callable(func, other) for _, other in owners):
-            owners.append((state, func))
-    return claims
+def _was_unpacked_on_ancestor(cls: type, attr_name: str, func: Any) -> bool:
+    return any(
+        same_callable(func, base.__dict__.get(attr_name))
+        for base in cls.__mro__[1:]
+        if isinstance(base, StateMachineMetaclass)
+    )
 
 
-def _lookup_inherited_attr(cls: type, attr_name: str) -> Any:
-    for base in cls.__mro__[1:]:
-        if attr_name in base.__dict__:
-            return base.__dict__[attr_name]
-    return None
+def _has_ancestor_statechart_attr(cls: type, attr_name: str) -> bool:
+    return any(
+        attr_name in base.__dict__
+        for base in cls.__mro__[1:]
+        if isinstance(base, StateMachineMetaclass)
+    )
 
 
-def _collect_inherited_nested_callables(
-    ancestors: list[tuple[type, StateBlueprint]],
-) -> dict[str, list[tuple[str, Any]]]:
-    """Collect ``attr_name -> [(owner_state_id, func)]`` already unpacked on ancestor classes."""
-    seen: dict[str, list[tuple[str, Any]]] = {}
+def _iter_blueprint_declarations(node: StateBlueprint):
+    for st in node.states:
+        if not st.from_enum:
+            yield ("State", st.id)
+        yield from _iter_blueprint_declarations(st)
+    for hist in node.history:
+        yield ("History state", hist.id)
+    for alias, _ref in node.state_aliases:
+        yield ("State", alias)
+    for ev in node.events:
+        yield ("Event", ev.id)
+    for alias, _eid in node.event_aliases:
+        yield ("Event", alias)
+    for t in node.transitions:
+        for eid in t.events:
+            yield ("Event", eid)
 
-    def _walk(bp: StateBlueprint) -> None:
-        for child in bp.states:
-            for attr_name, func in child.methods:
-                entries = seen.setdefault(attr_name, [])
-                if not any(id(f) == id(func) for _, f in entries):
-                    entries.append((child.id, func))
-            _walk(child)
 
-    for _base, own_bp in ancestors:
-        _walk(own_bp)
-    return seen
-
-
-def _handled_inherited_nested_clash(
-    attr_name: str,
-    owners: list[tuple[State, Any]],
-    inherited_nested: dict[str, list[tuple[str, Any]]],
-    resolved_by_name: set[str],
-) -> bool:
-    prior_nested = inherited_nested.get(attr_name)
-    if not prior_nested:
-        return False
-    prior_owner_id, prior_func = prior_nested[0]
-    if attr_name in resolved_by_name or not can_store_apart(prior_func, owners):
-        state, _func = owners[0]
-        raise InvalidDefinition(
-            _(
-                "Callback '{}' is declared in both the '{}' and the '{}' state "
-                "bodies. Nested state bodies share the class namespace. "
-                "Rename one of them."
-            ).format(attr_name, prior_owner_id, state.id)
-        )
-    return True
+def _collect_protected_clashes(bp: StateBlueprint) -> list[tuple[str, str]]:
+    clashes: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in _iter_blueprint_declarations(bp):
+        if entry[1] in _PROTECTED_API_ATTRS and entry not in seen:
+            seen.add(entry)
+            clashes.append(entry)
+    return clashes
