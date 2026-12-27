@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from types import FrameType
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import overload
 
 from .callbacks import CallbackGroup
 from .callbacks import CallbackPriority
@@ -18,8 +19,32 @@ from .i18n import _
 from .spec_parser import names_in_boolean_expr
 
 if TYPE_CHECKING:
+    from .blueprint import StateBlueprint
+    from .event import Event
     from .state import State
+    from .states import States
     from .transition import Transition
+    from .transition_list import TransitionList
+
+    _DeclTypes = tuple[
+        type[State], type[States], type[Event], type[Transition], type[TransitionList]
+    ]
+
+_OVERLOAD_DUMMY = overload(lambda: None)
+_DECL_TYPES: "_DeclTypes | None" = None
+
+
+def _get_decl_types() -> "_DeclTypes":
+    global _DECL_TYPES
+    if _DECL_TYPES is None:
+        from .event import Event
+        from .state import State
+        from .states import States
+        from .transition import Transition
+        from .transition_list import TransitionList
+
+        _DECL_TYPES = (State, States, Event, Transition, TransitionList)
+    return _DECL_TYPES
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,10 +86,26 @@ class BodyScope:
         self.event_callback_attachments.append(attachment)
 
 
-def _is_ignored_key(name: str) -> bool:
+def is_ignored_body_key(name: str) -> bool:
+    """Ignore Python dunders and synthetic non-identifier keys (e.g. pytest ``@py_assert*``)."""
     if name.startswith("__") and len(name) > 4 and name.endswith("__"):
         return True
     return not name.isidentifier()
+
+
+def is_statechart_declaration(val: Any) -> bool:
+    """Whether ``val`` is a statechart DSL declaration (state, collection, event, transition)."""
+    return isinstance(val, _get_decl_types()) or bool(getattr(val, "is_event", False))
+
+
+def _matches_callback_ref(key: str, old: Any, func: Any, group: CallbackGroup) -> bool:
+    if func is old:
+        return True
+    if isinstance(func, str):
+        if group == CallbackGroup.COND:
+            return key in names_in_boolean_expr(func)
+        return func == key
+    return False
 
 
 def _is_referenced_in_specs(key: str, old: Any, specs: Iterable[CallbackSpec]) -> bool:
@@ -80,68 +121,73 @@ def _is_referenced_in_specs(key: str, old: Any, specs: Iterable[CallbackSpec]) -
     return False
 
 
+def _is_referenced_in_blueprint(key: str, old: Any, bp: "StateBlueprint") -> bool:
+    for cb in bp.callbacks:
+        if _matches_callback_ref(key, old, cb.func, cb.group):
+            return True
+    for t_bp in bp.transitions:
+        for cb in t_bp.callbacks:
+            if _matches_callback_ref(key, old, cb.func, cb.group):
+                return True
+    return any(_is_referenced_in_blueprint(key, old, child) for child in bp.states)
+
+
+def _is_referenced_in_namespace(key: str, old: Any, namespace: Mapping[str, Any]) -> bool:
+    state_cls, states_cls, _, _, _ = _get_decl_types()
+    for val in namespace.values():
+        if isinstance(val, state_cls):
+            if _is_referenced_in_specs(key, old, val._specs):
+                return True
+            if val._blueprint is not None and _is_referenced_in_blueprint(
+                key, old, val._blueprint
+            ):
+                return True
+        elif isinstance(val, states_cls):
+            for st in val._states.values():
+                if _is_referenced_in_specs(key, old, st._specs):
+                    return True
+    return False
+
+
 def _is_referenced_callback(
     key: str, old: Any, scope: BodyScope, namespace: Mapping[str, Any]
 ) -> bool:
     if is_unbounded_reference(old):
         return True
     for att in scope.callback_attachments:
-        if att.func is old or att.func == key:
+        if _matches_callback_ref(key, old, att.func, att.group):
             return True
     for eatt in scope.event_callback_attachments:
-        if eatt.func is old or eatt.func == key:
+        if _matches_callback_ref(key, old, eatt.func, eatt.group):
             return True
     for t in scope.transitions:
         if _is_referenced_in_specs(key, old, t._specs):
             return True
-    from .state import State
-
-    for val in namespace.values():
-        if isinstance(val, State) and _is_referenced_in_specs(key, old, val._specs):
-            return True
-    return False
+    return _is_referenced_in_namespace(key, old, namespace)
 
 
 def _transition_ids(obj: Any) -> set[int]:
-    from .transition_list import TransitionList
-
-    if isinstance(obj, TransitionList):
+    _, _, _, _, transition_list_cls = _get_decl_types()
+    if isinstance(obj, transition_list_cls):
         return {id(t) for t in obj.transitions}
     return {id(obj)}
 
 
 def _describe_decl(obj: Any) -> str:
-    from .event import Event
-    from .state import State
-    from .states import States
-    from .transition import Transition
-    from .transition_list import TransitionList
-
-    if isinstance(obj, State):
+    state_cls, states_cls, event_cls, transition_cls, transition_list_cls = _get_decl_types()
+    if isinstance(obj, state_cls):
         return "state"
-    if isinstance(obj, States):
+    if isinstance(obj, states_cls):
         return "States collection"
-    if isinstance(obj, Event) or getattr(obj, "is_event", False):
+    if isinstance(obj, event_cls) or getattr(obj, "is_event", False):
         return "event"
-    if isinstance(obj, (Transition, TransitionList)):
+    if isinstance(obj, (transition_cls, transition_list_cls)):
         return "transition"
     if isinstance(obj, property):
         return "property"
     if callable(obj):
         return "callback"
     return "attribute"
-
-
-def _is_statechart_declaration(val: Any) -> bool:
-    from .event import Event
-    from .state import State
-    from .states import States
-    from .transition import Transition
-    from .transition_list import TransitionList
-
-    return isinstance(val, (State, States, Event, Transition, TransitionList)) or bool(
-        getattr(val, "is_event", False)
-    )
 
 
 def _raise_rebinding_error(key: str, old: Any, new: Any) -> None:
@@ -154,40 +200,45 @@ def _raise_rebinding_error(key: str, old: Any, new: Any) -> None:
 
 
 def _is_valid_transition_extension(old: Any, new: Any) -> bool:
-    from .event import Event
-    from .transition_list import TransitionList
-
+    _, _, event_cls, _, transition_list_cls = _get_decl_types()
     old_ids = _transition_ids(old)
-    if isinstance(new, TransitionList):
+    if isinstance(new, transition_list_cls):
         return old_ids <= _transition_ids(new)
     return (
-        isinstance(new, Event)
+        isinstance(new, event_cls)
         and new._transitions is not None
         and old_ids <= _transition_ids(new._transitions)
     )
 
 
+def _is_aliased_elsewhere(key: str, old: Any, namespace: Mapping[str, Any]) -> bool:
+    return any(other_key != key and other_val is old for other_key, other_val in namespace.items())
+
+
 def _check_rebinding(
     key: str, old: Any, new: Any, scope: BodyScope, namespace: Mapping[str, Any]
 ) -> None:
-    from .event import Event
-    from .state import State
-    from .states import States
-    from .transition import Transition
-    from .transition_list import TransitionList
+    if old is _OVERLOAD_DUMMY:
+        return
 
-    if isinstance(old, (Transition, TransitionList)):
-        if not _is_valid_transition_extension(old, new):
+    state_cls, states_cls, event_cls, transition_cls, transition_list_cls = _get_decl_types()
+
+    if isinstance(old, (transition_cls, transition_list_cls)):
+        if not _is_valid_transition_extension(old, new) and not _is_aliased_elsewhere(
+            key, old, namespace
+        ):
             _raise_rebinding_error(key, old, new)
         return
 
-    if isinstance(old, (State, States, Event)) or getattr(old, "is_event", False):
-        _raise_rebinding_error(key, old, new)
+    if isinstance(old, (state_cls, states_cls, event_cls)) or getattr(old, "is_event", False):
+        if not _is_aliased_elsewhere(key, old, namespace):
+            _raise_rebinding_error(key, old, new)
+        return
 
     if isinstance(old, property) and isinstance(new, property) and new.fget is old.fget:
         return
 
-    is_decl = _is_statechart_declaration(new)
+    is_decl = is_statechart_declaration(new)
     if isinstance(old, property) or callable(old):
         if is_decl or _is_referenced_callback(key, old, scope, namespace):
             _raise_rebinding_error(key, old, new)
@@ -207,7 +258,7 @@ class _BodyNamespace(dict):
         self._body_scope = scope
 
     def __setitem__(self, key: str, value: Any) -> None:
-        if key in self and not _is_ignored_key(key):
+        if key in self and not is_ignored_body_key(key):
             old = self[key]
             if old is not value:
                 _check_rebinding(key, old, value, self._body_scope, self)

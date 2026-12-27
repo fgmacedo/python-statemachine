@@ -75,7 +75,6 @@ class States:
             self._states,
             _lookup=self._lookup,
             _instance_states=instance._config._instance_states,
-            _from_enum=self._from_enum,
         )
 
     def __repr__(self):

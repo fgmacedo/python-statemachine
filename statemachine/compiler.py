@@ -558,7 +558,7 @@ class _BlueprintCompiler:
 
         # 2. Disconnected states check (when enabled).
         if self.blueprint.validate_disconnected_states:
-            unreachable = disconnected_states(initial_state, set(self.states_map.values()))
+            unreachable = disconnected_states(initial_state, self.states_map.values())
             if unreachable:
                 raise InvalidDefinition(
                     _(
@@ -607,7 +607,3 @@ def compile_blueprint(
 ) -> CompiledStateChart:
     """Compile an immutable :class:`StateChartBlueprint` into fresh runtime state objects."""
     return _BlueprintCompiler(blueprint, owner_cls=owner_cls).compile()
-
-
-def same_callable(func: Any, other: Any) -> bool:
-    return type(func) is type(other) and func == other

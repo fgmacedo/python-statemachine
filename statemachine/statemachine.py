@@ -357,14 +357,21 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     ) -> None:
         registry = self._callbacks
         base_listeners.resolve(self._specs, registry=registry)
-        scope_cache: dict[State, Listeners] = {}
+        scope_cache: dict[int, Listeners] = {}
 
         def _listeners_for(scope_state: "State | None") -> Listeners:
-            if scope_state is None:
+            while scope_state is not None and not scope_state._is_root:
+                if scope_state._scoped_methods:
+                    break
+                scope_state = scope_state._parent
+            if scope_state is None or scope_state._is_root:
                 return base_listeners
-            cached = scope_cache.get(scope_state)
+
+            key = id(scope_state)
+            cached = scope_cache.get(key)
             if cached is not None:
                 return cached
+
             merged: dict[str, Any] = {}
             cur: "State | None" = scope_state
             while cur is not None and not cur._is_root:
@@ -372,11 +379,9 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
                     for name, func in cur._scoped_methods.items():
                         merged.setdefault(name, func)
                 cur = cur._parent
-            scoped = machine_listener.with_overrides(merged, str(id(scope_state)))
-            resolved = (
-                Listeners.from_listeners((scoped, *tail_listeners)) if merged else base_listeners
-            )
-            scope_cache[scope_state] = resolved
+            scoped = machine_listener.with_overrides(merged, str(key))
+            resolved = Listeners.from_listeners((scoped, *tail_listeners))
+            scope_cache[key] = resolved
             return resolved
 
         for visited in iterate_root_states_and_transitions(self._root_state):

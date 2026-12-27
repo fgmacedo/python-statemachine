@@ -2,7 +2,9 @@
 scoped nested callbacks, non-callable convention filtering, and _PROTECTED_API_ATTRS completeness.
 """
 
+import copy
 import inspect
+import pickle
 import warnings
 from enum import Enum
 from enum import auto
@@ -15,6 +17,7 @@ import pytest
 from statemachine.exceptions import InvalidDefinition
 from statemachine.exceptions import NameClashWarning
 from statemachine.factory import _PROTECTED_API_ATTRS
+from statemachine.factory import StateMachineMetaclass
 from statemachine.io import create_machine_class_from_definition
 from statemachine.io import load
 from statemachine.state import InstanceState
@@ -24,6 +27,27 @@ from statemachine import Event
 from statemachine import HistoryState
 from statemachine import State
 from statemachine import StateChart
+from statemachine import StateMachine
+
+
+class _PicklableScopedChart(StateChart):
+    class shire(State.Compound, initial=True):
+        bag_end = State(initial=True)
+        pub = State()
+        visit = bag_end.to(pub, on="report")
+
+        def report(self):
+            return "shire"
+
+    class mordor(State.Compound):
+        gate = State(initial=True)
+        doom = State(final=True)
+        march = gate.to(doom, on="report")
+
+        def report(self):
+            return "mordor"
+
+    travel = shire.to(mordor)
 
 
 class TestStateLookupById:
@@ -251,11 +275,74 @@ class TestNameClashWarning:
                 states_map = box.leaf
 
         msgs = [str(w.message) for w in caught if w.category is NameClashWarning]
-        assert any("State 'id'" in m for m in msgs)
-        assert any("Event 'raise_'" in m for m in msgs)
+        assert any("State 'id'" in m and "sm.states['id']" in m for m in msgs)
+        assert any("Event 'raise_'" in m and "sm.send('finish')" in m for m in msgs)
         assert any("History state 'model'" in m for m in msgs)
-        assert any("Event 'cancel_event'" in m for m in msgs)
-        assert any("State 'states_map'" in m for m in msgs)
+        assert any("Event 'cancel_event'" in m and "sm.send('cancel_event')" in m for m in msgs)
+        assert any("State 'states_map'" in m and "sm.states['leaf']" in m for m in msgs)
+
+    def test_nested_history_state_does_not_warn_and_plain_mixin_warns_once(self):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", NameClashWarning)
+
+            class NestedHistoryNoWarn(StateChart):
+                class box(State.Compound, initial=True):
+                    a = State(initial=True)
+                    b = State(final=True)
+                    model = HistoryState()
+                    go = a.to(b)
+
+                done = State(final=True)
+                leave = box.to(done)
+
+        assert [w for w in caught if w.category is NameClashWarning] == []
+
+        class ProtectedMixin:
+            model = State(initial=True)
+            done = State(final=True)
+            send = model.to(done)
+
+        with warnings.catch_warnings(record=True) as caught_mixin:
+            warnings.simplefilter("always", NameClashWarning)
+
+            class MixedChart(ProtectedMixin, StateChart):
+                pass
+
+        assert len([w for w in caught_mixin if w.category is NameClashWarning]) == 2
+
+        with warnings.catch_warnings(record=True) as caught_sub:
+            warnings.simplefilter("always", NameClashWarning)
+
+            class SubMixedChart(MixedChart):
+                pass
+
+        assert [w for w in caught_sub if w.category is NameClashWarning] == []
+
+    def test_listeners_and_listeners_inherit_as_state_or_event_do_not_crash(self):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", NameClashWarning)
+
+            class StateNamedListeners(StateChart):
+                listeners = State(initial=True)
+                listeners_inherit = State(final=True)
+                go = listeners.to(listeners_inherit)
+
+            class EventNamedListeners(StateChart):
+                a = State(initial=True)
+                b = State(final=True)
+                listeners = a.to(b)
+
+        assert len([w for w in caught if w.category is NameClashWarning]) == 3
+        sm1 = StateNamedListeners()
+        assert sm1.active_listeners == []
+        assert sm1.states["listeners"].is_active is True
+        sm1.send("go")
+        assert sm1.states["listeners_inherit"].is_active is True
+
+        sm2 = EventNamedListeners()
+        assert sm2.active_listeners == []
+        sm2.send("listeners")
+        assert sm2.states["b"].is_active is True
 
     def test_subclass_does_not_rewarn_for_inherited_clashes(self):
         with warnings.catch_warnings():
@@ -282,12 +369,19 @@ class TestNameClashWarning:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", NameClashWarning)
 
-            # 1. States.from_enum
+            # 1. States.from_enum (top-level and inside nested State.Compound)
             class FromEnumChart(StateChart):
                 _ = States.from_enum(
                     ProtectedEnum, initial=ProtectedEnum.model, final=ProtectedEnum.send
                 )
                 go = _.model.to(_.send)
+
+            class NestedFromEnumChart(StateChart):
+                class box(State.Compound, initial=True):
+                    _ = States.from_enum(
+                        ProtectedEnum, initial=ProtectedEnum.model, final=ProtectedEnum.send
+                    )
+                    go = _.model.to(_.send)
 
             # 2. create_machine_class_from_definition
             DictChart = create_machine_class_from_definition(
@@ -325,6 +419,7 @@ class TestNameClashWarning:
 
         assert [w for w in caught if issubclass(w.category, NameClashWarning)] == []
         assert FromEnumChart().states["model"].is_active is True
+        assert NestedFromEnumChart().states["model"].is_active is True
         assert DictChart().states["model"].is_active is True
         assert JsonChart().states["model"].is_active is True
         assert YamlChart().states["model"].is_active is True
@@ -491,6 +586,83 @@ class TestDeterministicRebindingDetection:
                 def ehook(self):  # noqa: F811
                     pass
 
+        with pytest.raises(InvalidDefinition, match="Name 'ready' is already bound to a callback"):
+
+            class BadSealedCondExpr(Base):
+                def ready(self):
+                    return True
+
+                Base.go.cond("ready and True")
+
+                def ready(self):  # noqa: F811
+                    return False
+
+    def test_states_collection_and_nested_blueprint_callback_overwrites_raise(self):
+        with pytest.raises(InvalidDefinition, match="Name 'act' is already bound to a callback"):
+
+            class BadStatesCollectionRef(StateChart):
+                def act(self):
+                    return "first"
+
+                bundle = States({"a": State(initial=True, enter="act"), "b": State(final=True)})
+                go = bundle.a.to(bundle.b)
+
+                def act(self):  # noqa: F811
+                    return "second"
+
+        with pytest.raises(InvalidDefinition, match="Name 'act' is already bound to a callback"):
+
+            class BadCompoundInlineRef(StateChart):
+                def act(self):
+                    return "first"
+
+                class box(State.Compound, initial=True, enter="act"):
+                    a = State(initial=True)
+                    b = State(final=True)
+                    go = a.to(b)
+
+                def act(self):  # noqa: F811
+                    return "second"
+
+        with pytest.raises(InvalidDefinition, match="Name 'guard' is already bound to a callback"):
+
+            class BadNestedTransitionRef(StateChart):
+                def guard(self):
+                    return True
+
+                class outer(State.Compound, initial=True):
+                    class inner(State.Compound, initial=True):
+                        a = State(initial=True)
+                        b = State(final=True)
+                        go = a.to(b, cond="guard and True")
+
+                def guard(self):  # noqa: F811
+                    return False
+
+        # Unreferenced helper redefinition still scans States bundles and compound blueprints.
+        class UnrelatedScan(StateChart):
+            bundle = States({"a": State(initial=True, enter="keep"), "b": State()})
+
+            class box(State.Compound, enter="keep"):
+                x = State(initial=True)
+                y = State(final=True)
+                step = x.to(y, on="keep")
+
+            to_box = bundle.a.to(box)
+            to_b = bundle.a.to(bundle.b)
+            b_to_box = bundle.b.to(box)
+
+            def keep(self):
+                pass
+
+            def helper(self):
+                return 1
+
+            def helper(self):  # type: ignore[no-redef]  # noqa: F811
+                return 2
+
+        assert UnrelatedScan().helper() == 2
+
     def test_referenced_property_and_data_attribute_overwritten_raise(self):
         with pytest.raises(InvalidDefinition, match="Name 'ready' is already bound to a property"):
 
@@ -625,7 +797,7 @@ class TestDeterministicRebindingDetection:
             @overload
             def fmt(self, x: str) -> str: ...
 
-            def fmt(self, x):
+            def fmt(self, x=0):
                 return str(x)
 
         sm = Valid()
@@ -637,6 +809,36 @@ class TestDeterministicRebindingDetection:
         sm.send("go")
         assert sm.states["b"].is_active is True
         sm.send("go")
+        assert sm.states["c"].is_active is True
+
+    def test_valid_loop_variables_and_referenced_overloads_preserved(self):
+        class ValidLoopsAndOverloads(StateChart):
+            a = State(initial=True)
+            b = State()
+            c = State(final=True)
+            go = a.to(b, on="fmt")
+
+            extra = a.to(c)
+            for st in (a, b):
+                extra |= st.to(c)
+            del st
+
+            for tr in (go, extra):
+                _ = len(tr)
+            del tr
+
+            @overload
+            def fmt(self, x: int) -> str: ...
+
+            @overload
+            def fmt(self, x: str) -> str: ...
+
+            def fmt(self, x=0):
+                return str(x)
+
+        sm = ValidLoopsAndOverloads()
+        assert sm.send("go") == "0"
+        sm.send("extra")
         assert sm.states["c"].is_active is True
 
 
@@ -797,14 +999,15 @@ class TestScopedNestedCallbacks:
             class left(State.Compound, initial=True):
                 a = State(initial=True)
                 b = State()
-                go_l = a.to(b, on="act")
                 act = PlainCallable(lambda: "left")
+                go_l = a.to(b, on="act")
+                go_direct = a.to(b, on=act)
 
             class right(State.Compound):
                 c = State(initial=True)
                 d = State(final=True)
-                go_r = c.to(d, on="act")
                 act = PlainCallable(lambda: "right")
+                go_r = c.to(d, on="act")
 
             switch = left.to(right)
 
@@ -812,6 +1015,140 @@ class TestScopedNestedCallbacks:
         assert await sm_runner.send(sm, "go_l") == "left"
         await sm_runner.send(sm, "switch")
         assert await sm_runner.send(sm, "go_r") == "right"
+
+        sm2 = await sm_runner.start(WithCallables)
+        assert await sm_runner.send(sm2, "go_direct") == "left"
+
+    async def test_scope_cache_distinguishes_equal_id_name_children(self, sm_runner):
+        log: list[str] = []
+
+        class SameNameChildren(StateChart):
+            class shire(State.Compound, initial=True):
+                idle = State(value="shire_idle", initial=True)
+                done = State(value="shire_done", final=True)
+                step = idle.to(done)
+
+                def on_enter_idle(self):
+                    log.append("shire")
+
+            class mordor(State.Compound):
+                idle = State(value="mordor_idle", initial=True)
+                done = State(value="mordor_done", final=True)
+                step2 = idle.to(done)
+
+                def on_enter_idle(self):
+                    log.append("mordor")
+
+            travel = shire.to(mordor)
+
+        sm = await sm_runner.start(SameNameChildren)
+        await sm_runner.send(sm, "travel")
+        assert log == ["shire", "mordor"]
+
+    async def test_multiple_and_diamond_inheritance_keep_nested_methods_scoped(self, sm_runner):
+        class A(StateChart):
+            validate_trap_states = False
+            validate_disconnected_states = False
+            start = State(initial=True)
+
+        class B(A):
+            class s_b(State.Compound):
+                x = State(value="b_x", initial=True)
+                y = State(value="b_y", final=True)
+                go_b = x.to(y, on="helper")
+
+                def helper(self):
+                    return "from_B"
+
+            to_b = A.start.to(s_b)
+
+        class C(A):
+            class s_c(State.Compound):
+                x = State(value="c_x", initial=True)
+                y = State(value="c_y", final=True)
+                go_c = x.to(y, on="helper")
+
+                def helper(self):
+                    return "from_C"
+
+            to_c = A.start.to(s_c)
+
+        class D(B, C):
+            pass
+
+        sm1 = await sm_runner.start(D)
+        await sm_runner.send(sm1, "to_b")
+        assert await sm_runner.send(sm1, "go_b") == "from_B"
+
+        sm2 = await sm_runner.start(D)
+        await sm_runner.send(sm2, "to_c")
+        assert await sm_runner.send(sm2, "go_c") == "from_C"
+
+    async def test_subclass_event_or_state_shadowing_keeps_inherited_nested_method_scoped(
+        self, sm_runner
+    ):
+        class Base(StateChart):
+            class s1(State.Compound, initial=True):
+                a = State(initial=True)
+                b = State(final=True)
+                go1 = a.to(b, on="helper")
+
+                def helper(self):
+                    return "from_s1"
+
+        class ChildWithEvent(Base):
+            done = State(final=True)
+            helper = Base.s1.to(done)
+
+        class ChildWithTopState(Base):
+            helper = State(final=True)
+            leave = Base.s1.to(helper)
+
+        class ChildWithNestedState(Base):
+            class s2(State.Compound):
+                helper = State(initial=True)
+                done = State(final=True)
+                step = helper.to(done)
+
+            switch = Base.s1.to(s2)
+
+        for cls in (ChildWithEvent, ChildWithTopState, ChildWithNestedState):
+            sm = await sm_runner.start(cls)
+            assert await sm_runner.send(sm, "go1") == "from_s1"
+
+    async def test_top_level_none_attribute_not_overwritten_by_nested_method(self, sm_runner):
+        class WithNoneAttr(StateChart):
+            class box(State.Compound, initial=True):
+                a = State(initial=True)
+                b = State(final=True)
+                go = a.to(b, on="result")
+
+                def result(self):
+                    return "box_result"
+
+            done = State(final=True)
+            finish = box.to(done, cond="result")
+            result = None
+
+        sm = await sm_runner.start(WithNoneAttr)
+        assert sm.result is None
+        assert await sm_runner.send(sm, "go") == "box_result"
+        await sm_runner.send(sm, "finish")
+        assert sm.states["box"].is_active is True
+
+    def test_pickle_and_copy_preserve_scoped_callbacks_and_states_lookup(self):
+        sm = _PicklableScopedChart()
+        assert sm.send("visit") == "shire"
+        assert sm.states["pub"].is_active is True
+
+        restored = pickle.loads(pickle.dumps(sm))
+        assert restored.states["pub"].is_active is True
+        restored.send("travel")
+        assert restored.send("march") == "mordor"
+        assert restored.states["doom"].is_active is True
+
+        copied = copy.copy(sm)
+        assert copied.states["pub"].is_active is True
 
     async def test_explicit_outer_callable_not_hijacked_by_same_named_scoped_method(
         self, sm_runner
@@ -900,6 +1237,9 @@ class TestProtectedApiAttrsCompleteness:
             "atomic_configuration_update",
             "catch_errors_as_events",
             "enable_self_transition_entries",
+            "validate_disconnected_states",
+            "validate_final_reachability",
+            "validate_trap_states",
         }
     )
 
@@ -926,18 +1266,37 @@ class TestProtectedApiAttrsCompleteness:
         }
     )
 
-    # Accepted as __init__ parameter (and skipped for callback lookup) without being an attr.
-    _INIT_ONLY_PROTECTED: frozenset[str] = frozenset({"start_value"})
+    # Accepted as __init__ / class-config names (not default attrs on StateChart).
+    _CONFIG_ONLY_PROTECTED: frozenset[str] = frozenset(
+        {"start_value", "listeners", "listeners_inherit"}
+    )
 
     def test_all_statechart_class_and_instance_attributes_are_classified(self):
-        class Sample(StateChart):
+        class SampleSC(StateChart):
             a = State(initial=True)
             b = State(final=True)
             go = a.to(b)
 
-        sm = Sample()
+        class SampleSM(StateMachine):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+        sm_sc = SampleSC()
+        sm_sm = SampleSM()
         user_declared = {"a", "b", "go"}
-        observed = set(dir(StateChart)) | set(dir(Sample)) | set(dir(sm))
+        meta_public = {
+            a for a in (set(dir(StateMachineMetaclass)) - set(dir(type))) if not a.startswith("_")
+        }
+        observed = (
+            set(dir(StateChart))
+            | set(dir(StateMachine))
+            | set(dir(SampleSC))
+            | set(dir(SampleSM))
+            | set(dir(sm_sc))
+            | set(dir(sm_sm))
+            | meta_public
+        )
         observed -= user_declared | set(dir(Generic))
 
         public_observed = {a for a in observed if not a.startswith("_")}
@@ -962,7 +1321,7 @@ class TestProtectedApiAttrsCompleteness:
         )
 
         public_protected = {a for a in _PROTECTED_API_ATTRS if not a.startswith("_")}
-        stale_protected = public_protected - public_observed - self._INIT_ONLY_PROTECTED
+        stale_protected = public_protected - public_observed - self._CONFIG_ONLY_PROTECTED
         assert not stale_protected, (
             f"Stale entries in _PROTECTED_API_ATTRS not present on StateChart: "
             f"{sorted(stale_protected)}."

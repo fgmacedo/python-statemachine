@@ -4,9 +4,11 @@ from typing import Any
 from typing import Generic
 
 from . import registry
+from ._body_scope import is_statechart_declaration
 from .blueprint import StateBlueprint
 from .blueprint import StateChartBlueprint
 from .blueprint import has_statechart_declarations
+from .blueprint import iter_blueprint_declarations
 from .blueprint import merge_mro_blueprints
 from .blueprint import pop_body_scope
 from .blueprint import push_body_scope
@@ -16,15 +18,11 @@ from .callbacks import CallbackPriority
 from .callbacks import CallbackSpecList
 from .compiler import CompiledStateChart
 from .compiler import compile_blueprint
-from .compiler import same_callable
 from .event import Event
 from .exceptions import InvalidDefinition
 from .exceptions import NameClashWarning
 from .i18n import _
 from .state import State
-from .states import States
-from .transition import Transition
-from .transition_list import TransitionList
 
 _INTERNAL_METADATA_ATTRS: frozenset[str] = frozenset(
     {
@@ -72,7 +70,11 @@ _PROTECTED_API_ATTRS: frozenset[str] = _CALLBACK_SKIP_ATTRS | {
     "add_listener",
     "active_listeners",
     "bind_events_to",
+    "listeners",
+    "listeners_inherit",
 }
+
+_MISSING = object()
 
 _REBUILT_INTERNAL_KEYS: frozenset[str] = _INTERNAL_METADATA_ATTRS
 
@@ -155,13 +157,7 @@ class StateMachineMetaclass(type):
             class_attrs = {
                 k: v
                 for k, v in attrs.items()
-                if not (
-                    k in shadowed
-                    and (
-                        isinstance(v, (State, States, Event, Transition, TransitionList))
-                        or getattr(v, "is_event", False)
-                    )
-                )
+                if not (k in shadowed and is_statechart_declaration(v))
             }
             return super().__new__(mcs, name, bases, class_attrs)
         return super().__new__(mcs, name, bases, attrs)
@@ -184,12 +180,12 @@ class StateMachineMetaclass(type):
         cls._warn_deprecated_attributes(bases, cleaned_attrs)
         cls._collect_class_listeners(cleaned_attrs, bases)
 
-        blueprint, own_root, history_default_attrs, is_python_class_body = cls._resolve_blueprint(
+        blueprint, own_root, history_default_attrs, clash_blueprints = cls._resolve_blueprint(
             cleaned_attrs, scope, rebuilt_bp, rebuilt_own
         )
         cls._apply_compiled_blueprint(blueprint, own_root, cleaned_attrs, history_default_attrs)
-        if is_python_class_body:
-            cls._warn_name_clashes(own_root)
+        if clash_blueprints:
+            cls._warn_name_clashes(clash_blueprints)
 
     def _resolve_blueprint(
         cls,
@@ -197,14 +193,14 @@ class StateMachineMetaclass(type):
         scope: Any,
         rebuilt_bp: "StateChartBlueprint | None",
         rebuilt_own: "StateBlueprint | None",
-    ) -> tuple[StateChartBlueprint, StateBlueprint, list[str], bool]:
+    ) -> tuple[StateChartBlueprint, StateBlueprint, list[str], list[StateBlueprint]]:
         if rebuilt_bp is not None:
-            return rebuilt_bp, rebuilt_own or rebuilt_bp.root, [], False
+            return rebuilt_bp, rebuilt_own or rebuilt_bp.root, [], []
 
         pre_blueprint: "StateChartBlueprint | None" = cleaned_attrs.pop("_pre_blueprint", None)
         if pre_blueprint is not None:
             delattr(cls, "_pre_blueprint")
-            return pre_blueprint, pre_blueprint.root, [], False
+            return pre_blueprint, pre_blueprint.root, [], []
 
         own_root, history_default_attrs = read_body_blueprint(
             state_id="__root__",
@@ -224,7 +220,11 @@ class StateMachineMetaclass(type):
             validate_trap_states=cls.validate_trap_states,
             validate_final_reachability=cls.validate_final_reachability,
         )
-        return blueprint, own_root, history_default_attrs, True
+        clash_blueprints = [
+            *_direct_plain_mixin_blueprints(cls, ancestors),
+            own_root,
+        ]
+        return blueprint, own_root, history_default_attrs, clash_blueprints
 
     def _apply_compiled_blueprint(
         cls,
@@ -333,26 +333,34 @@ class StateMachineMetaclass(type):
 
         has_scoped = False
         for attr_name, entries in grouped.items():
-            unpacked_ancestors = [
-                (s, f) for s, f in entries if _was_unpacked_on_ancestor(cls, attr_name, f)
-            ]
-            remaining = [
-                (s, f) for s, f in entries if not _was_unpacked_on_ancestor(cls, attr_name, f)
-            ]
+            mro_winner, winner_val = _mro_owner(cls, attr_name)
+            own_existing = cls.__dict__.get(attr_name, _MISSING)
+            attr_blocked = attr_name in _PROTECTED_API_ATTRS or attr_name in all_state_ids
+
+            unpacked_ancestors = False
+            remaining: list[tuple[State, Any]] = []
+            for state, func in entries:
+                if own_existing is not _MISSING and same_callable(func, own_existing):
+                    continue
+                origin = _ancestor_unpack_owner(cls, attr_name, func)
+                if (
+                    origin is not None
+                    and not attr_blocked
+                    and mro_winner is not None
+                    and issubclass(mro_winner, origin)
+                    and not is_statechart_declaration(winner_val)
+                ):
+                    unpacked_ancestors = True
+                    continue
+                remaining.append((state, func))
+
             if not remaining:
                 continue
 
-            own_existing = cls.__dict__.get(attr_name)
-            if own_existing is not None:
-                remaining = [(s, f) for s, f in remaining if not same_callable(f, own_existing)]
-                if not remaining:
-                    continue
-
             collides = (
-                attr_name in _PROTECTED_API_ATTRS
-                or attr_name in all_state_ids
-                or own_existing is not None
-                or bool(unpacked_ancestors)
+                attr_blocked
+                or own_existing is not _MISSING
+                or unpacked_ancestors
                 or _has_ancestor_statechart_attr(cls, attr_name)
                 or not all(same_callable(f, remaining[0][1]) for _, f in remaining[1:])
             )
@@ -367,12 +375,17 @@ class StateMachineMetaclass(type):
 
         return has_scoped
 
-    def _warn_name_clashes(cls, own_root: StateBlueprint) -> None:
-        for kind, attr_name in _collect_protected_clashes(own_root):
+    def _warn_name_clashes(cls, blueprints: list[StateBlueprint]) -> None:
+        state_aliases = cls._state_aliases
+        for kind, attr_name, target_id in _collect_protected_clashes(blueprints):
             if kind == "Event":
-                hint = f"trigger it via `sm.send({attr_name!r})`"
+                hint = f"trigger it via `sm.send({target_id!r})`"
             elif kind == "State":
-                hint = f"access it via `sm.states[{attr_name!r}]`"
+                hint = f"access it via `sm.states[{target_id!r}]`"
+            elif kind == "State alias" and attr_name in state_aliases:
+                resolved_id = state_aliases[attr_name].id
+                kind = "State"
+                hint = f"access it via `sm.states[{resolved_id!r}]`"
             else:
                 hint = "rename it or reference it directly"
             warnings.warn(
@@ -437,13 +450,15 @@ class StateMachineMetaclass(type):
         unless the child sets ``listeners_inherit = False``.
         """
         class_listeners: list[Any] = []
-        if attrs.get("listeners_inherit", True):
+        raw_inherit = attrs.get("listeners_inherit", True)
+        inherit = True if is_statechart_declaration(raw_inherit) else raw_inherit
+        if inherit:
             for base in reversed(bases):
                 base_listeners = getattr(base, "_class_listeners", None)
                 if base_listeners:
                     class_listeners.extend(base_listeners)
         listeners = attrs.get("listeners")
-        if listeners:
+        if listeners and not is_statechart_declaration(listeners):
             for entry in listeners:
                 if entry is None or isinstance(entry, (str, int, float, bool)):
                     raise InvalidDefinition(
@@ -460,12 +475,24 @@ class StateMachineMetaclass(type):
         return list(self._events.values())
 
 
-def _was_unpacked_on_ancestor(cls: type, attr_name: str, func: Any) -> bool:
-    return any(
-        same_callable(func, base.__dict__.get(attr_name))
-        for base in cls.__mro__[1:]
-        if isinstance(base, StateMachineMetaclass)
-    )
+def same_callable(func: Any, other: Any) -> bool:
+    return type(func) is type(other) and func == other
+
+
+def _mro_owner(cls: type, attr_name: str) -> tuple["type | None", Any]:
+    for base in cls.__mro__:
+        if attr_name in base.__dict__:
+            return base, base.__dict__[attr_name]
+    return None, _MISSING
+
+
+def _ancestor_unpack_owner(cls: type, attr_name: str, func: Any) -> "type | None":
+    for base in cls.__mro__[1:]:
+        if isinstance(base, StateMachineMetaclass) and same_callable(
+            func, base.__dict__.get(attr_name)
+        ):
+            return base
+    return None
 
 
 def _has_ancestor_statechart_attr(cls: type, attr_name: str) -> bool:
@@ -476,29 +503,27 @@ def _has_ancestor_statechart_attr(cls: type, attr_name: str) -> bool:
     )
 
 
-def _iter_blueprint_declarations(node: StateBlueprint):
-    for st in node.states:
-        if not st.from_enum:
-            yield ("State", st.id)
-        yield from _iter_blueprint_declarations(st)
-    for hist in node.history:
-        yield ("History state", hist.id)
-    for alias, _ref in node.state_aliases:
-        yield ("State", alias)
-    for ev in node.events:
-        yield ("Event", ev.id)
-    for alias, _eid in node.event_aliases:
-        yield ("Event", alias)
-    for t in node.transitions:
-        for eid in t.events:
-            yield ("Event", eid)
+def _direct_plain_mixin_blueprints(
+    cls: type, ancestors: list[tuple[type, StateBlueprint]]
+) -> list[StateBlueprint]:
+    sc_bases = [b for b in cls.__mro__[1:] if isinstance(b, StateMachineMetaclass)]
+    return [
+        bp
+        for base, bp in ancestors
+        if not isinstance(base, StateMachineMetaclass)
+        and not any(issubclass(sc_base, base) for sc_base in sc_bases)
+    ]
 
 
-def _collect_protected_clashes(bp: StateBlueprint) -> list[tuple[str, str]]:
-    clashes: list[tuple[str, str]] = []
+def _collect_protected_clashes(
+    blueprints: list[StateBlueprint],
+) -> list[tuple[str, str, "str | None"]]:
+    clashes: list[tuple[str, str, str | None]] = []
     seen: set[tuple[str, str]] = set()
-    for entry in _iter_blueprint_declarations(bp):
-        if entry[1] in _PROTECTED_API_ATTRS and entry not in seen:
-            seen.add(entry)
-            clashes.append(entry)
+    for bp in blueprints:
+        for kind, attr_name, target_id in iter_blueprint_declarations(bp):
+            key = (kind, attr_name)
+            if attr_name in _PROTECTED_API_ATTRS and key not in seen:
+                seen.add(key)
+                clashes.append((kind, attr_name, target_id))
     return clashes

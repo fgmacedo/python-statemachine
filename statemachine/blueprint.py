@@ -25,6 +25,8 @@ from ._body_scope import CallbackAttachment
 from ._body_scope import EventCallbackAttachment
 from ._body_scope import _BodyNamespace
 from ._body_scope import current_body_scope
+from ._body_scope import is_ignored_body_key
+from ._body_scope import is_statechart_declaration
 from ._body_scope import pop_body_scope
 from ._body_scope import push_body_scope
 from .callbacks import CallbackGroup
@@ -65,6 +67,7 @@ __all__ = [
     "_BodyNamespace",
     "current_body_scope",
     "has_statechart_declarations",
+    "iter_blueprint_declarations",
     "merge_mro_blueprints",
     "next_scope_id",
     "pop_body_scope",
@@ -320,21 +323,35 @@ class StateChartBlueprint:
 # ---------------------------------------------------------------------------
 
 
-def _is_ignored_body_key(name: str) -> bool:
-    """Ignore Python dunders and synthetic non-identifier keys (e.g. pytest ``@py_assert*``)."""
-    if name.startswith("__") and len(name) > 4 and name.endswith("__"):
-        return True
-    return not name.isidentifier()
-
-
 def has_statechart_declarations(attrs: Mapping[str, Any]) -> bool:
     """Whether a plain mixin namespace declares states, events, or transitions."""
     return any(
-        isinstance(val, (State, States, Event, Transition, TransitionList))
-        or getattr(val, "is_event", False)
+        is_statechart_declaration(val)
         for key, val in attrs.items()
-        if not _is_ignored_body_key(key)
+        if not is_ignored_body_key(key)
     )
+
+
+def iter_blueprint_declarations(
+    node: StateBlueprint, *, is_root: bool = True
+) -> Iterable[tuple[str, str, "str | None"]]:
+    """Yield ``(kind, attr_name, target_id)`` for class-body declarations under ``node``."""
+    for st in node.states:
+        if not st.from_enum:
+            yield ("State", st.id, st.id)
+        yield from iter_blueprint_declarations(st, is_root=False)
+    if is_root:
+        for hist in node.history:
+            yield ("History state", hist.id, None)
+    for alias, _ref in node.state_aliases:
+        yield ("State alias", alias, None)
+    for ev in node.events:
+        yield ("Event", ev.id, ev.id)
+    for alias, eid in node.event_aliases:
+        yield ("Event", alias, eid)
+    for t in node.transitions:
+        for eid in t.events:
+            yield ("Event", eid, eid)
 
 
 def _ref_for_state(state: State, known_tokens: Container[int] = ()) -> StateRef:
@@ -759,7 +776,7 @@ class _BodyBlueprintReader:
 
     def _scan_attrs(self, attrs: Mapping[str, Any]) -> None:
         for key, val in attrs.items():
-            if _is_ignored_body_key(key):
+            if is_ignored_body_key(key):
                 continue
             if isinstance(val, State):
                 self._register_state_entry(key, val)

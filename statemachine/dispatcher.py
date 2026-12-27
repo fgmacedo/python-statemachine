@@ -58,6 +58,9 @@ class Listener:
             overrides=overrides,
         )
 
+    def bind_override(self, raw: Any) -> Any:
+        return raw.__get__(self.obj, type(self.obj)) if hasattr(raw, "__get__") else raw
+
     def build_key(self, attr_name) -> str:
         return f"{attr_name}@{self.resolver_id}"
 
@@ -182,7 +185,7 @@ class Listeners:
                 if listener.overrides is not None and attr_name in listener.overrides:
                     raw = listener.overrides[attr_name]
                     if raw is spec.func:
-                        bound = raw.__get__(listener.obj, type(listener.obj))
+                        bound = listener.bind_override(raw)
                         yield listener.build_key(attr_name), partial(callable_method, bound)
                         return
                 func = getattr(listener.obj, attr_name, None)
@@ -218,10 +221,7 @@ class Listeners:
     ) -> None:
         key = listener.build_key(name)
         if listener.overrides is not None and name in listener.overrides:
-            raw = listener.overrides[name]
-            func = (
-                raw.__get__(listener.obj, type(listener.obj)) if hasattr(raw, "__get__") else raw
-            )
+            func = listener.bind_override(listener.overrides[name])
         else:
             func = getattr(listener.obj, name)
         if not callable(func):

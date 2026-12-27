@@ -19,9 +19,10 @@ A `StateChart` class exposes four kinds of names on `cls` and its instances `sm`
    User declarations **never** overwrite them.
 2. **Events** — registered in `cls.events` and bound as callable descriptors on `cls`/`sm`
    unless their name is protected. Always triggerable via `sm.send("<event>")`.
-3. **States** — compiled into `cls.states` and bound as attributes on `cls` and `sm`
-   (as `InstanceState` proxies on `sm`) unless their name is protected or already an event.
-   Always reachable via `cls.states["<id>"]` and `sm.states["<id>"]`.
+3. **States** — compiled into `cls.states` and bound as attributes (top-level states on
+   `cls` and `sm`; nested states on `cls.<parent>.<child>` and as `InstanceState` proxies
+   on `sm`) unless their name is protected or already an event. Always reachable via
+   `cls.states["<id>"]` and `sm.states["<id>"]`.
 4. **Callbacks and data attributes** — methods, properties, and plain fields declared on the
    class (or scoped to a nested `State.Compound` / `State.Parallel` body).
 

@@ -114,3 +114,37 @@ class TestGraphReachability:
         assert len(cls.states) == n + 1
         assert list(states_without_path_to_final_states(cls.states)) == []
         assert elapsed < 5.0
+
+    def test_states_without_path_to_final_states_distinguishes_equal_id_name_states(self):
+        with pytest.raises(InvalidDefinition, match="no path to a final state"):
+
+            class BrokenChart(StateChart):
+                class good(State.Compound, initial=True):
+                    idle = State(value="good_idle", initial=True)
+                    done = State(value="good_done", final=True)
+                    finish = idle.to(done)
+
+                class trap(State.Compound):
+                    idle = State(value="trap_idle", initial=True)
+                    stay = idle.to.itself()
+
+                top_done = State(final=True)
+                enter_trap = good.to(trap)
+                exit_good = good.to(top_done)
+
+        class ValidChart(StateChart):
+            validate_disconnected_states = False
+
+            class box1(State.Compound, initial=True):
+                idle = State(value="b1_idle", initial=True)
+                stay = idle.to.itself()
+
+            class box2(State.Compound):
+                idle = State(value="b2_idle", initial=True)
+
+            top_done = State(final=True)
+            move = box1.to(box2)
+            finish = box2.idle.to(top_done)
+
+        assert list(states_without_path_to_final_states(s for s in ValidChart.states)) == []
+        assert list(states_without_path_to_final_states([])) == []
