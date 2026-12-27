@@ -171,7 +171,7 @@ class MermaidRenderer:
         if state.name != state.id:
             lines.append(f'{pad}state "{state.name}" as {state.id}')
 
-        actions = [a for a in state.actions if a.type != ActionType.INTERNAL or a.body]
+        actions = self._visible_actions(state)
         if actions:
             for action in actions:
                 lines.append(f"{pad}{state.id} : {self._format_action(action)}")
@@ -220,8 +220,17 @@ class MermaidRenderer:
 
             lines.append(f"{pad}}}")
 
+        self._render_compound_actions(state, lines, pad)
         if state.is_active:
             self._active_ids.append(state.id)
+
+    def _render_compound_actions(self, state: DiagramState, lines: list[str], pad: str) -> None:
+        actions = self._visible_actions(state)
+        if actions:
+            # Mermaid allows only one description on a composite state.
+            lines.append(f"{pad}note right of {state.id}")
+            lines.extend(f"{pad}    {self._format_action(action)}" for action in actions)
+            lines.append(f"{pad}end note")
 
     def _collect_all_descendant_ids(self, states: list[DiagramState]) -> set[str]:
         """Collect all state IDs in a subtree (direct children only for scope)."""
@@ -320,6 +329,10 @@ class MermaidRenderer:
             lines.append(f"{pad}{source} --> {target} : {label}")
         else:
             lines.append(f"{pad}{source} --> {target}")
+
+    @staticmethod
+    def _visible_actions(state: DiagramState) -> list[DiagramAction]:
+        return [a for a in state.actions if a.type != ActionType.INTERNAL or a.body]
 
     @staticmethod
     def _format_action(action: DiagramAction) -> str:
