@@ -33,10 +33,10 @@ from .i18n import _
 from .model import Model
 from .signature import SignatureAdapter
 from .state import InstanceState
-from .state import State
 from .utils import run_async_from_sync
 
 if TYPE_CHECKING:
+    from .state import State
     from .states import States
 
 TModel = TypeVar("TModel")
@@ -138,7 +138,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     _specs: CallbackSpecList
     _class_listeners: list[Any]
     _root_state: "State"
-    _has_scoped_methods: bool
+    _scoped_specs: "dict[int, tuple[str, dict[str, Any]]]"
 
     def __init__(
         self,
@@ -333,7 +333,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         )
         base_listeners = Listeners.from_listeners((machine_listener, *tail_listeners))
 
-        if not self._has_scoped_methods:
+        if not self._scoped_specs:
             self._add_listener(base_listeners)
         else:
             self._resolve_with_scoped_methods(machine_listener, tail_listeners, base_listeners)
@@ -357,36 +357,21 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     ) -> None:
         registry = self._callbacks
         base_listeners.resolve(self._specs, registry=registry)
-        scope_cache: dict[int, Listeners] = {}
-
-        def _listeners_for(scope_state: "State | None") -> Listeners:
-            while scope_state is not None and not scope_state._is_root:
-                if scope_state._scoped_methods:
-                    break
-                scope_state = scope_state._parent
-            if scope_state is None or scope_state._is_root:
-                return base_listeners
-
-            key = id(scope_state)
-            cached = scope_cache.get(key)
-            if cached is not None:
-                return cached
-
-            merged: dict[str, Any] = {}
-            cur: "State | None" = scope_state
-            while cur is not None and not cur._is_root:
-                if cur._scoped_methods:
-                    for name, func in cur._scoped_methods.items():
-                        merged.setdefault(name, func)
-                cur = cur._parent
-            scoped = machine_listener.with_overrides(merged, str(key))
-            resolved = Listeners.from_listeners((scoped, *tail_listeners))
-            scope_cache[key] = resolved
-            return resolved
+        scope_cache: dict[str, Listeners] = {}
+        scoped_specs = self._scoped_specs
 
         for visited in iterate_root_states_and_transitions(self._root_state):
-            scope_state = visited if isinstance(visited, State) else visited._scope_state
-            _listeners_for(scope_state).resolve(visited._specs, registry=registry)
+            entry = scoped_specs.get(id(visited._specs))
+            if entry is None:
+                base_listeners.resolve(visited._specs, registry=registry)
+                continue
+            scope_id, methods = entry
+            scoped_listeners = scope_cache.get(scope_id)
+            if scoped_listeners is None:
+                scoped = machine_listener.with_overrides(methods, scope_id)
+                scoped_listeners = Listeners.from_listeners((scoped, *tail_listeners))
+                scope_cache[scope_id] = scoped_listeners
+            scoped_listeners.resolve(visited._specs, registry=registry)
 
     @property
     def active_listeners(self) -> list[object]:

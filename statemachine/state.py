@@ -336,7 +336,6 @@ class State:
         "_blueprint",
         "_blueprint_path",
         "_token",
-        "_scoped_methods",
         "transitions",
         "_specs",
         "document_order",
@@ -380,7 +379,6 @@ class State:
         self._blueprint: "StateBlueprint | None" = None
         self._blueprint_path: "tuple[str, ...] | None" = None
         self._token: int = _next_state_token()
-        self._scoped_methods: "dict[str, Any] | None" = None
         self.transitions = TransitionList()
         self._specs = CallbackSpecList()
         if enter is not None:

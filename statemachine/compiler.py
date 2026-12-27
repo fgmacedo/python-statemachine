@@ -49,6 +49,7 @@ class CompiledStateChart:
     initial_state: "State | None"
     final_states: list[State]
     nested_methods: list[tuple[State, str, Any]]
+    transition_owners: dict[int, State]
     abstract: bool
 
 
@@ -68,6 +69,7 @@ class _BlueprintCompiler:
         self.raw_aliases: list[tuple[str, str]] = []
         self.nested_event_aliases: set[str] = set()
         self.nested_methods: list[tuple[State, str, Any]] = []
+        self.transition_owners: dict[int, State] = {}
         self.all_transitions: list[tuple[State, TransitionBlueprint]] = []
         self.all_state_callbacks: list[tuple[StateRef, CallbackBinding]] = []
         self.all_event_callbacks: list[tuple[str, CallbackBinding]] = []
@@ -97,6 +99,7 @@ class _BlueprintCompiler:
                 initial_state=None,
                 final_states=[],
                 nested_methods=[],
+                transition_owners={},
                 abstract=True,
             )
 
@@ -160,6 +163,7 @@ class _BlueprintCompiler:
             initial_state=initial_state,
             final_states=final_states,
             nested_methods=self.nested_methods,
+            transition_owners=self.transition_owners,
             abstract=False,
         )
 
@@ -418,7 +422,7 @@ class _BlueprintCompiler:
             initial=t_bp.initial,
         )
         if not owner._is_root:
-            transition._scope_state = owner
+            self.transition_owners[id(transition._specs)] = owner
         if event_objs is not None:
             transition._events._items = list(event_objs)
         if t_bp.callbacks:

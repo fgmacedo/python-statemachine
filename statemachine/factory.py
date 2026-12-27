@@ -21,6 +21,7 @@ from .compiler import compile_blueprint
 from .event import Event
 from .exceptions import InvalidDefinition
 from .exceptions import NameClashWarning
+from .graph import iterate_root_states_and_transitions
 from .i18n import _
 from .state import State
 
@@ -39,7 +40,7 @@ _INTERNAL_METADATA_ATTRS: frozenset[str] = frozenset(
         "initial_state",
         "final_states",
         "_class_listeners",
-        "_has_scoped_methods",
+        "_scoped_specs",
     }
 )
 
@@ -251,7 +252,7 @@ class StateMachineMetaclass(type):
         cls.initial_state = compiled.initial_state
         cls.final_states = compiled.final_states
         cls._abstract = compiled.abstract
-        cls._has_scoped_methods = False
+        cls._scoped_specs: dict[int, tuple[str, dict[str, Any]]] = {}
 
         cls._publish_states(compiled)
         cls._publish_events(compiled, attrs)
@@ -264,9 +265,11 @@ class StateMachineMetaclass(type):
 
         if compiled.nested_methods:
             all_state_ids = {s.id for s in compiled.states_map.values()}
-            cls._has_scoped_methods = cls._unpack_nested_methods(
-                compiled.nested_methods, all_state_ids
-            )
+            scoped_by_state = cls._unpack_nested_methods(compiled.nested_methods, all_state_ids)
+            if scoped_by_state:
+                cls._scoped_specs = _build_scoped_specs(
+                    compiled.root, compiled.transition_owners, scoped_by_state
+                )
         cls._expand_docstring()
 
     def _strip_shadowed_body_attrs(cls, history_default_attrs: list[str]) -> None:
@@ -326,12 +329,12 @@ class StateMachineMetaclass(type):
         cls,
         nested_methods: list[tuple[State, str, Any]],
         all_state_ids: set[str],
-    ) -> bool:
+    ) -> dict[int, dict[str, Any]]:
         grouped: dict[str, list[tuple[State, Any]]] = {}
         for state, attr_name, func in nested_methods:
             grouped.setdefault(attr_name, []).append((state, func))
 
-        has_scoped = False
+        scoped_by_state: dict[int, dict[str, Any]] = {}
         for attr_name, entries in grouped.items():
             mro_winner, winner_val = _mro_owner(cls, attr_name)
             own_existing = cls.__dict__.get(attr_name, _MISSING)
@@ -366,14 +369,11 @@ class StateMachineMetaclass(type):
             )
             if collides:
                 for state, func in remaining:
-                    if state._scoped_methods is None:
-                        state._scoped_methods = {}
-                    state._scoped_methods[attr_name] = func
-                has_scoped = True
+                    scoped_by_state.setdefault(id(state), {})[attr_name] = func
             else:
                 setattr(cls, attr_name, remaining[0][1])
 
-        return has_scoped
+        return scoped_by_state
 
     def _warn_name_clashes(cls, blueprints: list[StateBlueprint]) -> None:
         state_aliases = cls._state_aliases
@@ -473,6 +473,50 @@ class StateMachineMetaclass(type):
     @property
     def events(self):
         return list(self._events.values())
+
+
+def _merge_scope_methods(
+    state: State, scoped_by_state: dict[int, dict[str, Any]]
+) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    cur: "State | None" = state
+    while cur is not None and not cur._is_root:
+        own = scoped_by_state.get(id(cur))
+        if own:
+            for name, func in own.items():
+                merged.setdefault(name, func)
+        cur = cur._parent
+    return merged
+
+
+def _build_scoped_specs(
+    root: State,
+    transition_owners: dict[int, State],
+    scoped_by_state: dict[int, dict[str, Any]],
+) -> dict[int, tuple[str, dict[str, Any]]]:
+    merged_cache: dict[int, tuple[str, dict[str, Any]]] = {}
+
+    def _scope_for(state: "State | None") -> "tuple[str, dict[str, Any]] | None":
+        while state is not None and not state._is_root:
+            if id(state) in scoped_by_state:
+                break
+            state = state._parent
+        if state is None or state._is_root:
+            return None
+
+        sid = id(state)
+        if sid not in merged_cache:
+            merged_cache[sid] = (str(sid), _merge_scope_methods(state, scoped_by_state))
+        return merged_cache[sid]
+
+    result: dict[int, tuple[str, dict[str, Any]]] = {}
+    for visited in iterate_root_states_and_transitions(root):
+        spec_id = id(visited._specs)
+        owner = visited if isinstance(visited, State) else transition_owners.get(spec_id)
+        scope = _scope_for(owner)
+        if scope is not None:
+            result[spec_id] = scope
+    return result
 
 
 def same_callable(func: Any, other: Any) -> bool:
