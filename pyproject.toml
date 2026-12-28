@@ -35,8 +35,8 @@ io = ["PyYAML >= 6.0", "jsonschema >= 4.18"]
 
 [dependency-groups]
 dev = [
-    "ruff >=0.17.7",
-    "pre-commit",
+    "ruff >=0.17.8",
+    "pre-commit; python_version >='3.11'",
     "mypy",
     "pytest >=9.2.0",
     "pytest-cov >=7.1.0",
@@ -49,12 +49,14 @@ dev = [
     "django >=5.2.20; python_version <'3.12'",
     "pytest-django >=4.14.0",
     "Sphinx",
-    "sphinx-gallery",
-    "myst-parser",
-    "pillow >=12.3.0",
-    "sphinx-autobuild",
-    "furo >=2025.12.19",
-    "sphinx-copybutton >=0.5.2",
+    # Sphinx 8.1 falls back to it when docutils has no `docutils.utils.roman`.
+    "roman; python_version <'3.11'",
+    "sphinx-gallery; python_version >='3.12'",
+    "myst-parser; python_version >='3.12'",
+    "pillow >=13.0.0; python_version >='3.12'",
+    "sphinx-autobuild; python_version >='3.12'",
+    "furo >=2025.12.19; python_version >='3.12'",
+    "sphinx-copybutton >=0.5.2; python_version >='3.12'",
     "sphinxcontrib-mermaid",
     "pdbr >=0.9.8",
     "babel >=2.19.0",
@@ -64,6 +66,10 @@ dev = [
     "PyYAML >=6.0",
     "jsonschema >=4.18",
 ]
+
+[tool.uv]
+# Sphinx releases for Python < 3.13 cap docutils below the first patched version (GHSA-c3cf-rq9c-2hg9).
+override-dependencies = ["docutils >=0.23.1"]
 
 [build-system]
 requires = ["hatchling"]
