@@ -181,11 +181,11 @@ class TestCachedBindExpected:
         """Named params should not appear in the **kwargs dict on cache hit."""
         wrapped = callable_method(named_and_kwargs)
 
-        # 1st call: cache miss -> _full_bind
+        # 1st call: cache miss
         result1 = wrapped(source="A", target="B", event="go")
         assert result1 == ("A", {"target": "B", "event": "go"})
 
-        # 2nd call: cache hit -> _fast_bind
+        # 2nd call: cache hit
         result2 = wrapped(source="X", target="Y", event="stop")
         assert result2 == ("X", {"target": "Y", "event": "stop"})
 

@@ -4,7 +4,6 @@ import functools
 import sys
 import threading
 from collections.abc import Callable
-from collections.abc import Sequence
 from functools import partial
 from functools import partialmethod
 from inspect import BoundArguments
@@ -26,21 +25,10 @@ class BindTemplate(NamedTuple):
     and the same keywords.
     """
 
-    from_args: tuple[tuple[str, int], ...]
-    """Parameter name and position of its value."""
-
-    from_kwargs: tuple[str, ...]
-
-    var_positional: tuple[str, int] | None
-    """Name of the ``*args`` parameter and position of its first value."""
-
-    var_keyword: str | None
-
     call_args: tuple[int | str, ...]
-    """What to pass before ``*args``: the position or the keyword of each value."""
+    """The position or the keyword of each value to pass by position."""
 
     call_kwargs: tuple[str, ...]
-    """Named parameters to pass by keyword."""
 
 
 _PARTIALMETHOD_ATTR = "__partialmethod__" if sys.version_info >= (3, 13) else "_partialmethod"
@@ -222,74 +210,33 @@ class SignatureAdapter(Signature):
         adapter.is_coroutine = returns_coroutine(method)
         return adapter
 
-    def bind_expected(self, *args: Any, **kwargs: Any) -> BoundArguments:
-        cache_key: BindCacheKey = (len(args), tuple(kwargs))
-        template = self._bind_cache.get(cache_key)
-
-        if template is not None:
-            return self._fast_bind(args, kwargs, template)
-
-        return self._full_bind(cache_key, args, kwargs)
-
     def bind_call(
         self, args: tuple[Any, ...], kwargs: dict[str, Any]
-    ) -> tuple[Sequence[Any], dict[str, Any]]:
-        """The ``args`` and ``kwargs`` of `bind_expected`, without creating a `BoundArguments`.
-
-        `kwargs` may be changed and returned, so the caller must not use it afterwards.
+    ) -> tuple[list[Any], dict[str, Any]]:
+        """The ``args`` and ``kwargs`` of `bind_expected`, bound only once for all the calls with
+        the same number of positional arguments and the same keywords.
         """
         cache_key: BindCacheKey = (len(args), tuple(kwargs))
         template = self._bind_cache.get(cache_key)
-
         if template is None:
-            bound = self._full_bind(cache_key, args, kwargs)
-            return bound.args, bound.kwargs
+            template = self._bind_cache[cache_key] = self._bind_template(*cache_key)
 
-        _, _, var_positional, var_keyword, arg_sources, kwarg_names = template
+        arg_sources, kwarg_names = template
+        return (
+            [args[s] if isinstance(s, int) else kwargs[s] for s in arg_sources],
+            {name: kwargs[name] for name in kwarg_names},
+        )
 
-        if var_keyword is not None:
-            call_args = [args[s] if isinstance(s, int) else kwargs.pop(s) for s in arg_sources]
-            call_kwargs = kwargs
-            if kwarg_names:
-                call_kwargs = {name: kwargs.pop(name) for name in kwarg_names}
-                call_kwargs.update(kwargs)
-        else:
-            call_args = [args[s] if isinstance(s, int) else kwargs[s] for s in arg_sources]
-            call_kwargs = {name: kwargs[name] for name in kwarg_names}
+    def _bind_template(self, args_count: int, keywords: tuple[str, ...]) -> BindTemplate:
+        """Bind the positions and the keywords themselves, to see where each one ends up."""
+        bound = self._bind(tuple(range(args_count)), {name: name for name in keywords})
+        return BindTemplate(bound.args, tuple(bound.kwargs))
 
-        if var_positional is not None:
-            call_args.extend(args[var_positional[1] :])
+    def bind_expected(self, *args: Any, **kwargs: Any) -> BoundArguments:
+        return self._bind(args, kwargs)
 
-        return call_args, call_kwargs
-
-    def _fast_bind(
-        self,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-        template: BindTemplate,
-    ) -> BoundArguments:
-        from_args, from_kwargs, var_positional, var_keyword, _, _ = template
-        arguments: dict[str, Any] = {name: args[index] for name, index in from_args}
-
-        if var_positional is not None:
-            name, start = var_positional
-            arguments[name] = args[start:]
-
-        if var_keyword is not None:
-            for name in from_kwargs:
-                arguments[name] = kwargs.pop(name)
-            arguments[var_keyword] = kwargs
-        else:
-            for name in from_kwargs:
-                arguments[name] = kwargs[name]
-
-        return BoundArguments(self, arguments)  # type: ignore[arg-type]
-
-    def _full_bind(  # noqa: C901
-        self,
-        cache_key: BindCacheKey,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
+    def _bind(  # noqa: C901
+        self, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> BoundArguments:
         """Get a BoundArguments object, that maps the passed `args`
         and `kwargs` to the function's signature.  It avoids to raise `TypeError`
@@ -298,14 +245,10 @@ class SignatureAdapter(Signature):
         Adapted from the internal `inspect.Signature._bind`.
         """
         arguments: dict[str, Any] = {}
-        from_args: list[tuple[str, int]] = []
-        from_kwargs: list[str] = []
 
         parameters = iter(self.parameters.values())
         arg_vals = iter(enumerate(args))
         kwargs_param = None
-        kwargs_param_name: str | None = None
-        var_positional: tuple[str, int] | None = None
 
         while True:
             try:
@@ -327,15 +270,12 @@ class SignatureAdapter(Signature):
 
                     if param.kind == Parameter.VAR_POSITIONAL:
                         arguments[param.name] = args[index:]
-                        var_positional = (param.name, index)
                         break
 
                     if param.name in kwargs and param.kind != Parameter.POSITIONAL_ONLY:
                         arguments[param.name] = kwargs.pop(param.name)
-                        from_kwargs.append(param.name)
                     else:
                         arguments[param.name] = arg_val
-                        from_args.append((param.name, index))
 
         for param in parameters:
             if param.kind == Parameter.VAR_KEYWORD:
@@ -352,44 +292,9 @@ class SignatureAdapter(Signature):
                 pass
             else:
                 arguments[param_name] = arg_val
-                from_kwargs.append(param_name)
 
         if kwargs:
             if kwargs_param is not None:
                 arguments[kwargs_param.name] = kwargs  # type: ignore[assignment]
-                kwargs_param_name = kwargs_param.name
-
-        self._bind_cache[cache_key] = BindTemplate(
-            tuple(from_args),
-            tuple(from_kwargs),
-            var_positional,
-            kwargs_param_name,
-            *self._call_sources(dict(from_args), from_kwargs),
-        )
 
         return BoundArguments(self, arguments)  # type: ignore[arg-type]
-
-    def _call_sources(
-        self, from_args: dict[str, int], from_kwargs: list[str]
-    ) -> tuple[tuple[int | str, ...], tuple[str, ...]]:
-        """Split the bound parameters as `BoundArguments.args` and `BoundArguments.kwargs` do:
-        those after a parameter without a value are passed by keyword.
-        """
-        call_args: list[int | str] = []
-        call_kwargs: list[str] = []
-        by_keyword = False
-
-        for name, param in self.parameters.items():
-            if param.kind == Parameter.KEYWORD_ONLY:
-                by_keyword = True
-
-            if name in from_args:
-                call_args.append(from_args[name])
-            elif name not in from_kwargs:
-                by_keyword = True
-            elif by_keyword:
-                call_kwargs.append(name)
-            else:
-                call_args.append(name)
-
-        return tuple(call_args), tuple(call_kwargs)
