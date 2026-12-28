@@ -50,6 +50,20 @@ def _stop_child_machine(child: "StateChart | None") -> None:
     child._engine.stop()
 
 
+def _cancel_task(task: "asyncio.Task[Any]") -> None:
+    """Cancel a task from any thread, unless it is the task calling this function."""
+    task_loop = task.get_loop()
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+
+    if running_loop is not task_loop:
+        task_loop.call_soon_threadsafe(task.cancel)
+    elif task is not asyncio.current_task():
+        task.cancel()
+
+
 class _InvokeCallableWrapper:
     """Wraps an IInvoke class/instance or StateChart class for the callback system.
 
@@ -470,6 +484,9 @@ class InvokeManager:
         invocation: Invocation,
     ):
         try:
+            # A cancellation requested from another thread is queued behind the task's first step.
+            if ctx.cancelled.is_set():
+                return
             if handler is not None and _has_async_run(handler):
                 # Async IInvoke: call run() and await the coroutine directly
                 # on the event loop (no executor needed).
@@ -542,12 +559,8 @@ class InvokeManager:
                 self._debug("%s Error in on_cancel for %s", self._log_id, invokeid, exc_info=True)
 
         # 3) Cancel the async task (raises CancelledError at next await).
-        if (
-            invocation.task is not None
-            and invocation.task is not asyncio.current_task()
-            and not invocation.task.done()
-        ):
-            invocation.task.cancel()
+        if invocation.task is not None and not invocation.task.done():
+            _cancel_task(invocation.task)
 
         # 4) Wait for the sync thread to actually finish (skip if we ARE
         #    that thread — e.g. done.invoke processed from within the handler).
