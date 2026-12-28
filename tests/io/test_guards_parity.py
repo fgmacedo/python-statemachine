@@ -139,7 +139,14 @@ class _AsyncListener:
 
 @pytest.mark.parametrize(("value", "expected"), [(True, "passed"), (False, "blocked")])
 async def test_cond_async_method_on_async_engine(value, expected):
-    # An async guard method is awaited by the async engine (the awaitable-coercion path).
+    # An async guard method automatically selects the async engine and is awaited.
+    sm = _router(cond="allowed")(model=AsyncGate(value))
+    await sm.send("go")
+    assert expected in sm.configuration_values
+
+
+@pytest.mark.parametrize(("value", "expected"), [(True, "passed"), (False, "blocked")])
+async def test_cond_async_method_with_async_listener(value, expected):
     sm = _router(cond="allowed")(model=AsyncGate(value), listeners=[_AsyncListener()])
     await sm.send("go")
     assert expected in sm.configuration_values

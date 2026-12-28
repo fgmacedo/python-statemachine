@@ -10,6 +10,7 @@ import logging
 import re
 import types
 from collections.abc import Callable
+from collections.abc import Collection
 from itertools import chain
 from typing import Any
 from urllib.parse import urlparse
@@ -192,6 +193,23 @@ class Cond(CallableAction):
         result = self._cond(*args, **kwargs)
         _debug("Cond %s -> %s", self.action, result)
         return result
+
+
+class Guard(CallableAction):
+    """Transition condition that can report whether it is async for a model."""
+
+    def __init__(self, cond: str, evaluator: Evaluator, datamodel_names: "Collection[str]" = ()):
+        self.action = cond
+        self._cond = evaluator.compile_guard(cond, datamodel_names)
+        self._is_async_for = getattr(self._cond, "is_async_for", None)
+
+    def __call__(self, *args, **kwargs):
+        result = self._cond(*args, **kwargs)
+        _debug("Guard %s -> %s", self.action, result)
+        return result
+
+    def is_async_for(self, model, checked: set[str]) -> bool:
+        return self._is_async_for is not None and bool(self._is_async_for(model, checked))
 
 
 def create_action_callable(action: Action, evaluator: Evaluator) -> Callable:

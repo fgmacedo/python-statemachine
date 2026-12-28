@@ -17,7 +17,6 @@ from .callbacks import CallbackSpecList
 from .callbacks import SpecListGrouper
 from .exceptions import InvalidDefinition
 from .i18n import _
-from .invoke import normalize_invoke_callbacks
 from .transition import Transition
 from .transition_list import TransitionList
 from .utils import humanize_id
@@ -386,11 +385,7 @@ class State:
         if exit is not None:
             self._specs.add(exit, group=CallbackGroup.EXIT, priority=CallbackPriority.INLINE)
         if invoke is not None:
-            self._specs.add(
-                normalize_invoke_callbacks(invoke),
-                group=CallbackGroup.INVOKE,
-                priority=CallbackPriority.INLINE,
-            )
+            self._specs.add(invoke, group=CallbackGroup.INVOKE, priority=CallbackPriority.INLINE)
         if donedata is not None:
             validate_donedata_final(final)
             self._specs.add(donedata, group=CallbackGroup.ENTER, priority=CallbackPriority.INLINE)

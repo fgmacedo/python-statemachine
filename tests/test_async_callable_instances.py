@@ -8,7 +8,6 @@ from types import MethodType
 
 import pytest
 from statemachine.engines.async_ import AsyncEngine
-from statemachine.exceptions import InvalidDefinition
 from statemachine.signature import SignatureAdapter
 from statemachine.signature import returns_coroutine
 
@@ -332,14 +331,26 @@ async def test_run_of_an_invoke_handler(make_callable, result, make_handler):
 
 @pytest.mark.parametrize("make_callable", INVOKE_CALLABLES)
 @pytest.mark.parametrize("make_handler", [_handler_class, _handler_instance])
-def test_run_of_an_invoke_handler_on_the_sync_engine(make_callable, make_handler):
+async def test_run_of_an_invoke_handler_selects_the_async_engine(make_callable, make_handler):
+    received = []
+
     class Job(StateMachine):
         loading = State(initial=True, invoke=make_handler(make_callable(True)))
         ready = State(final=True)
-        done_invoke_loading = loading.to(ready)
+        done_invoke_loading = loading.to(ready, on="receive")
 
-    with pytest.raises(InvalidDefinition, match="async run"):
-        Job()
+        def receive(self, data=None):
+            received.append(data)
+
+    sm = Job()
+    assert type(sm._engine) is AsyncEngine
+    await sm.activate_initial_state()
+    for _ in range(100):
+        if sm.is_terminated:
+            break
+        await asyncio.sleep(0.01)
+
+    assert received == [True]
 
 
 def test_only_the_signature_module_asks_inspect_about_coroutine_functions():

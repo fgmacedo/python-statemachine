@@ -38,7 +38,6 @@ from .event import _expand_event_id
 from .event import raise_delayed_internal
 from .exceptions import InvalidDefinition
 from .i18n import _
-from .invoke import normalize_invoke_callbacks
 from .state import AnyState
 from .state import HistoryState
 from .state import HistoryType
@@ -646,7 +645,7 @@ def _collect_inline_callbacks(options: StateBodyOptions) -> tuple[CallbackBindin
     if options.invoke is not None:
         callbacks.extend(
             CallbackBinding(group=CallbackGroup.INVOKE, func=item)
-            for item in ensure_iterable(normalize_invoke_callbacks(options.invoke))
+            for item in ensure_iterable(options.invoke)
         )
     if options.donedata is not None:
         validate_donedata_final(options.final)
