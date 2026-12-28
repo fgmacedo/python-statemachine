@@ -10,6 +10,7 @@ import pytest
 from statemachine.engines.async_ import AsyncEngine
 from statemachine.exceptions import InvalidDefinition
 from statemachine.signature import SignatureAdapter
+from statemachine.signature import returns_coroutine
 
 import statemachine
 from statemachine import State
@@ -111,6 +112,33 @@ class ClassWithWrapped:
     __wrapped__ = async_function
 
 
+class AsyncPartial(functools.partial):
+    async def __call__(self, *args, **kwargs):
+        return super().__call__(*args, **kwargs)
+
+
+class PlainPartialSubclass(functools.partial):
+    """Inherits partial.__call__ without overriding it."""
+
+
+class NonCallableWithWrapped:
+    __wrapped__ = async_function
+
+
+def cyclic_wrapped():
+    wrapper = functools.lru_cache(sync_function)
+    wrapper.__wrapped__ = wrapper
+    return wrapper
+
+
+def cyclic_call():
+    class Loop:
+        pass
+
+    Loop.__call__ = Loop()  # type: ignore[method-assign]
+    return Loop()
+
+
 def with_own_call_attribute():
     instance = SyncCall()
     instance.__call__ = async_function  # type: ignore[method-assign]
@@ -145,6 +173,9 @@ def with_own_call_attribute():
         (WithPartialMethods().over_static_function, True),
         (functools.partial(WithPartialMethods().over_instance), True),
         (WithPartialMethods().over_sync_instance, False),
+        (AsyncPartial(sync_function), True),
+        (PlainPartialSubclass(async_function), True),
+        (PlainPartialSubclass(sync_function), False),
         (staticmethod(sync_function), False),
         (functools.lru_cache(sync_function), False),
         (run_to_completion(async_function), False),
@@ -162,6 +193,19 @@ def test_is_coroutine(func, expected):
     SignatureAdapter.from_callable.clear_cache()
     for _ in range(2):
         assert SignatureAdapter.from_callable(func).is_coroutine is expected
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        NonCallableWithWrapped(),
+        classmethod(async_function),
+        cyclic_wrapped(),
+        cyclic_call(),
+    ],
+)
+def test_returns_coroutine_false_for_non_callables_and_cycles(obj):
+    assert returns_coroutine(obj) is False
 
 
 WRAPPERS = [lambda func: func, functools.partial, staticmethod, functools.lru_cache]

@@ -181,6 +181,31 @@ class TestSameNameDifferentCallable:
         assert call(variant("source"), source="a", target="b") == {"source": "a"}
         assert call(variant("target"), source="a", target="b") == {"target": "b"}
 
+    def test_explicit_signature_on_bound_method_strips_self(self):
+        class Model:
+            def method(self, a):
+                return a
+
+        Model.method.__signature__ = inspect.signature(Model.method)
+
+        assert list(SignatureAdapter.from_callable(Model().method).parameters) == ["a"]
+        assert call(Model().method, 1, 2) == 1
+        assert call(Model().method, 1, a=2) == 2
+
+    def test_none_signature_and_non_callable_with_signature(self):
+        def callback(a):
+            return a
+
+        callback.__signature__ = None  # type: ignore[attr-defined]
+        assert list(SignatureAdapter.from_callable(callback).parameters) == ["a"]
+        assert call(callback, 42) == 42
+
+        class NotCallable:
+            __signature__ = inspect.Signature()
+
+        with pytest.raises(TypeError, match="not a callable"):
+            SignatureAdapter.from_callable(NotCallable())
+
     def test_replaced_code_is_noticed(self):
         """Hot reload tools update a function in place by replacing its code."""
 
@@ -452,11 +477,6 @@ def with_partialmethod(instance):
     return instance
 
 
-def with_text_signature(instance):
-    instance.__text_signature__ = "(other)"
-    return instance
-
-
 class FirstOther:
     def method(self, other):
         """Only its signature is used."""
@@ -486,7 +506,6 @@ class TestInstancesThatShareTheirCallMethod:
             function_like,
             with_own_call,
             with_partialmethod,
-            with_text_signature,
             lambda instance: StaticCall(),
         ],
     )

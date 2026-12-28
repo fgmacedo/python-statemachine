@@ -298,6 +298,22 @@ class TestCachedBindExpected:
         for _ in range(2):
             assert wrapped("content", event="go", a=1) == ("content", {"event": "go", "a": 1})
 
+    def test_positional_only_with_default_ignores_same_named_keyword(self):
+        def fn(a=1, event=2, /):
+            return a, event
+
+        wrapped = callable_method(fn)
+        for _ in range(2):
+            assert wrapped(event="go") == (1, 2)
+            assert wrapped(10, event="go") == (10, 2)
+
+        def fn_with_kwargs(a=1, event=2, /, **kwargs):
+            return a, event, kwargs
+
+        wrapped_kw = callable_method(fn_with_kwargs)
+        for _ in range(2):
+            assert wrapped_kw(10, event="go") == (10, 2, {"event": "go"})
+
 
 def every_signature():
     """Lambdas with up to two parameters of each kind, that return what they receive."""
