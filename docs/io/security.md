@@ -78,10 +78,14 @@ expression cannot reach builtins, the one exception being `In(...)`:
 - `cond: "order.is_ready()"` — rejected (call syntax).
 
 Guards (`cond`/`unless`) have one extra affordance, matching class-defined guards: a bare name
-that resolves to a model **method** is invoked by name, like a callback reference, receiving
-the event's keyword arguments. That is still safe, it runs the integrator's own method named
-in the document, not arbitrary code, so guard logic can be a property, an attribute or a
-method without `trusted=True`.
+that resolves to a **method defined on the model class** (`def`, `@classmethod`,
+`@staticmethod`, or `functools.partialmethod`) is invoked by name, like a callback reference,
+receiving the event's keyword arguments. Callables stored on the model instance (in
+`__dict__`, in `__slots__`, or assigned by datamodel actions) or returned dynamically by a
+`@property` or `__getattr__` are never invoked — referencing one as a bare guard name raises
+`TypeError` (routed to `error.execution`), even when it shadows a method on the model class.
+That keeps guard logic working with properties, plain attributes and model class methods
+without `trusted=True`.
 
 ## What `trusted=True` unlocks
 

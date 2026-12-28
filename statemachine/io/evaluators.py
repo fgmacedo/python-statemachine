@@ -114,21 +114,36 @@ def _is_data_descriptor(value: Any) -> bool:
     return hasattr(vtype, "__set__") or hasattr(vtype, "__delete__")
 
 
+def _instance_dict(obj) -> "dict[str, Any] | None":
+    try:
+        attrs: dict[str, Any] = object.__getattribute__(obj, "__dict__")
+        return attrs
+    except AttributeError:
+        return None
+
+
+def _is_own_method(name: str, model) -> bool:
+    """Whether ``name`` is a callable on ``type(model)``, not shadowed on ``model``."""
+    instance_attrs = _instance_dict(model)
+    if instance_attrs is not None and name in instance_attrs:
+        return False
+    return callable(getattr(type(model), name, None))
+
+
 def _is_async_attr(name: str, obj) -> bool:
     """Whether ``obj.<name>`` is async, without executing property getters."""
     value = _declared(name, obj)
-    try:
-        instance_attrs = object.__getattribute__(obj, "__dict__")
-    except AttributeError:
-        instance_attrs = None
+    instance_attrs = _instance_dict(obj)
     if instance_attrs is not None and name in instance_attrs:
         if value is _MISSING or not _is_data_descriptor(value):
-            return _is_async_value(instance_attrs[name])
+            return False
     if ismemberdescriptor(value):
         try:
-            return _is_async_value(value.__get__(obj, type(obj)))
+            value.__get__(obj, type(obj))
         except AttributeError:
             value = _MISSING
+        else:
+            return False
     if value is _MISSING:
         try:
             value = getattr(obj, name, _MISSING)
@@ -137,7 +152,7 @@ def _is_async_attr(name: str, obj) -> bool:
         if iscoroutine(value):
             value.close()
             return True
-        return value is not _MISSING and _is_async_value(value)
+        return False
     return _is_async_declared(value)
 
 
@@ -179,10 +194,13 @@ def cond_variable_hook(name: str) -> Callable:
     """
 
     def resolver(*args, **kwargs):
-        value = _model_attr(name, kwargs["machine"].model)
+        model = kwargs["machine"].model
+        value = _model_attr(name, model)
         if value is _MISSING:
             return _kwarg(name, kwargs)
         if callable(value):
+            if not _is_own_method(name, model):
+                raise TypeError(f"'{name}' is not a method of the model class")
             return callable_method(value)(*args, **kwargs)
         return value
 

@@ -837,3 +837,297 @@ class TestEngineInstanceWriteTargetRejected:
         sm.send("go")
         assert "failed" in _config(sm)
         assert sm.name == original_name  # machine not mutated
+
+
+def _guard_eval_doc(
+    fmt: str,
+    *,
+    kind: str,
+    guard_name: str,
+    setup_scxml: str = "",
+    setup_native: "list | None" = None,
+    datamodel_scxml: str = "",
+    datamodel_native: "list | None" = None,
+) -> str:
+    """Build a document that evaluates ``guard_name`` in ``cond``, ``unless``, or ``<if cond>``."""
+    if fmt == "scxml":
+        dm = f"<datamodel>{datamodel_scxml}</datamodel>" if datamodel_scxml else ""
+        if kind == "cond":
+            body = (
+                f"<onentry>{setup_scxml}</onentry>"
+                f'<transition event="check" cond="{_attr(guard_name)}" target="passed"/>'
+                '<transition event="error.execution" target="failed"/>'
+            )
+        else:
+            body = (
+                f'<onentry>{setup_scxml}</onentry><transition event="check" target="check_state"/>'
+            )
+        check_state = ""
+        if kind == "if":
+            check_state = (
+                '<state id="check_state">'
+                f'<onentry><if cond="{_attr(guard_name)}"><raise event="ok"/></if></onentry>'
+                '<transition event="ok" target="passed"/>'
+                '<transition event="error.execution" target="failed"/>'
+                "</state>"
+            )
+        return (
+            '<scxml xmlns="http://www.w3.org/2005/07/scxml" initial="s1">'
+            f"{dm}"
+            f'<state id="s1">{body}</state>'
+            f"{check_state}"
+            '<final id="passed"/><final id="failed"/></scxml>'
+        )
+
+    states: dict = {}
+    if kind in ("cond", "unless"):
+        s1: dict = {
+            "initial": True,
+            "transitions": [
+                {"event": "check", kind: guard_name, "target": "passed"},
+                {"event": "error.execution", "target": "failed"},
+            ],
+        }
+        if setup_native:
+            s1["enter"] = setup_native
+        states["s1"] = s1
+    else:
+        s1 = {
+            "initial": True,
+            "transitions": [{"event": "check", "target": "check_state"}],
+        }
+        if setup_native:
+            s1["enter"] = setup_native
+        states["s1"] = s1
+        states["check_state"] = {
+            "enter": [{"if": {"cond": guard_name, "then": [{"raise": "ok"}]}}],
+            "transitions": [
+                {"event": "ok", "target": "passed"},
+                {"event": "error.execution", "target": "failed"},
+            ],
+        }
+    states["passed"] = {"final": True}
+    states["failed"] = {"final": True}
+    doc: dict = {"states": states}
+    if datamodel_native:
+        doc["datamodel"] = datamodel_native
+    return json.dumps(doc) if fmt == "json" else yaml.safe_dump(doc)
+
+
+GUARD_CASES = [
+    ("yaml", "cond"),
+    ("yaml", "unless"),
+    ("yaml", "if"),
+    ("json", "cond"),
+    ("json", "unless"),
+    ("json", "if"),
+    ("scxml", "cond"),
+    ("scxml", "if"),
+]
+
+
+class TestGuardOwnMethodOnly:
+    """Bare guard names only invoke methods defined on the model class.
+
+    Callables stored on the model instance (via ``<assign>``, ``<data>``, ``<foreach>``,
+    or direct attribute assignment), stored in ``__slots__``, or returned by a
+    ``@property`` / ``__getattr__`` are rejected with ``TypeError`` (routed to
+    ``error.execution``).
+    """
+
+    @staticmethod
+    def _make_model():
+        called: list[str] = []
+
+        class Sub:
+            def trap(self, **kwargs):
+                called.append("trap")
+                return True
+
+        class Model:
+            def __init__(self):
+                self.sub = Sub()
+                self.fn = None
+
+            def allow(self):
+                called.append("allow")
+                return True
+
+            @property
+            def prop_fn(self):
+                return self.sub.trap
+
+        return Model(), called
+
+    @pytest.mark.parametrize(("fmt", "kind"), GUARD_CASES)
+    def test_assigned_callable_rejected(self, fmt, kind):
+        model, called = self._make_model()
+        doc = _guard_eval_doc(
+            fmt,
+            kind=kind,
+            guard_name="fn",
+            setup_scxml='<assign location="fn" expr="sub.trap"/>',
+            setup_native=[{"assign": {"location": "fn", "expr": "sub.trap"}}],
+        )
+        sm = load(doc, format=fmt)(model=model)
+        sm.send("check")
+        assert called == []
+        assert "failed" in _config(sm)
+
+    @pytest.mark.parametrize(("fmt", "kind"), GUARD_CASES)
+    def test_datamodel_stored_callable_rejected(self, fmt, kind):
+        model, called = self._make_model()
+        doc = _guard_eval_doc(
+            fmt,
+            kind=kind,
+            guard_name="stored",
+            datamodel_scxml='<data id="stored" expr="sub.trap"/>',
+            datamodel_native=[{"id": "stored", "expr": "sub.trap"}],
+        )
+        sm = load(doc, format=fmt)(model=model)
+        sm.send("check")
+        assert called == []
+        assert "failed" in _config(sm)
+
+    @pytest.mark.parametrize(("fmt", "kind"), GUARD_CASES)
+    def test_foreach_stored_callable_rejected(self, fmt, kind):
+        model, called = self._make_model()
+        doc = _guard_eval_doc(
+            fmt,
+            kind=kind,
+            guard_name="item_fn",
+            setup_scxml='<foreach item="item_fn" array="[sub.trap]"><log expr="1"/></foreach>',
+            setup_native=[
+                {"foreach": {"item": "item_fn", "array": "[sub.trap]", "do": [{"log": "1"}]}}
+            ],
+        )
+        sm = load(doc, format=fmt)(model=model)
+        sm.send("check")
+        assert called == []
+        assert "failed" in _config(sm)
+
+    @pytest.mark.parametrize(("fmt", "kind"), GUARD_CASES)
+    def test_shadowing_model_method_rejected(self, fmt, kind):
+        model, called = self._make_model()
+        doc = _guard_eval_doc(
+            fmt,
+            kind=kind,
+            guard_name="allow",
+            setup_scxml='<assign location="allow" expr="sub.trap"/>',
+            setup_native=[{"assign": {"location": "allow", "expr": "sub.trap"}}],
+        )
+        sm = load(doc, format=fmt)(model=model)
+        sm.send("check")
+        assert called == []
+        assert "failed" in _config(sm)
+
+    @pytest.mark.parametrize(("fmt", "kind"), GUARD_CASES)
+    def test_slotted_callable_rejected(self, fmt, kind):
+        called: list[str] = []
+
+        class SlottedModel:
+            __slots__ = ("state", "fn")
+
+            def __init__(self):
+                self.state = None
+                self.fn = lambda: called.append("slot") or True
+
+        doc = _guard_eval_doc(fmt, kind=kind, guard_name="fn")
+        sm = load(doc, format=fmt)(model=SlottedModel())
+        sm.send("check")
+        assert called == []
+        assert "failed" in _config(sm)
+
+    @pytest.mark.parametrize(("fmt", "kind"), GUARD_CASES)
+    def test_property_returning_callable_rejected(self, fmt, kind):
+        model, called = self._make_model()
+        doc = _guard_eval_doc(fmt, kind=kind, guard_name="prop_fn")
+        sm = load(doc, format=fmt)(model=model)
+        sm.send("check")
+        assert called == []
+        assert "failed" in _config(sm)
+
+    @pytest.mark.parametrize(("fmt", "kind"), GUARD_CASES)
+    def test_getattr_returning_callable_rejected(self, fmt, kind):
+        called: list[str] = []
+
+        class ProxyModel:
+            state = None
+
+            def __getattr__(self, name):
+                if name == "dyn_fn":
+                    return lambda: called.append("dyn") or True
+                raise AttributeError(name)
+
+        doc = _guard_eval_doc(fmt, kind=kind, guard_name="dyn_fn")
+        sm = load(doc, format=fmt)(model=ProxyModel())
+        sm.send("check")
+        assert called == []
+        assert "failed" in _config(sm)
+
+    @pytest.mark.parametrize("fmt", FORMATS)
+    @pytest.mark.parametrize("method_name", ["normal", "cls_method", "static_method", "partial_m"])
+    def test_legitimate_class_methods_allowed(self, fmt, method_name):
+        from functools import partialmethod
+
+        class Model:
+            def normal(self):
+                return True
+
+            @classmethod
+            def cls_method(cls):
+                return True
+
+            @staticmethod
+            def static_method():
+                return True
+
+            def _base(self, flag):
+                return flag
+
+            partial_m = partialmethod(_base, True)
+
+        doc = _guard_eval_doc(fmt, kind="cond", guard_name=method_name)
+        sm = load(doc, format=fmt)(model=Model())
+        sm.send("check")
+        assert "passed" in _config(sm)
+
+    @pytest.mark.parametrize("fmt", FORMATS)
+    async def test_legitimate_async_model_method_allowed(self, fmt):
+        class Model:
+            async def async_allow(self):
+                return True
+
+        doc = _guard_eval_doc(fmt, kind="cond", guard_name="async_allow")
+        sm = load(doc, format=fmt)(model=Model())
+        await sm.activate_initial_state()
+        await sm.send("check")
+        assert "passed" in _config(sm)
+
+
+class TestSystemVariableHardening:
+    """Defense-in-depth hardening for ``IOProcessor.get`` and ``EventDataWrapper.name``."""
+
+    @pytest.mark.parametrize("private_attr", ["_machine", "_interpreter", "__class__"])
+    def test_ioprocessor_get_rejects_private_names(self, private_attr):
+        from statemachine.io.system_variables import IOProcessor
+
+        machine = type("M", (), {"name": "demo"})()
+        proc = IOProcessor(interpreter=object(), machine=machine)
+        with pytest.raises(AttributeError, match="not allowed"):
+            proc.get(private_attr)
+
+    def test_ioprocessor_get_allows_location(self):
+        from statemachine.io.system_variables import IOProcessor
+
+        machine = type("M", (), {"name": "demo"})()
+        proc = IOProcessor(interpreter=object(), machine=machine)
+        assert proc.get("location") == "demo"
+
+    @pytest.mark.parametrize("fmt", FORMATS)
+    def test_event_name_is_plain_str(self, fmt):
+        sm = load(_visible_surface_doc(fmt), format=fmt)()
+        sm.send("go", aParam=7)
+        assert sm.model.n == "go"
+        assert type(sm.model.n) is str
+        assert not hasattr(sm.model.n, "build_trigger")
