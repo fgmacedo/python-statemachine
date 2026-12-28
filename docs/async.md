@@ -200,7 +200,8 @@ instantiated, based on the registered callbacks:
 declared on the machine, its model, or its listeners. An instance that has a `__name__` and
 whose class defines an `async def __call__` counts as one, and so does a `staticmethod` object
 over an `async def` function. Do not cache an `async def` callback with `functools.lru_cache`:
-it caches the coroutine, which can be awaited only once.
+it caches the coroutine, not its result, and a coroutine that was already awaited or closed cannot
+be awaited again.
 
 ```{note}
 All callbacks run on the same thread they are called from. Mixing

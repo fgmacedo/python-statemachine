@@ -14,7 +14,6 @@ from concurrent.futures import Future
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from dataclasses import field
-from inspect import iscoroutinefunction
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import runtime_checkable
@@ -23,6 +22,8 @@ try:
     from typing import Protocol
 except ImportError:  # pragma: no cover
     from typing_extensions import Protocol  # type: ignore[assignment]
+
+from .signature import returns_coroutine
 
 if TYPE_CHECKING:
     from .callbacks import CallbackWrapper
@@ -130,11 +131,11 @@ def _needs_wrapping(item: Any) -> bool:
 
 def _has_async_run(handler: Any) -> bool:
     """Check if a handler (or its wrapped inner) has an async ``run()`` method."""
-    if iscoroutinefunction(getattr(handler, "run", None)):
+    if returns_coroutine(getattr(handler, "run", None)):
         return True
     if isinstance(handler, _InvokeCallableWrapper):
         inner = handler._invoke_handler
-        return iscoroutinefunction(getattr(inner, "run", None))
+        return returns_coroutine(getattr(inner, "run", None))
     return False
 
 

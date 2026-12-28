@@ -326,14 +326,14 @@ class TestReuse:
     )
     def test_second_machine_inspects_nothing(self, make_class, monkeypatch):
         inspected = []
-        original = signature.iscoroutinefunction
+        original = signature.returns_coroutine
 
         def spy(func):
             inspected.append(func)
             return original(func)
 
         cls = make_class()
-        monkeypatch.setattr(signature, "iscoroutinefunction", spy)
+        monkeypatch.setattr(signature, "returns_coroutine", spy)
         cls()
         assert inspected
         inspected.clear()

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import functools
+import threading
 from functools import partial
+from functools import partialmethod
 from inspect import BoundArguments
 from inspect import Parameter
 from inspect import Signature
@@ -87,7 +89,7 @@ def _has_own_call_attrs(method) -> bool:
     )
 
 
-def _returns_coroutine(method) -> bool:
+def returns_coroutine(method) -> bool:
     """If calling `method` returns a coroutine.
 
     `inspect.iscoroutinefunction` answers it for functions, but not for an object whose type
@@ -97,15 +99,20 @@ def _returns_coroutine(method) -> bool:
         method = method.__func__ if isinstance(method, MethodType) else method.func
     if iscoroutinefunction(method):
         return True
+    # Python 3.13 renamed ``_partialmethod`` to ``__partialmethod__``.
+    for name in ("__partialmethod__", "_partialmethod"):
+        source = getattr(method, name, None)
+        if isinstance(source, partialmethod):
+            return returns_coroutine(source.func)
+    if type(method) is FunctionType:
+        return False
     call = _call_method(method)
     if call is None or isinstance(call, MethodWrapperType):
-        # `staticmethod` and `lru_cache` objects only call what they wrap. A function has code of
-        # its own, which may run the coroutine of the wrapped one and return a plain value.
-        if isinstance(method, type) or hasattr(method, "__code__"):
+        if isinstance(method, type):
             return False
         wrapped = getattr(method, "__wrapped__", None)
-        return wrapped is not None and _returns_coroutine(wrapped)
-    return _returns_coroutine(call)
+        return wrapped is not None and returns_coroutine(wrapped)
+    return returns_coroutine(call)
 
 
 def _call_method(obj):
@@ -119,6 +126,7 @@ def _call_method(obj):
 def signature_cache(user_function):
     """Caches the adapter of each function, for as long as the function is alive."""
     cache: WeakKeyDictionary[Any, dict[Any, Any]] = WeakKeyDictionary()
+    lock = threading.Lock()
 
     def cached_function(cls, method):
         key = _cache_key(method)
@@ -130,18 +138,23 @@ def signature_cache(user_function):
         # `functools.wraps` wrapper is not noticed: the wrapper keeps its own code.
         code = getattr(func.func if type(func) is partial else func, "__code__", None)
 
-        entries = cache.get(func)
-        if entries is None:
-            entries = cache.setdefault(func, {})
-        entry = entries.get(derivation)
-        if entry is not None and entry[0] is code:
-            return entry[1]
+        with lock:
+            entries = cache.get(func)
+            if entries is not None:
+                entry = entries.get(derivation)
+                if entry is not None and entry[0] is code:
+                    return entry[1]
 
         adapter = user_function(cls, method)
-        entries[derivation] = (code, adapter)
+        with lock:
+            cache.setdefault(func, {})[derivation] = (code, adapter)
         return adapter
 
-    cached_function.clear_cache = cache.clear
+    def clear_cache():
+        with lock:
+            cache.clear()
+
+    cached_function.clear_cache = clear_cache
 
     return cached_function
 
@@ -169,7 +182,7 @@ class SignatureAdapter(Signature):
             sig = Signature.from_callable(method)
 
         adapter = SignatureAdapter([Parameter(p.name, p.kind) for p in sig.parameters.values()])
-        adapter.is_coroutine = _returns_coroutine(method)
+        adapter.is_coroutine = returns_coroutine(method)
         return adapter
 
     def bind_expected(self, *args: Any, **kwargs: Any) -> BoundArguments:

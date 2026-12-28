@@ -1,15 +1,20 @@
 """Callables that return a coroutine without being an ``async def`` function themselves."""
 
+import asyncio
 import functools
 import inspect
+from pathlib import Path
 from types import MethodType
 
 import pytest
 from statemachine.engines.async_ import AsyncEngine
+from statemachine.exceptions import InvalidDefinition
 from statemachine.signature import SignatureAdapter
 
+import statemachine
 from statemachine import State
 from statemachine import StateChart
+from statemachine import StateMachine
 
 
 class AsyncCall:
@@ -62,6 +67,12 @@ def run_to_completion(func):
             return result.value
 
     return wrapper
+
+
+class WithPartialMethods:
+    over_instance = functools.partialmethod(AsyncCall())
+    over_static_function = functools.partialmethod(staticmethod(async_function))
+    over_sync_instance = functools.partialmethod(SyncCall())
 
 
 class AsyncMeta(type):
@@ -130,6 +141,10 @@ def with_own_call_attribute():
         (functools.lru_cache(functools.partial(async_function)), True),
         (functools.partial(functools.lru_cache(async_function)), True),
         (MethodType(functools.lru_cache(async_function), 1), True),
+        (WithPartialMethods().over_instance, True),
+        (WithPartialMethods().over_static_function, True),
+        (functools.partial(WithPartialMethods().over_instance), True),
+        (WithPartialMethods().over_sync_instance, False),
         (staticmethod(sync_function), False),
         (functools.lru_cache(sync_function), False),
         (run_to_completion(async_function), False),
@@ -218,3 +233,73 @@ class TestStatechart:
 
         assert isinstance(sm._engine, AsyncEngine)
         assert sm.configuration_values == {"a"}
+
+
+async def _async_result(value, ctx=None):
+    return value
+
+
+INVOKE_CALLABLES = [
+    pytest.param(lambda value: AsyncCall(value), id="instance"),
+    pytest.param(lambda value: functools.partial(AsyncCall(value)), id="partial-instance"),
+    pytest.param(
+        lambda value: staticmethod(functools.partial(_async_result, value)),
+        id="staticmethod",
+    ),
+]
+
+
+def _handler_class(run):
+    # Python 3.14 binds a partial that is a class attribute as a method.
+    if isinstance(run, functools.partial):
+        run = staticmethod(run)
+    return type("Handler", (), {"run": run})
+
+
+def _handler_instance(run):
+    handler = _handler_class(None)()
+    handler.run = run
+    return handler
+
+
+@pytest.mark.parametrize("make_callable", INVOKE_CALLABLES)
+@pytest.mark.parametrize("result", [False, True])
+@pytest.mark.parametrize("make_handler", [_handler_class, _handler_instance])
+async def test_run_of_an_invoke_handler(make_callable, result, make_handler):
+    received = []
+
+    class Job(StateChart):
+        loading = State(initial=True, invoke=make_handler(make_callable(result)))
+        ready = State(final=True)
+        done_invoke_loading = loading.to(ready, on="receive")
+
+        async def receive(self, data=None):
+            received.append(data)
+
+    sm = Job()
+    await sm.activate_initial_state()
+    for _ in range(100):
+        if sm.is_terminated:
+            break
+        await asyncio.sleep(0.01)
+
+    assert received == [result]
+
+
+@pytest.mark.parametrize("make_callable", INVOKE_CALLABLES)
+@pytest.mark.parametrize("make_handler", [_handler_class, _handler_instance])
+def test_run_of_an_invoke_handler_on_the_sync_engine(make_callable, make_handler):
+    class Job(StateMachine):
+        loading = State(initial=True, invoke=make_handler(make_callable(True)))
+        ready = State(final=True)
+        done_invoke_loading = loading.to(ready)
+
+    with pytest.raises(InvalidDefinition, match="async run"):
+        Job()
+
+
+def test_only_the_signature_module_asks_inspect_about_coroutine_functions():
+    modules = Path(statemachine.__file__).parent.rglob("*.py")
+    assert [m.name for m in modules if "iscoroutinefunction" in m.read_text("utf-8")] == [
+        "signature.py"
+    ]
