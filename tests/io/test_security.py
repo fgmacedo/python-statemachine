@@ -7,7 +7,11 @@ evaluates expressions with an AST allowlist and rejects ``script``/``<script>``;
 guard name-resolution boundary) live in their own class at the end.
 """
 
+import asyncio
+import gc
 import json
+import time
+from collections.abc import MutableMapping
 from xml.sax.saxutils import escape as xml_escape
 
 import pytest
@@ -666,9 +670,9 @@ class TestSystemVariableFacadeLeak:
             sm = cls()
             sm.send("go")
             assert "failed" in _config(sm)
-            # x never became the interpreter, so its sessions dict is the same object, intact.
+            # x never became the interpreter, so its sessions mapping is the same object, intact.
             assert interpreter.sessions is original_sessions
-            assert isinstance(interpreter.sessions, dict)
+            assert isinstance(interpreter.sessions, MutableMapping)
             # x holds the untouched datamodel default, not a live Interpreter.
             assert sm.model.x == 0
         finally:
@@ -1134,3 +1138,394 @@ class TestSystemVariableHardening:
         assert sm.model.n == "go"
         assert type(sm.model.n) is str
         assert not hasattr(sm.model.n, "build_trigger")
+
+
+async def _wait_until(sm_runner, predicate, timeout: float = 3.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        await sm_runner.sleep(0.01)
+    assert predicate()
+
+
+def _invoke_isolation_doc(fmt: str) -> str:
+    """Parent with ``<invoke id="worker" autoforward="true">`` and bidirectional messaging."""
+    if fmt == "scxml":
+        return (
+            '<scxml xmlns="http://www.w3.org/2005/07/scxml" name="Parent" initial="running">'
+            "<datamodel>"
+            '<data id="replies" expr="[]"/>'
+            '<data id="child_ready" expr="False"/>'
+            '<data id="sid" expr="\'\'"/>'
+            "</datamodel>"
+            '<state id="running">'
+            '<onentry><assign location="sid" expr="_sessionid"/></onentry>'
+            '<invoke id="worker" type="scxml" autoforward="true"><content>'
+            '<scxml xmlns="http://www.w3.org/2005/07/scxml" name="Child" initial="ready">'
+            '<state id="ready">'
+            "<onentry>"
+            '<send event="worker_ready" target="#_parent"/>'
+            '<send event="timeout" delay="5s"/>'
+            "</onentry>"
+            '<transition event="ping">'
+            '<send event="pong" target="#_parent">'
+            '<param name="tag" expr="_event.data.tag"/>'
+            "</send>"
+            "</transition>"
+            '<transition event="fwd">'
+            '<send event="fwd_ack" target="#_parent">'
+            '<param name="tag" expr="_event.data.tag"/>'
+            "</send>"
+            "</transition>"
+            "</state></scxml>"
+            "</content></invoke>"
+            '<transition event="worker_ready">'
+            '<assign location="child_ready" expr="True"/>'
+            "</transition>"
+            '<transition event="send_ping">'
+            '<send event="ping" target="#_worker">'
+            '<param name="tag" expr="_event.data.tag"/>'
+            "</send>"
+            "</transition>"
+            '<transition event="pong">'
+            '<assign location="replies" expr="replies + [_event.data.tag]"/>'
+            "</transition>"
+            '<transition event="fwd_ack">'
+            '<assign location="replies" expr="replies + [_event.data.tag]"/>'
+            "</transition>"
+            '<transition event="leave" target="left"/>'
+            "</state>"
+            '<final id="left"/>'
+            "</scxml>"
+        )
+
+    doc = {
+        "name": "Parent",
+        "datamodel": [
+            {"id": "replies", "expr": "[]"},
+            {"id": "child_ready", "expr": "False"},
+            {"id": "sid", "expr": "''"},
+        ],
+        "states": {
+            "running": {
+                "initial": True,
+                "enter": [{"assign": {"location": "sid", "expr": "_sessionid"}}],
+                "invoke": [
+                    {
+                        "id": "worker",
+                        "autoforward": True,
+                        "content": {
+                            "name": "Child",
+                            "states": {
+                                "ready": {
+                                    "initial": True,
+                                    "enter": [
+                                        {"send": {"event": "worker_ready", "target": "#_parent"}},
+                                        {"send": {"event": "timeout", "delay": "5s"}},
+                                    ],
+                                    "transitions": [
+                                        {
+                                            "event": "ping",
+                                            "on": [
+                                                {
+                                                    "send": {
+                                                        "event": "pong",
+                                                        "target": "#_parent",
+                                                        "params": [
+                                                            {
+                                                                "name": "tag",
+                                                                "expr": "_event.data.tag",
+                                                            }
+                                                        ],
+                                                    }
+                                                }
+                                            ],
+                                        },
+                                        {
+                                            "event": "fwd",
+                                            "on": [
+                                                {
+                                                    "send": {
+                                                        "event": "fwd_ack",
+                                                        "target": "#_parent",
+                                                        "params": [
+                                                            {
+                                                                "name": "tag",
+                                                                "expr": "_event.data.tag",
+                                                            }
+                                                        ],
+                                                    }
+                                                }
+                                            ],
+                                        },
+                                    ],
+                                }
+                            },
+                        },
+                    }
+                ],
+                "transitions": [
+                    {
+                        "event": "worker_ready",
+                        "on": [{"assign": {"location": "child_ready", "expr": "True"}}],
+                    },
+                    {
+                        "event": "send_ping",
+                        "on": [
+                            {
+                                "send": {
+                                    "event": "ping",
+                                    "target": "#_worker",
+                                    "params": [{"name": "tag", "expr": "_event.data.tag"}],
+                                }
+                            }
+                        ],
+                    },
+                    {
+                        "event": "pong",
+                        "on": [
+                            {
+                                "assign": {
+                                    "location": "replies",
+                                    "expr": "replies + [_event.data.tag]",
+                                }
+                            }
+                        ],
+                    },
+                    {
+                        "event": "fwd_ack",
+                        "on": [
+                            {
+                                "assign": {
+                                    "location": "replies",
+                                    "expr": "replies + [_event.data.tag]",
+                                }
+                            }
+                        ],
+                    },
+                    {"event": "leave", "target": "left"},
+                ],
+            },
+            "left": {"final": True},
+        },
+    }
+    return json.dumps(doc) if fmt == "json" else yaml.safe_dump(doc)
+
+
+def _invoke_reentry_doc(fmt: str) -> str:
+    """Machine that can exit and re-enter a state with ``<invoke id="worker">``."""
+    if fmt == "scxml":
+        return (
+            '<scxml xmlns="http://www.w3.org/2005/07/scxml" name="Reentry" initial="working">'
+            "<datamodel>"
+            '<data id="ready_count" expr="0"/>'
+            '<data id="pongs" expr="[]"/>'
+            "</datamodel>"
+            '<state id="working">'
+            '<invoke id="worker" type="scxml"><content>'
+            '<scxml xmlns="http://www.w3.org/2005/07/scxml" name="Child" initial="ready">'
+            '<state id="ready">'
+            "<onentry>"
+            '<send event="worker_ready" target="#_parent"/>'
+            '<send event="timeout" delay="5s"/>'
+            "</onentry>"
+            '<transition event="ping">'
+            '<send event="pong" target="#_parent">'
+            '<param name="tag" expr="_event.data.tag"/>'
+            "</send>"
+            "</transition>"
+            "</state></scxml>"
+            "</content></invoke>"
+            '<transition event="worker_ready">'
+            '<assign location="ready_count" expr="ready_count + 1"/>'
+            "</transition>"
+            '<transition event="send_ping">'
+            '<send event="ping" target="#_worker">'
+            '<param name="tag" expr="_event.data.tag"/>'
+            "</send>"
+            "</transition>"
+            '<transition event="pong">'
+            '<assign location="pongs" expr="pongs + [_event.data.tag]"/>'
+            "</transition>"
+            '<transition event="pause" target="paused"/>'
+            '<transition event="finish" target="done"/>'
+            "</state>"
+            '<state id="paused"><transition event="resume" target="working"/></state>'
+            '<final id="done"/>'
+            "</scxml>"
+        )
+
+    doc = {
+        "name": "Reentry",
+        "datamodel": [
+            {"id": "ready_count", "expr": "0"},
+            {"id": "pongs", "expr": "[]"},
+        ],
+        "states": {
+            "working": {
+                "initial": True,
+                "invoke": [
+                    {
+                        "id": "worker",
+                        "content": {
+                            "name": "Child",
+                            "states": {
+                                "ready": {
+                                    "initial": True,
+                                    "enter": [
+                                        {"send": {"event": "worker_ready", "target": "#_parent"}},
+                                        {"send": {"event": "timeout", "delay": "5s"}},
+                                    ],
+                                    "transitions": [
+                                        {
+                                            "event": "ping",
+                                            "on": [
+                                                {
+                                                    "send": {
+                                                        "event": "pong",
+                                                        "target": "#_parent",
+                                                        "params": [
+                                                            {
+                                                                "name": "tag",
+                                                                "expr": "_event.data.tag",
+                                                            }
+                                                        ],
+                                                    }
+                                                }
+                                            ],
+                                        }
+                                    ],
+                                }
+                            },
+                        },
+                    }
+                ],
+                "transitions": [
+                    {
+                        "event": "worker_ready",
+                        "on": [{"assign": {"location": "ready_count", "expr": "ready_count + 1"}}],
+                    },
+                    {
+                        "event": "send_ping",
+                        "on": [
+                            {
+                                "send": {
+                                    "event": "ping",
+                                    "target": "#_worker",
+                                    "params": [{"name": "tag", "expr": "_event.data.tag"}],
+                                }
+                            }
+                        ],
+                    },
+                    {
+                        "event": "pong",
+                        "on": [
+                            {"assign": {"location": "pongs", "expr": "pongs + [_event.data.tag]"}}
+                        ],
+                    },
+                    {"event": "pause", "target": "paused"},
+                    {"event": "finish", "target": "done"},
+                ],
+            },
+            "paused": {"transitions": [{"event": "resume", "target": "working"}]},
+            "done": {"final": True},
+        },
+    }
+    return json.dumps(doc) if fmt == "json" else yaml.safe_dump(doc)
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+class TestInvokerInstanceIsolation:
+    """Concurrent instances of a loaded statechart must not share invoke or session state."""
+
+    async def test_sibling_instances_isolated_routing_autoforward_cancel_and_session(
+        self, fmt, sm_runner
+    ):
+        cls = load(_invoke_isolation_doc(fmt), format=fmt)
+
+        async def exercise():
+            p1 = await sm_runner.start(cls)
+            p2 = await sm_runner.start(cls)
+            try:
+                await _wait_until(sm_runner, lambda: p1.model.child_ready and p2.model.child_ready)
+
+                # Distinct sessions and _sessionid per instance
+                assert p1.model.sid != p2.model.sid
+                assert cls._io_processor.sessions[p1] is not cls._io_processor.sessions[p2]
+
+                # Explicit #_worker targeting from p1 reaches only p1's child
+                await sm_runner.send(p1, "send_ping", tag="p1_direct")
+                await _wait_until(sm_runner, lambda: "p1_direct" in p1.model.replies)
+                assert p2.model.replies == []
+
+                await sm_runner.send(p2, "send_ping", tag="p2_direct")
+                await _wait_until(sm_runner, lambda: "p2_direct" in p2.model.replies)
+                assert p1.model.replies == ["p1_direct"]
+
+                # autoforward=True on p1 reaches only p1's child
+                await sm_runner.send(p1, "fwd", tag="p1_fwd")
+                await _wait_until(sm_runner, lambda: "p1_fwd" in p1.model.replies)
+                assert "p1_fwd" not in p2.model.replies
+
+                # Exiting the invoking state in p1 cancels only p1's child; p2 keeps working
+                await sm_runner.send(p1, "leave")
+                assert "left" in _config(p1)
+                assert "running" in _config(p2)
+
+                await sm_runner.send(p2, "send_ping", tag="p2_after_p1_left")
+                await sm_runner.send(p2, "fwd", tag="p2_fwd_after_p1_left")
+                await _wait_until(
+                    sm_runner,
+                    lambda: (
+                        "p2_after_p1_left" in p2.model.replies
+                        and "p2_fwd_after_p1_left" in p2.model.replies
+                    ),
+                )
+                assert p1.model.replies == ["p1_direct", "p1_fwd"]
+            finally:
+                if "left" not in _config(p1):
+                    await sm_runner.send(p1, "leave")
+                if "left" not in _config(p2):
+                    await sm_runner.send(p2, "leave")
+
+            await _wait_until(
+                sm_runner,
+                lambda: all(
+                    inv.terminated
+                    for sm in (p1, p2)
+                    for inv in sm._engine._invoke_manager._active.values()
+                ),
+            )
+
+        await exercise()
+        if sm_runner.is_async:
+            await asyncio.get_running_loop().shutdown_default_executor()
+        gc.collect()
+        assert len(cls._io_processor.sessions) == 0
+
+    async def test_reentering_invoking_state_uses_isolated_invoker(self, fmt, sm_runner):
+        cls = load(_invoke_reentry_doc(fmt), format=fmt)
+        sm = await sm_runner.start(cls)
+        try:
+            await _wait_until(sm_runner, lambda: sm.model.ready_count == 1)
+            first_invoker = sm._engine._invoke_manager._active["worker"]._handler
+            await sm_runner.send(sm, "send_ping", tag="first")
+            await _wait_until(sm_runner, lambda: sm.model.pongs == ["first"])
+
+            await sm_runner.send(sm, "pause")
+            assert "paused" in _config(sm)
+            await _wait_until(sm_runner, lambda: first_invoker._child is None)
+
+            await sm_runner.send(sm, "resume")
+            await _wait_until(sm_runner, lambda: sm.model.ready_count == 2)
+            second_invoker = sm._engine._invoke_manager._active["worker"]._handler
+            assert second_invoker is not first_invoker
+
+            # Re-cancelling the prior invoker does not disturb the new invocation.
+            first_invoker.on_cancel()
+            await sm_runner.send(sm, "send_ping", tag="second")
+            await _wait_until(sm_runner, lambda: sm.model.pongs == ["first", "second"])
+        finally:
+            if "done" not in _config(sm):
+                await sm_runner.send(sm, "finish")

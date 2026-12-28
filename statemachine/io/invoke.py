@@ -74,6 +74,20 @@ class Invoker:
         if definition.finalize and not definition.finalize.is_empty:
             self._finalize_block = ExecuteBlock(definition.finalize, self._evaluator)
 
+    def _spawn_handler(self) -> "Invoker":
+        """Return a fresh per-invocation Invoker sharing immutable configuration."""
+        clone = Invoker.__new__(Invoker)
+        clone._definition = self._definition
+        clone._register_child = self._register_child
+        clone._child = None
+        clone._base_dir = self._base_dir
+        clone._evaluator = self._evaluator
+        clone.invoke_id = self.invoke_id
+        clone.idlocation = self.idlocation
+        clone.autoforward = self.autoforward
+        clone._finalize_block = self._finalize_block
+        return clone
+
     def _eval(self, expr: str, machine) -> Any:
         return self._evaluator.compile_value(expr)(machine=machine)
 
@@ -118,11 +132,18 @@ class Invoker:
         # to forward events from the parent session.
         session = _InvokeSession(parent=machine, invokeid=ctx.invokeid)
         ref_setter = _ChildRefSetter(self)
-        self._child = child_cls(
+        child = child_cls(
             _invoke_params=invoke_params,
             _invoke_session=session,
             listeners=[ref_setter],
         )
+        if ctx.cancelled.is_set():
+            from ..invoke import _stop_child_machine
+
+            _stop_child_machine(child)
+            self._child = None
+        else:
+            self._child = child
 
         return None
 

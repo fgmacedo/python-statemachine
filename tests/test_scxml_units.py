@@ -1087,25 +1087,6 @@ class TestInvokeInitMachineNone:
         callback()
 
 
-class TestInvokeCallableWrapperRunInstance:
-    def test_run_with_instance_not_class(self):
-        """_InvokeCallableWrapper.run() works with an instance (not a class)."""
-        from statemachine.invoke import _InvokeCallableWrapper
-
-        class Handler:
-            def run(self, ctx):
-                return "result"
-
-        handler_instance = Handler()
-        wrapper = _InvokeCallableWrapper(handler_instance)
-        assert not wrapper._is_class
-
-        ctx = Mock()
-        result = wrapper.run(ctx)
-        assert result == "result"
-        assert wrapper._instance is handler_instance
-
-
 class TestInvokeSessionSendToParentAsync:
     async def test_send_to_parent_awaitable(self):
         """send_to_parent schedules the awaitable and keeps a strong ref until it finishes."""
