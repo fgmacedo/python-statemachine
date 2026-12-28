@@ -15,6 +15,7 @@ from .event import Event
 from .exceptions import InvalidDefinition
 from .i18n import _
 from .signature import SignatureAdapter
+from .signature import returns_coroutine
 from .spec_parser import UnsupportedExpression
 from .spec_parser import custom_and
 from .spec_parser import operator_mapping
@@ -168,18 +169,22 @@ class Listeners:
         if attr_name not in self.all_attrs:
             return
         for listener in self.items:
-            func = getattr(type(listener.obj), attr_name, None)
+            func = _class_attr(type(listener.obj), attr_name)
             if func is not None and func is spec.func:
                 yield (
                     listener.build_key(attr_name),
-                    partial(attr_method, attr_name, listener.obj),
+                    partial(
+                        attr_method,
+                        attr_name,
+                        listener.obj,
+                        is_coroutine=returns_coroutine(func.fget),
+                    ),
                 )
                 return
 
     def _search_callable(self, spec):
-        # if the attr is an unbounded method, we'll try to find the bounded method
-        # on the self
-        if not spec.is_bounded:
+        # Objects without __get__ (e.g. Guard, callable instances) are never unbound methods.
+        if not spec.is_bounded and hasattr(type(spec.func), "__get__"):
             attr_name = spec.attr_name
             for listener in self.items:
                 if listener.overrides is not None and attr_name in listener.overrides:
@@ -223,6 +228,12 @@ class Listeners:
         if listener.overrides is not None and name in listener.overrides:
             func = listener.bind_override(listener.overrides[name])
         else:
+            if is_async_property(listener.obj, name):
+                if allow_non_callable:
+                    attr_matches.append(
+                        (key, partial(attr_method, name, listener.obj, is_coroutine=True))
+                    )
+                return
             func = getattr(listener.obj, name)
         if not callable(func):
             if allow_non_callable:
@@ -291,13 +302,28 @@ def callable_method(a_callable) -> Callable:
     return signature_adapter
 
 
-def attr_method(attribute, obj) -> Callable:
+def _class_attr(cls: type, name: str) -> Any:
+    for base in cls.__mro__:
+        attrs = base.__dict__
+        if name in attrs:
+            return attrs[name]
+    return None
+
+
+def is_async_property(obj, name: str) -> bool:
+    """Whether ``name`` is a property of ``obj`` whose getter returns a coroutine."""
+    declared = _class_attr(type(obj), name)
+    return isinstance(declared, property) and returns_coroutine(declared.fget)
+
+
+def attr_method(attribute, obj, is_coroutine: bool = False) -> Callable:
     getter = attrgetter(attribute)
 
     def method(*args, **kwargs):
         return getter(obj)
 
     method.__name__ = attribute
+    method.is_coroutine = is_coroutine  # type: ignore[attr-defined]
     return method
 
 

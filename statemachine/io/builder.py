@@ -15,9 +15,9 @@ from typing import Any
 from typing import Protocol
 
 from ..blueprint import StateChartBlueprint
-from .actions import Cond
 from .actions import DoneDataCallable
 from .actions import ExecuteBlock
+from .actions import Guard
 from .actions import create_datamodel_action_callable
 from .class_factory import HistoryDefinition
 from .class_factory import StateDefinition
@@ -63,7 +63,12 @@ class DefinitionBuilder:
         self, definition: StateMachineDefinition, *, name: str, is_invoked: bool
     ) -> tuple[StateChartBlueprint, dict[str, Any]]:
         """Compile ``definition`` into ``(StateChartBlueprint, extra_class_attrs)``."""
-        states_dict = self._process_states(definition.states)
+        datamodel_names = (
+            frozenset(item.id for item in definition.datamodel.data)
+            if definition.datamodel
+            else frozenset()
+        )
+        states_dict = self._process_states(definition.states, datamodel_names)
 
         init_prefix: list[Any] = list(self._hooks.initial_enter_prefix(is_invoked))
         if definition.datamodel:
@@ -94,19 +99,28 @@ class DefinitionBuilder:
         )
         return blueprint, extra_kwargs
 
-    def _process_history(self, history: dict[str, HistoryState]) -> dict[str, HistoryDefinition]:
+    def _process_history(
+        self, history: dict[str, HistoryState], datamodel_names: frozenset[str]
+    ) -> dict[str, HistoryDefinition]:
         states_dict: dict[str, HistoryDefinition] = {}
         for state_id, state in history.items():
             state_dict = HistoryDefinition(type=state.type)
             if state.transitions:
-                state_dict["transitions"] = self._process_transitions(state.transitions)
+                state_dict["transitions"] = self._process_transitions(
+                    state.transitions, datamodel_names
+                )
             states_dict[state_id] = state_dict
         return states_dict
 
-    def _process_states(self, states: dict[str, State]) -> dict[str, StateDefinition]:
-        return {state_id: self._process_state(state) for state_id, state in states.items()}
+    def _process_states(
+        self, states: dict[str, State], datamodel_names: frozenset[str]
+    ) -> dict[str, StateDefinition]:
+        return {
+            state_id: self._process_state(state, datamodel_names)
+            for state_id, state in states.items()
+        }
 
-    def _process_state(self, state: State) -> StateDefinition:  # noqa: C901
+    def _process_state(self, state: State, datamodel_names: frozenset[str]) -> StateDefinition:  # noqa: C901
         state_dict = StateDefinition()
         if state.initial:
             state_dict["initial"] = True
@@ -136,20 +150,24 @@ class DefinitionBuilder:
             state_dict["exit"] = exit_callables
 
         if state.transitions:
-            state_dict["transitions"] = self._process_transitions(state.transitions)
+            state_dict["transitions"] = self._process_transitions(
+                state.transitions, datamodel_names
+            )
 
         if state.invocations:
             state_dict["invoke"] = [self._hooks.make_invoker(inv) for inv in state.invocations]
 
         if state.states:
-            state_dict["states"] = self._process_states(state.states)
+            state_dict["states"] = self._process_states(state.states, datamodel_names)
 
         if state.history:
-            state_dict["history"] = self._process_history(state.history)
+            state_dict["history"] = self._process_history(state.history, datamodel_names)
 
         return state_dict
 
-    def _process_transitions(self, transitions: list[Transition]) -> TransitionsList:
+    def _process_transitions(
+        self, transitions: list[Transition], datamodel_names: frozenset[str]
+    ) -> TransitionsList:
         result: TransitionsList = []
         for transition in transitions:
             transition_dict: TransitionDict = {
@@ -159,9 +177,9 @@ class DefinitionBuilder:
                 "initial": transition.initial,
             }
             if transition.cond:
-                transition_dict["cond"] = self._compile_guard(transition.cond)
+                transition_dict["cond"] = self._compile_guard(transition.cond, datamodel_names)
             if transition.unless:
-                transition_dict["unless"] = self._compile_guard(transition.unless)
+                transition_dict["unless"] = self._compile_guard(transition.unless, datamodel_names)
 
             for slot, content, refs in (
                 ("on", transition.on, transition.on_refs),
@@ -183,8 +201,8 @@ class DefinitionBuilder:
         callables.extend(refs)
         return callables
 
-    def _compile_guard(self, expr) -> Any:
-        """Compile a guard expression (or list of them) into Cond callables."""
+    def _compile_guard(self, expr, datamodel_names: frozenset[str]) -> Any:
+        """Compile a guard expression (or list of them) into Guard callables."""
         if isinstance(expr, (list, tuple)):
-            return [Cond.create(e, self._evaluator) for e in expr]
-        return Cond.create(expr, self._evaluator)
+            return [Guard(e, self._evaluator, datamodel_names) for e in expr]
+        return Guard(expr, self._evaluator, datamodel_names)

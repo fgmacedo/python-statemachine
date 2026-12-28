@@ -29,7 +29,6 @@ from ..event import _expand_event_id
 from ..exceptions import InvalidDefinition
 from ..factory import StateMachineMetaclass
 from ..i18n import _
-from ..invoke import normalize_invoke_callbacks
 from ..state import validate_donedata_final
 from ..statemachine import StateChart
 from ..utils import ensure_iterable
@@ -251,7 +250,7 @@ def _extract_state_callbacks(
     if (val := raw_def.get("exit")) is not None:
         callbacks.extend(_callback_bindings(val, CallbackGroup.EXIT))
     if (val := raw_def.get("invoke")) is not None:
-        callbacks.extend(_callback_bindings(normalize_invoke_callbacks(val), CallbackGroup.INVOKE))
+        callbacks.extend(_callback_bindings(val, CallbackGroup.INVOKE))
     donedata = raw_def.get("donedata")
     if donedata is not None:
         validate_donedata_final(is_final)

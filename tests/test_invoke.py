@@ -1177,44 +1177,54 @@ class TestAsyncIInvokeClass:
         assert sm.result == "class_async_result"
 
 
-class TestAsyncIInvokeOnSyncEngine:
-    """IInvoke with async run() on the sync engine should raise InvalidDefinition."""
+class TestAsyncIInvokeEngineSelection:
+    """IInvoke with async run() automatically selects the async engine."""
 
-    def test_async_iinvoke_instance_on_sync_engine_raises(self):
-        """An IInvoke instance with async run() should fail clearly on the sync engine."""
-        import pytest
-        from statemachine.exceptions import InvalidDefinition
+    async def test_async_iinvoke_instance_selects_async_engine(self):
+        from statemachine.engines.async_ import AsyncEngine
 
         class AsyncHandler:
             async def run(self, ctx):
-                return "unreachable"
-
-        handler = AsyncHandler()
+                return "auto_async_instance"
 
         class SM(StateChart):
-            loading = State(initial=True, invoke=handler)
+            loading = State(initial=True, invoke=AsyncHandler())
             ready = State(final=True)
             done_invoke_loading = loading.to(ready)
 
-        with pytest.raises(InvalidDefinition):
-            SM()
+            def on_enter_ready(self, data=None, **kwargs):
+                self.result = data
 
-    def test_async_iinvoke_class_on_sync_engine_raises(self):
-        """An IInvoke class with async run() should fail clearly on the sync engine."""
-        import pytest
-        from statemachine.exceptions import InvalidDefinition
+        sm = SM()
+        assert isinstance(sm._engine, AsyncEngine)
+        await sm.activate_initial_state()
+        await asyncio.sleep(0.05)
+        await sm._processing_loop()
+        assert "ready" in sm.configuration_values
+        assert sm.result == "auto_async_instance"
+
+    async def test_async_iinvoke_class_selects_async_engine(self):
+        from statemachine.engines.async_ import AsyncEngine
 
         class AsyncHandler:
             async def run(self, ctx):
-                return "unreachable"
+                return "auto_async_class"
 
         class SM(StateChart):
             loading = State(initial=True, invoke=AsyncHandler)
             ready = State(final=True)
             done_invoke_loading = loading.to(ready)
 
-        with pytest.raises(InvalidDefinition):
-            SM()
+            def on_enter_ready(self, data=None, **kwargs):
+                self.result = data
+
+        sm = SM()
+        assert isinstance(sm._engine, AsyncEngine)
+        await sm.activate_initial_state()
+        await asyncio.sleep(0.05)
+        await sm._processing_loop()
+        assert "ready" in sm.configuration_values
+        assert sm.result == "auto_async_class"
 
 
 class TestDoneInvokeEventFactory:

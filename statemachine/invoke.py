@@ -65,8 +65,13 @@ class _InvokeCallableWrapper:
     def __init__(self, handler: Any):
         self._invoke_handler = handler
         self._is_class = isinstance(handler, type)
+        self._is_async = _is_async_invoke_handler(handler)
         self._instance: Any = None
         self.__name__ = getattr(handler, "__name__", type(handler).__name__)
+
+    def is_async_for(self, model: Any, checked: set[str]) -> bool:
+        """Whether the wrapped invoke handler requires the async engine."""
+        return self._is_async
 
     def __call__(self, **kwargs):
         return self._invoke_handler
@@ -91,6 +96,19 @@ class _InvokeCallableWrapper:
             target.on_cancel()
 
 
+def _is_async_invoke_handler(handler: Any) -> bool:
+    from .statemachine import StateChart
+
+    if isinstance(handler, type) and issubclass(handler, StateChart):
+        return False
+    return returns_coroutine(getattr(handler, "run", None))
+
+
+def normalize_invoke_callback(item: Any) -> Any:
+    """Wrap a single IInvoke instance/class or StateChart subclass for the callback system."""
+    return _InvokeCallableWrapper(item) if _needs_wrapping(item) else item
+
+
 def normalize_invoke_callbacks(invoke: Any) -> Any:
     """Wrap IInvoke instances and StateChart classes so the callback system can handle them.
 
@@ -101,14 +119,7 @@ def normalize_invoke_callbacks(invoke: Any) -> Any:
 
     from .utils import ensure_iterable
 
-    items = ensure_iterable(invoke)
-    result = []
-    for item in items:
-        if _needs_wrapping(item):
-            result.append(_InvokeCallableWrapper(item))
-        else:
-            result.append(item)
-    return result
+    return [normalize_invoke_callback(item) for item in ensure_iterable(invoke)]
 
 
 def _needs_wrapping(item: Any) -> bool:
@@ -363,12 +374,11 @@ class InvokeManager:
         # system wraps everything in a signature_adapter closure.
         handler = self._resolve_handler(callback.meta.func)
 
-        if handler is not None and _has_async_run(handler):
+        if handler is not None and _has_async_run(handler):  # pragma: no cover
             from .exceptions import InvalidDefinition
 
             raise InvalidDefinition(
-                "Cannot use IInvoke with async run() on the sync engine. "
-                "Add an async callback or listener to enable the async engine."
+                "Cannot run an IInvoke handler with async run() on the sync engine."
             )
 
         ctx = self._make_context(state, event_kwargs, handler=handler)
