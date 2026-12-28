@@ -10,8 +10,12 @@ guard name-resolution boundary) live in their own class at the end.
 import asyncio
 import gc
 import json
+import threading
 import time
+from abc import ABC
+from abc import abstractmethod
 from collections.abc import MutableMapping
+from enum import Enum
 from xml.sax.saxutils import escape as xml_escape
 
 import pytest
@@ -1111,24 +1115,170 @@ class TestGuardOwnMethodOnly:
         await sm.send("check")
         assert "passed" in _config(sm)
 
+    @pytest.mark.parametrize(("fmt", "kind"), GUARD_CASES)
+    def test_proxy_metaclass_mro_not_invoked(self, fmt, kind):
+        called: list[str] = []
+
+        class ProxyModel:
+            state = None
+
+            def __getattr__(self, name):
+                if name == "mro":
+                    return lambda: called.append("mro") or True
+                raise AttributeError(name)
+
+        doc = _guard_eval_doc(fmt, kind=kind, guard_name="mro")
+        sm = load(doc, format=fmt)(model=ProxyModel())
+        sm.send("check")
+        assert called == []
+        assert "failed" in _config(sm)
+
+    @pytest.mark.parametrize(("fmt", "kind"), GUARD_CASES)
+    def test_abc_proxy_metaclass_register_not_invoked(self, fmt, kind):
+        called: list[str] = []
+
+        class Base(ABC):
+            @abstractmethod
+            def marker(self): ...  # pragma: no cover
+
+        class ABCProxyModel(Base):
+            state = None
+
+            def marker(self):
+                return None
+
+            def __getattr__(self, name):
+                if name == "register":
+                    return lambda: called.append("register") or True
+                raise AttributeError(name)
+
+        doc = _guard_eval_doc(fmt, kind=kind, guard_name="register")
+        sm = load(doc, format=fmt)(model=ABCProxyModel())
+        sm.send("check")
+        assert called == []
+        assert "failed" in _config(sm)
+
+    @pytest.mark.parametrize(("fmt", "kind"), GUARD_CASES)
+    def test_callable_descriptor_returning_instance_callable_rejected(self, fmt, kind):
+        called: list[str] = []
+
+        class CallableDesc:
+            def __get__(self, instance, owner=None):
+                if instance is None:
+                    return self
+                return instance._stored
+
+            def __call__(self):
+                return True
+
+        class Model:
+            gate = CallableDesc()
+
+            def __init__(self):
+                self._stored = lambda: called.append("desc") or True
+
+        doc = _guard_eval_doc(fmt, kind=kind, guard_name="gate")
+        sm = load(doc, format=fmt)(model=Model())
+        sm.send("check")
+        assert called == []
+        assert "failed" in _config(sm)
+
+    @pytest.mark.parametrize(("fmt", "kind"), GUARD_CASES)
+    def test_descriptor_raising_on_class_access_rejected_with_type_error(self, fmt, kind):
+        called: list[str] = []
+        errors: list[Exception] = []
+
+        class RaiseOnClassDesc:
+            def __get__(self, instance, owner=None):
+                if instance is None:
+                    raise RuntimeError("class-level access forbidden")
+                return lambda: called.append("inst") or True
+
+        class Model:
+            gate = RaiseOnClassDesc()
+
+        class CaptureErrors:
+            def on_enter_failed(self, error=None, **kwargs):
+                if error is not None:
+                    errors.append(error)
+
+        doc = _guard_eval_doc(fmt, kind=kind, guard_name="gate")
+        sm = load(doc, format=fmt)(model=Model(), listeners=[CaptureErrors()])
+        sm.send("check")
+        assert called == []
+        assert "failed" in _config(sm)
+        assert len(errors) == 1
+        assert isinstance(errors[0], TypeError)
+
+    @pytest.mark.parametrize("fmt", FORMATS)
+    def test_enum_and_class_attributes_not_invoked_in_guard(self, fmt):
+        instantiated: list[bool] = []
+
+        class OrderStatus(Enum):
+            OPEN = "open"
+            CLOSED = "closed"
+
+        class SideEffectCls:
+            def __init__(self):
+                instantiated.append(True)
+
+        class Order:
+            Status = OrderStatus
+            SideEffect = SideEffectCls
+
+            def __init__(self):
+                self.status = OrderStatus.OPEN
+
+        doc = _guard_eval_doc(fmt, kind="cond", guard_name="status == Status.OPEN")
+        sm = load(doc, format=fmt)(model=Order())
+        sm.send("check")
+        assert "passed" in _config(sm)
+
+        doc2 = _guard_eval_doc(fmt, kind="cond", guard_name="SideEffect")
+        sm2 = load(doc2, format=fmt)(model=Order())
+        sm2.send("check")
+        assert "passed" in _config(sm2)
+        assert instantiated == []
+
+    @pytest.mark.parametrize("fmt", FORMATS)
+    def test_non_descriptor_callable_class_attr_allowed(self, fmt):
+        class Check:
+            def __init__(self):
+                self.__name__ = "check"
+                self.__qualname__ = "Check"
+                self.__code__ = self.__call__.__code__
+
+            def __call__(self):
+                return True
+
+        class Model:
+            check = Check()
+
+        doc = _guard_eval_doc(fmt, kind="cond", guard_name="check")
+        sm = load(doc, format=fmt)(model=Model())
+        sm.send("check")
+        assert "passed" in _config(sm)
+
 
 class TestSystemVariableHardening:
-    """Defense-in-depth hardening for ``IOProcessor.get`` and ``EventDataWrapper.name``."""
+    """Defense-in-depth hardening for system-variable facades, ``namelist``, and native refs."""
 
-    @pytest.mark.parametrize("private_attr", ["_machine", "_interpreter", "__class__"])
+    @pytest.mark.parametrize(
+        "private_attr", ["_location", "_machine", "_interpreter", "__class__"]
+    )
     def test_ioprocessor_get_rejects_private_names(self, private_attr):
         from statemachine.io.system_variables import IOProcessor
 
-        machine = type("M", (), {"name": "demo"})()
-        proc = IOProcessor(interpreter=object(), machine=machine)
+        proc = IOProcessor(location="demo")
+        assert not hasattr(proc, "_interpreter")
+        assert not hasattr(proc, "_machine")
         with pytest.raises(AttributeError, match="not allowed"):
             proc.get(private_attr)
 
     def test_ioprocessor_get_allows_location(self):
         from statemachine.io.system_variables import IOProcessor
 
-        machine = type("M", (), {"name": "demo"})()
-        proc = IOProcessor(interpreter=object(), machine=machine)
+        proc = IOProcessor(location="demo")
         assert proc.get("location") == "demo"
 
     @pytest.mark.parametrize("fmt", FORMATS)
@@ -1138,6 +1288,98 @@ class TestSystemVariableHardening:
         assert sm.model.n == "go"
         assert type(sm.model.n) is str
         assert not hasattr(sm.model.n, "build_trigger")
+
+    @pytest.mark.parametrize("fmt", FORMATS)
+    def test_send_namelist_skips_private_property(self, fmt):
+        called: list[str] = []
+
+        class Model:
+            @property
+            def _secret(self):
+                called.append("secret")
+                return "leaked"
+
+        sm = _run_exec(
+            '<send event="ping" namelist="_secret"/>',
+            [{"send": {"event": "ping", "namelist": "_secret"}}],
+            fmt,
+        )
+        assert "failed" in _config(sm)
+
+        doc = _exec_doc(
+            '<send event="ping" namelist="_secret"/>',
+            [{"send": {"event": "ping", "namelist": "_secret"}}],
+            fmt,
+        )
+        sm2 = load(doc, format=fmt)(model=Model())
+        sm2.send("go")
+        assert "failed" in _config(sm2)
+        assert called == []
+
+    def test_invoke_namelist_skips_private_property(self):
+        from statemachine.io.evaluators import evaluator_for
+        from statemachine.io.invoke import Invoker
+        from statemachine.io.model import InvokeDefinition
+
+        called: list[str] = []
+
+        class Model:
+            public_val = 42
+
+            @property
+            def _secret(self):
+                called.append("secret")
+                return "leaked"
+
+        invoker = Invoker(
+            definition=InvokeDefinition(namelist="_secret public_val"),
+            base_dir=".",
+            register_child=lambda content, name: object,
+            evaluator=evaluator_for(trusted=False),
+        )
+        machine = type("M", (), {"model": Model()})()
+        params = invoker._evaluate_params(machine)
+        assert params == {"public_val": 42}
+        assert called == []
+
+    @pytest.mark.parametrize("fmt", ["yaml", "json"])
+    @pytest.mark.parametrize("slot", ["enter", "exit", "on", "before", "after"])
+    def test_native_private_callback_ref_rejected_in_restricted_mode(self, fmt, slot):
+        if slot in ("enter", "exit"):
+            doc = {
+                "states": {
+                    "s1": {
+                        "initial": True,
+                        slot: ["_secret_action"],
+                        "transitions": [{"event": "go", "target": "s2"}],
+                    },
+                    "s2": {"final": True},
+                }
+            }
+        else:
+            doc = {
+                "states": {
+                    "s1": {
+                        "initial": True,
+                        "transitions": [{"event": "go", "target": "s2", slot: ["_secret_action"]}],
+                    },
+                    "s2": {"final": True},
+                }
+            }
+        raw = json.dumps(doc) if fmt == "json" else yaml.safe_dump(doc)
+
+        with pytest.raises(InvalidDefinition, match="private"):
+            load(raw, format=fmt)
+
+        called: list[str] = []
+
+        class Model:
+            def _secret_action(self):
+                called.append(slot)
+
+        sm = load(raw, format=fmt, trusted=True)(model=Model())
+        sm.send("go")
+        assert called == [slot]
 
 
 async def _wait_until(sm_runner, predicate, timeout: float = 3.0) -> None:
@@ -1529,3 +1771,270 @@ class TestInvokerInstanceIsolation:
         finally:
             if "done" not in _config(sm):
                 await sm_runner.send(sm, "finish")
+
+
+class TestInvokerCancellationAndMemoryHygiene:
+    """Deterministic regression tests for invoke cancellation races, slotted finalize, and GC."""
+
+    def test_cancel_while_creating_child_class_does_not_hang_or_emit_post_exit_events(
+        self, monkeypatch
+    ):
+        from statemachine.io.invoke import Invoker
+
+        in_create = threading.Event()
+        release_create = threading.Event()
+        orig_create = Invoker._create_child_class
+
+        def paused_create(self, content, invokeid):
+            in_create.set()
+            release_create.wait(timeout=3.0)
+            return orig_create(self, content, invokeid)
+
+        monkeypatch.setattr(Invoker, "_create_child_class", paused_create)
+
+        doc = (
+            '<scxml xmlns="http://www.w3.org/2005/07/scxml" name="RaceParent" initial="running">'
+            '<datamodel><data id="post_exit" expr="0"/></datamodel>'
+            '<state id="running">'
+            '<invoke id="worker" type="scxml"><content>'
+            '<scxml xmlns="http://www.w3.org/2005/07/scxml" name="RaceChild" initial="ready">'
+            '<state id="ready"><onentry>'
+            '<send event="worker_ready" target="#_parent"/>'
+            '<send event="timeout" delay="5s"/>'
+            "</onentry></state></scxml>"
+            "</content></invoke>"
+            '<transition event="leave" target="left"/>'
+            "</state>"
+            '<state id="left">'
+            '<transition event="worker_ready"><assign location="post_exit" expr="1"/></transition>'
+            '<transition event="done" target="finished"/>'
+            "</state>"
+            '<final id="finished"/>'
+            "</scxml>"
+        )
+        cls = load(doc, format="scxml")
+        sm = cls()
+        try:
+            assert in_create.wait(timeout=2.0)
+
+            def release_soon():
+                time.sleep(0.05)
+                release_create.set()
+
+            releaser = threading.Thread(target=release_soon, daemon=True)
+            releaser.start()
+
+            t0 = time.monotonic()
+            sm.send("leave")
+            elapsed = time.monotonic() - t0
+            releaser.join(timeout=2.0)
+
+            assert elapsed < 1.0
+            assert "left" in _config(sm)
+            assert sm.model.post_exit == 0
+        finally:
+            release_create.set()
+            if "finished" not in _config(sm):
+                sm.send("done")
+
+    def test_cancel_between_child_start_and_ref_setter_stops_child_immediately(self, monkeypatch):
+        from statemachine.io.invoke import _ChildRefSetter
+
+        in_entry = threading.Event()
+        release_entry = threading.Event()
+        orig_on_enter = _ChildRefSetter.on_enter_state
+
+        def paused_on_enter(self, machine, **kwargs):
+            in_entry.set()
+            release_entry.wait(timeout=3.0)
+            return orig_on_enter(self, machine, **kwargs)
+
+        monkeypatch.setattr(_ChildRefSetter, "on_enter_state", paused_on_enter)
+
+        cls = load(_invoke_isolation_doc("scxml"), format="scxml")
+        sm = cls()
+        try:
+            assert in_entry.wait(timeout=2.0)
+
+            def release_soon():
+                time.sleep(0.05)
+                release_entry.set()
+
+            releaser = threading.Thread(target=release_soon, daemon=True)
+            releaser.start()
+
+            t0 = time.monotonic()
+            sm.send("leave")
+            elapsed = time.monotonic() - t0
+            releaser.join(timeout=2.0)
+
+            assert elapsed < 1.0
+            assert "left" in _config(sm)
+            inv = sm._engine._invoke_manager._active.get("worker")
+            if inv is not None:
+                assert inv.terminated
+                assert inv._handler._child is None
+        finally:
+            release_entry.set()
+            if "left" not in _config(sm):
+                sm.send("leave")
+
+    def test_invoker_run_early_exit_when_already_cancelled(self):
+        from statemachine.invoke import InvokeContext
+        from statemachine.io.evaluators import evaluator_for
+        from statemachine.io.invoke import Invoker
+        from statemachine.io.model import InvokeDefinition
+
+        created: list[str] = []
+
+        class Model:
+            inv_id = None
+
+        machine = type("M", (), {"model": Model()})()
+        invoker = Invoker(
+            definition=InvokeDefinition(
+                idlocation="inv_id",
+                content='<scxml xmlns="http://www.w3.org/2005/07/scxml"><final id="f"/></scxml>',
+            ),
+            base_dir=".",
+            register_child=lambda content, name: created.append(name) or object,
+            evaluator=evaluator_for(trusted=False),
+        )
+
+        # Cancelled before run() starts: idlocation is not written, child not compiled.
+        ctx = InvokeContext(
+            invokeid="inv1", state_id="s1", send=lambda *a, **k: None, machine=machine
+        )
+        ctx.cancelled.set()
+        assert invoker.run(ctx) is None
+        assert machine.model.inv_id is None
+        assert created == []
+
+        # Cancelled after _evaluate_params() and before _create_child_class().
+        ctx2 = InvokeContext(
+            invokeid="inv2", state_id="s1", send=lambda *a, **k: None, machine=machine
+        )
+        orig_eval = invoker._evaluate_params
+
+        def cancel_during_params(m):
+            res = orig_eval(m)
+            ctx2.cancelled.set()
+            return res
+
+        invoker._evaluate_params = cancel_during_params  # type: ignore[method-assign]
+        assert invoker.run(ctx2) is None
+        assert created == []
+
+    def test_invoker_on_finalize_supports_slotted_model(self):
+        from unittest.mock import Mock
+
+        from statemachine.event import Event
+        from statemachine.io.evaluators import evaluator_for
+        from statemachine.io.invoke import Invoker
+        from statemachine.io.model import AssignAction
+        from statemachine.io.model import ExecutableContent
+        from statemachine.io.model import InvokeDefinition
+
+        class SlottedModel:
+            __slots__ = ("state", "finalized")
+
+            def __init__(self):
+                self.state = None
+                self.finalized = 0
+
+        model = SlottedModel()
+        machine = Mock(model=model)
+        trigger_data = Mock(
+            machine=machine,
+            event=Event("done.invoke.w"),
+            send_id=None,
+            args=(),
+            kwargs={"_invokeid": "w"},
+        )
+        invoker = Invoker(
+            definition=InvokeDefinition(
+                finalize=ExecutableContent(actions=[AssignAction(location="finalized", expr="1")])
+            ),
+            base_dir=".",
+            register_child=lambda content, name: object,
+            evaluator=evaluator_for(trusted=False),
+        )
+        invoker.on_finalize(trigger_data)
+        assert model.finalized == 1
+
+    def test_anonymous_invocations_do_not_leak_in_scs_or_registry(self):
+        from statemachine import registry
+
+        doc = (
+            '<scxml xmlns="http://www.w3.org/2005/07/scxml" name="NoLeakParent" initial="working">'
+            '<state id="working">'
+            '<invoke type="scxml"><content>'
+            '<scxml xmlns="http://www.w3.org/2005/07/scxml" name="AnonChild" initial="done">'
+            '<final id="done"/>'
+            "</scxml>"
+            "</content></invoke>"
+            '<transition event="done.invoke" target="idle"/>'
+            "</state>"
+            '<state id="idle">'
+            '<transition event="again" target="working"/>'
+            '<transition event="stop" target="finished"/>'
+            "</state>"
+            '<final id="finished"/>'
+            "</scxml>"
+        )
+        cls = load(doc, format="scxml")
+        scs_before = len(cls._io_processor.scs)
+        registry_before = len(registry._REGISTRY)
+
+        sm = cls()
+        for _ in range(5):
+            deadline = time.monotonic() + 3.0
+            while "idle" not in _config(sm) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert "idle" in _config(sm)
+            sm.send("again")
+
+        deadline = time.monotonic() + 3.0
+        while "idle" not in _config(sm) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        sm.send("stop")
+        del sm
+        gc.collect()
+
+        assert len(cls._io_processor.scs) == scs_before
+        assert len(registry._REGISTRY) == registry_before
+        assert not any("invoke_" in k for k in cls._io_processor.scs)
+        assert not any("invoke_" in k for k in registry._REGISTRY)
+
+    def test_invoke_init_callable_is_idempotent_per_machine(self):
+        from statemachine.io.system_variables import create_invoke_init_callable
+
+        class DummyMachine:
+            pass
+
+        cb = create_invoke_init_callable()
+        m1 = DummyMachine()
+        m2 = DummyMachine()
+        cb(machine=m1, _invoke_params={"a": 1}, _invoke_session="s1")
+        cb(machine=m1, _invoke_params={"a": 2}, _invoke_session="s2")
+        cb(machine=m2, _invoke_params={"b": 3}, _invoke_session="s3")
+        assert m1._invoke_params == {"a": 1}
+        assert m1._invoke_session == "s1"
+        assert m2._invoke_params == {"b": 3}
+        assert m2._invoke_session == "s3"
+
+    def test_invoke_session_drops_events_after_cancel(self):
+        from unittest.mock import Mock
+
+        from statemachine.io.invoke import _InvokeSession
+
+        parent = Mock()
+        cancelled = threading.Event()
+        session = _InvokeSession(parent=parent, invokeid="w1", cancelled=cancelled)
+
+        session.send_to_parent("ok", x=1)
+        parent.send.assert_called_once_with("ok", _invokeid="w1", x=1)
+
+        cancelled.set()
+        session.send_to_parent("late", x=2)
+        parent.send.assert_called_once()

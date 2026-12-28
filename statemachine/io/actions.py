@@ -8,6 +8,7 @@ is format-neutral: it is shared by the SCXML, JSON and YAML readers.
 
 import logging
 import re
+import threading
 import types
 from collections.abc import Callable
 from itertools import chain
@@ -21,6 +22,7 @@ from ..event import Event
 from ..event import raise_delayed_internal
 from ..statemachine import StateChart
 from .evaluators import Evaluator
+from .evaluators import _is_public_name
 from .evaluators import protected_attrs
 from .model import Action
 from .model import AssignAction
@@ -363,7 +365,7 @@ def _resolve_event_and_params(action: SendAction, evaluator: Evaluator, **kwargs
     event = action.event or evaluator.compile_value(action.eventexpr)(**kwargs)  # type: ignore[arg-type]
     names = []
     for name in (action.namelist or "").strip().split():
-        if not hasattr(machine.model, name):
+        if not _is_public_name(name) or not hasattr(machine.model, name):
             raise NameError(f"Namelist variable '{name}' not found on model")
         names.append(Param(name=name, expr=name))
     params_values = {}
@@ -561,12 +563,14 @@ def create_datamodel_action_callable(action: DataModel, evaluator: Evaluator) ->
         return None
 
     initialized: WeakSet[Any] = WeakSet()
+    lock = threading.Lock()
 
     def datamodel(*args, **kwargs):
         machine = kwargs["machine"]
-        if machine in initialized:
-            return
-        initialized.add(machine)
+        with lock:
+            if machine in initialized:
+                return
+            initialized.add(machine)
 
         for act in data_elements:
             act(**kwargs)

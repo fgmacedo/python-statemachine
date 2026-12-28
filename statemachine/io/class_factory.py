@@ -154,7 +154,11 @@ def _parse_states(
 
 
 def create_machine_class_from_definition(
-    name: str, states: Mapping[str, "StateKwargs | StateDefinition"], **definition
+    name: str,
+    states: Mapping[str, "StateKwargs | StateDefinition"],
+    *,
+    register: bool = True,
+    **definition,
 ) -> "type[StateChart]":  # noqa: C901
     """Create a StateChart class dynamically from a dictionary definition.
 
@@ -233,4 +237,4 @@ def create_machine_class_from_definition(
     }
 
     attrs_mapper = {**definition, **top_level_states, **events}
-    return StateMachineMetaclass(name, (StateChart,), attrs_mapper)  # type: ignore[return-value]
+    return StateMachineMetaclass(name, (StateChart,), attrs_mapper, register=register)  # type: ignore[return-value]

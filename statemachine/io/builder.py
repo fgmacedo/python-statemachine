@@ -114,7 +114,7 @@ class DefinitionBuilder:
             for content in state.onentry
             if not content.is_empty
         ]
-        enter_callables.extend(state.enter_refs)
+        enter_callables.extend(self._validate_refs(state.enter_refs))
         if enter_callables:
             state_dict["enter"] = enter_callables
         if state.final and state.donedata:
@@ -126,7 +126,7 @@ class DefinitionBuilder:
             for content in state.onexit
             if not content.is_empty
         ]
-        exit_callables.extend(state.exit_refs)
+        exit_callables.extend(self._validate_refs(state.exit_refs))
         if exit_callables:
             state_dict["exit"] = exit_callables
 
@@ -185,8 +185,13 @@ class DefinitionBuilder:
         callables: list = []
         if content and not content.is_empty:
             callables.append(ExecuteBlock(content, self._evaluator))
-        callables.extend(refs)
+        callables.extend(self._validate_refs(refs))
         return callables
+
+    def _validate_refs(self, refs: list) -> list:
+        for ref in refs:
+            self._evaluator.ensure_callback_ref_allowed(ref)
+        return refs
 
     def _compile_guard(self, expr) -> Any:
         """Compile a guard expression (or list of them) into Cond callables."""

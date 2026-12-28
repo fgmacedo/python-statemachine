@@ -30,7 +30,9 @@ See the :mod:`statemachine.io.scxml` package docstring and the GHSA-v4jc-pm6r-3v
 import ast
 import html
 import re
+import types
 from collections.abc import Callable
+from functools import partialmethod
 from inspect import isawaitable
 from typing import Any
 from typing import Protocol
@@ -70,6 +72,13 @@ def normalize_cond(cond: str) -> str:
     return _COND_PATTERN.sub(lambda match: _COND_REPLACEMENTS[match.group(0)], cond)
 
 
+_MISSING = object()
+
+
+def _is_public_name(name: str) -> bool:
+    return name not in protected_attrs and not name.startswith("_")
+
+
 def _resolvable_model_attr(name: str, model) -> bool:
     """The secure boundary for resolving a bare name off the model.
 
@@ -80,7 +89,7 @@ def _resolvable_model_attr(name: str, model) -> bool:
     consulted before this. This keeps a semi-trusted document from reading the model's
     internals (``_secret``) or walking the object graph (``__class__``).
     """
-    return name not in protected_attrs and not name.startswith("_") and hasattr(model, name)
+    return _is_public_name(name) and hasattr(model, name)
 
 
 def variable_hook(name: str) -> Callable:
@@ -107,6 +116,13 @@ def variable_hook(name: str) -> Callable:
     return resolver
 
 
+def _declared(name: str, obj) -> Any:
+    for cls in type(obj).__mro__:
+        if name in vars(cls):
+            return vars(cls)[name]
+    return _MISSING
+
+
 def _instance_dict(obj) -> "dict[str, Any] | None":
     try:
         attrs: dict[str, Any] = object.__getattribute__(obj, "__dict__")
@@ -115,12 +131,34 @@ def _instance_dict(obj) -> "dict[str, Any] | None":
         return None
 
 
+_METHOD_TYPES = (
+    types.FunctionType,
+    types.MethodType,
+    types.BuiltinFunctionType,
+    types.BuiltinMethodType,
+    types.MethodDescriptorType,
+    types.ClassMethodDescriptorType,
+    types.WrapperDescriptorType,
+)
+
+
 def _is_own_method(name: str, model) -> bool:
-    """Whether ``name`` is a callable on ``type(model)``, not shadowed on ``model``."""
+    """Whether ``name`` is a callable declared on ``type(model)``, not shadowed on ``model``."""
     instance_attrs = _instance_dict(model)
     if instance_attrs is not None and name in instance_attrs:
         return False
-    return callable(getattr(type(model), name, None))
+    declared = _declared(name, model)
+    if declared is _MISSING:
+        return False
+    while isinstance(declared, (classmethod, staticmethod, partialmethod)):
+        declared = declared.func if isinstance(declared, partialmethod) else declared.__func__
+    if isinstance(declared, _METHOD_TYPES):
+        return True
+    return (
+        callable(declared)
+        and not isinstance(declared, type)
+        and not hasattr(type(declared), "__get__")
+    )
 
 
 def cond_variable_hook(name: str) -> Callable:
@@ -138,7 +176,7 @@ def cond_variable_hook(name: str) -> Callable:
         model = kwargs["machine"].model
         if _resolvable_model_attr(name, model):
             value = getattr(model, name)
-            if callable(value):
+            if callable(value) and not isinstance(value, type):
                 if not _is_own_method(name, model):
                     raise TypeError(f"'{name}' is not a method of the model class")
                 return callable_method(value)(*args, **kwargs)
@@ -203,6 +241,12 @@ class Evaluator(Protocol):
         """
         ...
 
+    def ensure_callback_ref_allowed(  # pragma: no cover - structural Protocol
+        self, ref: str
+    ) -> None:
+        """Guard named callback references (``enter``/``exit``/``on``/``before``/``after``)."""
+        ...
+
 
 class RestrictedEvaluator:
     """Secure default: AST-allowlist evaluation, no ``eval``/``exec``.
@@ -250,6 +294,14 @@ class RestrictedEvaluator:
             f"{descriptor} loads a local file and is disabled by default. Pass "
             "trusted=True to enable it, and only for trusted sources."
         )
+
+    def ensure_callback_ref_allowed(self, ref: str) -> None:
+        if ref.startswith("_"):
+            raise InvalidDefinition(
+                f"Callback reference {ref!r} is private and is not allowed by the "
+                "restricted datamodel. Pass trusted=True to allow it, and only for "
+                "trusted sources."
+            )
 
     @staticmethod
     def _compile(expr: str, hook: Callable) -> Callable:
@@ -307,6 +359,9 @@ class PythonEvaluator:
             return content
 
     def ensure_external_src_allowed(self, descriptor: str) -> None:
+        return None
+
+    def ensure_callback_ref_allowed(self, ref: str) -> None:
         return None
 
 

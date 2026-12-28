@@ -47,14 +47,27 @@ class StateMachineMetaclass(type):
     """If ``True`` and final states exist, non-final states without a path to any final
     state raise ``InvalidDefinition``."""
 
+    def __new__(
+        mcs,
+        name: str,
+        bases: tuple[type, ...],
+        attrs: dict[str, Any],
+        *,
+        register: bool = True,
+    ):
+        return super().__new__(mcs, name, bases, attrs)
+
     def __init__(
         cls,
         name: str,
-        bases: tuple[type],
+        bases: tuple[type, ...],
         attrs: dict[str, Any],
+        *,
+        register: bool = True,
     ) -> None:
         super().__init__(name, bases, attrs)
-        registry.register(cls)
+        if register:
+            registry.register(cls)
         cls.name = cls.__name__
         cls.id = cls.name.lower()
         # TODO: Experiment with the IDEA of a root state
@@ -365,7 +378,7 @@ class StateMachineMetaclass(type):
             "send",
         } | {s.id for s in cls.states}
 
-    def _collect_class_listeners(cls, attrs: dict[str, Any], bases: tuple[type]):
+    def _collect_class_listeners(cls, attrs: dict[str, Any], bases: tuple[type, ...]):
         """Collect class-level listener declarations from attrs and MRO.
 
         Listeners declared on parent classes are prepended (MRO order),

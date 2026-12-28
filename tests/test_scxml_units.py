@@ -414,6 +414,7 @@ class TestSCXMLInvoker:
         )
         invoker = _make_invoker(definition=defn)
         ctx = Mock()
+        ctx.cancelled.is_set.return_value = False
         model = Mock(spec=[])
         ctx.machine = Mock(model=model)
 
@@ -431,6 +432,7 @@ class TestSCXMLInvoker:
         defn = InvokeDefinition(content="<scxml/>", idlocation=bad_idlocation)
         invoker = _make_invoker(definition=defn)
         ctx = Mock()
+        ctx.cancelled.is_set.return_value = False
         model = Mock(spec=[])
         ctx.machine = Mock(model=model)
         ctx.invokeid = "inv1"
@@ -443,6 +445,7 @@ class TestSCXMLInvoker:
         defn = InvokeDefinition()  # no content, src, or srcexpr
         invoker = _make_invoker(definition=defn)
         ctx = Mock()
+        ctx.cancelled.is_set.return_value = False
         model = Mock(spec=[])
         ctx.machine = Mock(model=model)
 
