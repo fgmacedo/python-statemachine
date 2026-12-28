@@ -98,9 +98,10 @@ class EventDataWrapper:
 
     @property
     def name(self):
-        if self._event_data is not None:
-            return self._event_data.event
-        return str(self._trigger_data.event) if self._trigger_data.event else None
+        event = (
+            self._event_data.event if self._event_data is not None else self._trigger_data.event
+        )
+        return str(event) if event else None
 
     @property
     def data(self):
@@ -139,6 +140,8 @@ class IOProcessor:
         return self._machine.name
 
     def get(self, name: str):
+        if name.startswith("_"):
+            raise AttributeError(f"Attribute access to '{name}' is not allowed")
         return getattr(self, name)
 
 

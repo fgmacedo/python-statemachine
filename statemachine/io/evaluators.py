@@ -107,6 +107,22 @@ def variable_hook(name: str) -> Callable:
     return resolver
 
 
+def _instance_dict(obj) -> "dict[str, Any] | None":
+    try:
+        attrs: dict[str, Any] = object.__getattribute__(obj, "__dict__")
+        return attrs
+    except AttributeError:
+        return None
+
+
+def _is_own_method(name: str, model) -> bool:
+    """Whether ``name`` is a callable on ``type(model)``, not shadowed on ``model``."""
+    instance_attrs = _instance_dict(model)
+    if instance_attrs is not None and name in instance_attrs:
+        return False
+    return callable(getattr(type(model), name, None))
+
+
 def cond_variable_hook(name: str) -> Callable:
     """Resolve a name inside a guard, following the Python guard dialect.
 
@@ -123,6 +139,8 @@ def cond_variable_hook(name: str) -> Callable:
         if _resolvable_model_attr(name, model):
             value = getattr(model, name)
             if callable(value):
+                if not _is_own_method(name, model):
+                    raise TypeError(f"'{name}' is not a method of the model class")
                 return callable_method(value)(*args, **kwargs)
             return value
         raise NameError(f"name '{name}' is not defined")
