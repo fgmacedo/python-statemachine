@@ -11,6 +11,21 @@ Django integration, diagram generation, and a flexible callback/listener system.
 - **Tests:** `tests/`
 - **Documentation:** `docs/` (Sphinx + MyST Markdown, hosted on ReadTheDocs)
 
+### Local reference specs (OMG PSSM)
+
+The OMG PSSM 1.0 specification and test suite XMI are never committed or cached in CI (see
+license note in `tests/uml/pssm/README.md`). If you have downloaded them locally from OMG into
+the git-ignored `specs/pssm/` directory:
+
+- `specs/pssm/PSSM_TestSuite.xmi` — executable XMI suite for `tests/uml/pssm/convert.py` and
+  `tests/uml/pssm/test_pssm_drift.py`.
+- `specs/pssm/PSSM-1.0.pdf` / `specs/pssm/PSSM-1.0.txt` — OMG PSSM 1.0 specification
+  (prefer `.txt` for searching).
+
+In a linked git worktree, check `<main-checkout>/specs/pssm/` (resolve `<main-checkout>` via
+`git rev-parse --git-common-dir`, whose parent is the main checkout). Download instructions,
+expected sha256, and regeneration steps are in `tests/uml/pssm/README.md`.
+
 ## Architecture
 
 - `statemachine.py` — Core `StateMachine` and `StateChart` classes
