@@ -1,6 +1,7 @@
 """Unit tests for SCXML parser, actions, and schema modules."""
 
 import logging
+import threading
 import xml.etree.ElementTree as ET
 from unittest.mock import Mock
 
@@ -413,7 +414,7 @@ class TestSCXMLInvoker:
             content="<scxml/>",
         )
         invoker = _make_invoker(definition=defn)
-        ctx = Mock()
+        ctx = Mock(cancelled=threading.Event())
         model = Mock(spec=[])
         ctx.machine = Mock(model=model)
 
@@ -430,7 +431,7 @@ class TestSCXMLInvoker:
         """
         defn = InvokeDefinition(content="<scxml/>", idlocation=bad_idlocation)
         invoker = _make_invoker(definition=defn)
-        ctx = Mock()
+        ctx = Mock(cancelled=threading.Event())
         model = Mock(spec=[])
         ctx.machine = Mock(model=model)
         ctx.invokeid = "inv1"
@@ -442,7 +443,7 @@ class TestSCXMLInvoker:
         """run() raises ValueError when no src/content/srcexpr is provided."""
         defn = InvokeDefinition()  # no content, src, or srcexpr
         invoker = _make_invoker(definition=defn)
-        ctx = Mock()
+        ctx = Mock(cancelled=threading.Event())
         model = Mock(spec=[])
         ctx.machine = Mock(model=model)
 

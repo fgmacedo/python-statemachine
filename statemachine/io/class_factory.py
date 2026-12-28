@@ -435,7 +435,7 @@ def blueprint_from_definition(
 
 
 def build_class_from_blueprint(
-    blueprint: StateChartBlueprint, **extra_attrs: Any
+    blueprint: StateChartBlueprint, *, register: bool = True, **extra_attrs: Any
 ) -> "type[StateChart]":
     """Compile a :class:`StateChartBlueprint` into a concrete :class:`StateChart` subclass."""
     attrs: dict[str, Any] = {
@@ -448,7 +448,10 @@ def build_class_from_blueprint(
     }
     if blueprint.start_configuration_values:
         attrs["start_configuration_values"] = list(blueprint.start_configuration_values)
-    return cast("type[StateChart]", StateMachineMetaclass(blueprint.name, (StateChart,), attrs))
+    return cast(
+        "type[StateChart]",
+        StateMachineMetaclass(blueprint.name, (StateChart,), attrs, register=register),
+    )
 
 
 def create_machine_class_from_definition(

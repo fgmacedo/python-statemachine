@@ -10,8 +10,11 @@ guard name-resolution boundary) live in their own class at the end.
 import asyncio
 import gc
 import json
+import threading
 import time
+from abc import ABC
 from collections.abc import MutableMapping
+from enum import Enum
 from xml.sax.saxutils import escape as xml_escape
 
 import pytest
@@ -1108,24 +1111,162 @@ class TestGuardOwnMethodOnly:
         await sm.send("check")
         assert "passed" in _config(sm)
 
+    @pytest.mark.parametrize("fmt", FORMATS)
+    def test_metaclass_mro_not_bypassed_via_getattr(self, fmt):
+        called: list[str] = []
+
+        class Proxy:
+            state = None
+
+            def __getattr__(self, name):
+                if name == "mro":
+                    return lambda: called.append("mro") or True
+                raise AttributeError(name)
+
+        doc = _guard_eval_doc(fmt, kind="cond", guard_name="mro")
+        sm = load(doc, format=fmt)(model=Proxy())
+        sm.send("check")
+        assert called == []
+        assert "failed" in _config(sm)
+
+    @pytest.mark.parametrize("fmt", FORMATS)
+    def test_async_metaclass_mro_not_bypassed_via_getattr(self, fmt):
+        from statemachine.engines.sync import SyncEngine
+
+        called: list[str] = []
+
+        class AsyncProxy:
+            state = None
+
+            def __getattr__(self, name):
+                if name == "mro":
+
+                    async def fake_mro():
+                        called.append("mro")
+                        return False
+
+                    return fake_mro
+                raise AttributeError(name)
+
+        doc = _guard_eval_doc(fmt, kind="cond", guard_name="mro")
+        sm = load(doc, format=fmt)(model=AsyncProxy())
+        assert type(sm._engine) is SyncEngine
+        sm.send("check")
+        assert called == []
+        assert "failed" in _config(sm)
+
+    @pytest.mark.parametrize("fmt", FORMATS)
+    def test_abc_metaclass_register_not_bypassed_via_getattr(self, fmt):
+        called: list[str] = []
+
+        class ABCProxy(ABC):  # noqa: B024
+            state = None
+
+            def __getattr__(self, name):
+                if name == "register":
+                    return lambda: called.append("register") or True
+                raise AttributeError(name)
+
+        doc = _guard_eval_doc(fmt, kind="cond", guard_name="register")
+        sm = load(doc, format=fmt)(model=ABCProxy())
+        sm.send("check")
+        assert called == []
+        assert "failed" in _config(sm)
+
+    @pytest.mark.parametrize("fmt", FORMATS)
+    def test_callable_descriptor_returning_instance_callable_rejected(self, fmt):
+        called: list[str] = []
+
+        class CallableDesc:
+            def __get__(self, instance, owner=None):
+                if instance is None:
+                    return self
+                return instance._stored
+
+            def __call__(self):
+                return True
+
+        class Model:
+            hook = CallableDesc()
+
+            def __init__(self):
+                self._stored = lambda: called.append("desc") or True
+
+        doc = _guard_eval_doc(fmt, kind="cond", guard_name="hook")
+        sm = load(doc, format=fmt)(model=Model())
+        sm.send("check")
+        assert called == []
+        assert "failed" in _config(sm)
+
+    @pytest.mark.parametrize("fmt", FORMATS)
+    def test_descriptor_raising_on_class_access_rejected_cleanly(self, fmt):
+        called: list[str] = []
+
+        class RaiseOnClassDesc:
+            def __get__(self, instance, owner=None):
+                if instance is None:
+                    raise RuntimeError("class access forbidden")
+                return lambda: called.append("inst") or True
+
+        class Model:
+            hook = RaiseOnClassDesc()
+
+        doc = _guard_eval_doc(fmt, kind="cond", guard_name="hook")
+        sm = load(doc, format=fmt)(model=Model())
+        sm.send("check")
+        assert called == []
+        assert "failed" in _config(sm)
+
+    @pytest.mark.parametrize("fmt", FORMATS)
+    def test_enum_and_class_attributes_in_guard_not_instantiated(self, fmt):
+        instantiated: list[str] = []
+
+        class OrderStatus(Enum):
+            OPEN = "open"
+            CLOSED = "closed"
+
+        class SideEffectCls:
+            def __init__(self):
+                instantiated.append("created")
+
+        class Order:
+            Status = OrderStatus
+            SideEffect = SideEffectCls
+
+            def __init__(self, status):
+                self.status = status
+
+        doc = _guard_eval_doc(fmt, kind="cond", guard_name="status == Status.OPEN")
+        sm = load(doc, format=fmt)(model=Order(OrderStatus.OPEN))
+        sm.send("check")
+        assert "passed" in _config(sm)
+
+        doc_cls = _guard_eval_doc(fmt, kind="cond", guard_name="SideEffect != None")
+        sm_cls = load(doc_cls, format=fmt)(model=Order(OrderStatus.OPEN))
+        sm_cls.send("check")
+        assert "passed" in _config(sm_cls)
+        assert instantiated == []
+
 
 class TestSystemVariableHardening:
     """Defense-in-depth hardening for ``IOProcessor.get`` and ``EventDataWrapper.name``."""
 
-    @pytest.mark.parametrize("private_attr", ["_machine", "_interpreter", "__class__"])
+    @pytest.mark.parametrize(
+        "private_attr", ["_location", "_machine", "_interpreter", "__class__"]
+    )
     def test_ioprocessor_get_rejects_private_names(self, private_attr):
         from statemachine.io.system_variables import IOProcessor
 
-        machine = type("M", (), {"name": "demo"})()
-        proc = IOProcessor(interpreter=object(), machine=machine)
+        proc = IOProcessor("demo")
+        assert not hasattr(proc, "_machine")
+        assert not hasattr(proc, "_interpreter")
         with pytest.raises(AttributeError, match="not allowed"):
             proc.get(private_attr)
 
     def test_ioprocessor_get_allows_location(self):
         from statemachine.io.system_variables import IOProcessor
 
-        machine = type("M", (), {"name": "demo"})()
-        proc = IOProcessor(interpreter=object(), machine=machine)
+        proc = IOProcessor("demo")
         assert proc.get("location") == "demo"
 
     @pytest.mark.parametrize("fmt", FORMATS)
@@ -1135,6 +1276,96 @@ class TestSystemVariableHardening:
         assert sm.model.n == "go"
         assert type(sm.model.n) is str
         assert not hasattr(sm.model.n, "build_trigger")
+
+
+@pytest.mark.parametrize("fmt", ["yaml", "json"])
+class TestNativePrivateCallbackRefs:
+    """Private ``_``-prefixed native callback refs are rejected in restricted mode."""
+
+    @pytest.mark.parametrize("slot", ["enter", "exit", "on", "before", "after"])
+    def test_private_ref_rejected_in_restricted_mode(self, fmt, slot):
+        state_a: dict = {"initial": True, "transitions": [{"event": "go", "target": "b"}]}
+        if slot in ("enter", "exit"):
+            state_a[slot] = "_secret_action"
+        else:
+            state_a["transitions"][0][slot] = "_secret_action"
+        doc = {"states": {"a": state_a, "b": {"final": True}}}
+        raw = json.dumps(doc) if fmt == "json" else yaml.safe_dump(doc)
+        with pytest.raises(InvalidDefinition, match="Private callback reference"):
+            load(raw, format=fmt)
+
+    def test_private_ref_allowed_in_trusted_mode(self, fmt):
+        called: list[str] = []
+
+        class Model:
+            def _secret_action(self):
+                called.append("ran")
+
+        doc = {
+            "states": {
+                "a": {
+                    "initial": True,
+                    "enter": "_secret_action",
+                    "transitions": [{"event": "go", "target": "b"}],
+                },
+                "b": {"final": True},
+            }
+        }
+        raw = json.dumps(doc) if fmt == "json" else yaml.safe_dump(doc)
+        sm = load(raw, format=fmt, trusted=True)(model=Model())
+        sm.send("go")
+        assert called == ["ran"]
+
+
+class TestNamelistPrivatePropertyGuard:
+    """``namelist`` must not read private ``_``-prefixed attributes or invoke their getters."""
+
+    def test_send_namelist_does_not_invoke_private_property(self):
+        reads: list[str] = []
+
+        class Model:
+            @property
+            def _secret_prop(self):
+                reads.append("read")
+                return "TOPSECRET"
+
+        doc = (
+            '<scxml xmlns="http://www.w3.org/2005/07/scxml" initial="s1">'
+            '<state id="s1">'
+            '<onentry><send event="ping" namelist="_secret_prop"/></onentry>'
+            '<transition event="error.execution" target="failed"/>'
+            "</state>"
+            '<final id="failed"/>'
+            "</scxml>"
+        )
+        sm = load(doc, format="scxml")(model=Model())
+        assert "failed" in _config(sm)
+        assert reads == []
+
+    def test_invoke_namelist_does_not_invoke_private_property(self):
+        from statemachine.io.evaluators import evaluator_for
+        from statemachine.io.invoke import Invoker
+        from statemachine.io.model import InvokeDefinition
+
+        reads: list[str] = []
+
+        class Model:
+            public_val = 7
+
+            @property
+            def _secret_prop(self):
+                reads.append("read")
+                return "TOPSECRET"
+
+        invoker = Invoker(
+            definition=InvokeDefinition(namelist="_secret_prop public_val"),
+            base_dir="",
+            register_child=lambda c, n: type(n, (), {}),
+            evaluator=evaluator_for(False),
+        )
+        machine = type("M", (), {"model": Model()})()
+        assert invoker._evaluate_params(machine) == {"public_val": 7}
+        assert reads == []
 
 
 async def _wait_until(sm_runner, predicate, timeout: float = 3.0) -> None:
@@ -1526,3 +1757,179 @@ class TestInvokerInstanceIsolation:
         finally:
             if "done" not in _config(sm):
                 await sm_runner.send(sm, "finish")
+
+
+class TestInvokerHardeningAndLifecycle:
+    """Cancellation race safety, no child-class leak, and slotted-model finalize."""
+
+    def test_cancel_during_child_creation_does_not_hang_or_leak_events(self, monkeypatch):
+        from statemachine.io.invoke import Invoker
+
+        entered_create = threading.Event()
+        release_create = threading.Event()
+        original_create = Invoker._create_child_class
+
+        def paused_create(self, content, invokeid):
+            entered_create.set()
+            release_create.wait(timeout=3.0)
+            return original_create(self, content, invokeid)
+
+        monkeypatch.setattr(Invoker, "_create_child_class", paused_create)
+
+        doc = (
+            '<scxml xmlns="http://www.w3.org/2005/07/scxml" name="RaceParent" initial="running">'
+            '<datamodel><data id="child_pinged" expr="0"/></datamodel>'
+            '<state id="running">'
+            '<invoke id="worker" type="scxml"><content>'
+            '<scxml xmlns="http://www.w3.org/2005/07/scxml" initial="ready">'
+            '<state id="ready">'
+            "<onentry>"
+            '<send event="worker_ready" target="#_parent"/>'
+            '<send event="timeout" delay="5s"/>'
+            "</onentry>"
+            "</state></scxml>"
+            "</content></invoke>"
+            '<transition event="leave" target="left"/>'
+            "</state>"
+            '<state id="left">'
+            '<transition event="worker_ready">'
+            '<assign location="child_pinged" expr="child_pinged + 1"/>'
+            "</transition>"
+            "</state>"
+            "</scxml>"
+        )
+        sm = load(doc, format="scxml")()
+        assert entered_create.wait(timeout=2.0)
+
+        def release_shortly():
+            time.sleep(0.05)
+            release_create.set()
+
+        releaser = threading.Thread(target=release_shortly, daemon=True)
+        releaser.start()
+        t0 = time.monotonic()
+        sm.send("leave")
+        elapsed = time.monotonic() - t0
+        releaser.join(timeout=2.0)
+
+        assert elapsed < 1.0
+        assert "left" in _config(sm)
+        assert sm.model.child_pinged == 0
+        for inv in sm._engine._invoke_manager._active.values():
+            assert inv.terminated
+            assert inv._handler._child is None
+
+    def test_cancel_checkpoints_and_ref_setter_when_already_cancelled(self):
+        from unittest.mock import Mock
+
+        from statemachine.invoke import InvokeContext
+        from statemachine.io.evaluators import evaluator_for
+        from statemachine.io.invoke import Invoker
+        from statemachine.io.invoke import _ChildRefSetter
+        from statemachine.io.invoke import _InvokeSession
+        from statemachine.io.model import InvokeDefinition
+
+        register = Mock()
+        defn = InvokeDefinition(content="<scxml/>", idlocation="loc")
+        invoker = Invoker(defn, "", register, evaluator_for(False))
+
+        # 1. Cancelled before run() starts: does not touch idlocation or register_child
+        cancelled_ev = threading.Event()
+        cancelled_ev.set()
+        model = type("M", (), {})()
+        ctx = InvokeContext("id1", "s1", Mock(), Mock(model=model), cancelled=cancelled_ev)
+        assert invoker.run(ctx) is None
+        assert not hasattr(model, "loc")
+        register.assert_not_called()
+
+        # 2. Cancelled during _evaluate_params: stops before _create_child_class
+        ev2 = threading.Event()
+        ctx2 = InvokeContext("id2", "s1", Mock(), Mock(model=model), cancelled=ev2)
+        invoker2 = invoker._spawn_handler()
+        invoker2._evaluate_params = lambda _m: ev2.set() or {}
+        assert invoker2.run(ctx2) is None
+        register.assert_not_called()
+
+        # 3. _ChildRefSetter immediately stops child if cancelled before on_enter_state
+        invoker3 = invoker._spawn_handler()
+        invoker3.on_cancel()
+        ref_setter = _ChildRefSetter(invoker3, ctx2)
+        child_mock = Mock()
+        ref_setter.on_enter_state(machine=child_mock)
+        child_mock._engine.stop.assert_called_once()
+        assert invoker3._child is None
+
+        # 4. _InvokeSession drops send_to_parent once cancelled
+        parent_mock = Mock()
+        session = _InvokeSession(parent_mock, invokeid="id1", cancelled=cancelled_ev)
+        session.send_to_parent("late_event")
+        parent_mock.send.assert_not_called()
+
+    def test_anonymous_invocations_do_not_leak_scs_or_global_registry(self):
+        from statemachine import registry
+
+        doc = (
+            '<scxml xmlns="http://www.w3.org/2005/07/scxml" name="NoLeakParent" initial="working">'
+            '<datamodel><data id="ready" expr="0"/></datamodel>'
+            '<state id="working">'
+            '<invoke type="scxml"><content>'
+            '<scxml xmlns="http://www.w3.org/2005/07/scxml" initial="r">'
+            '<state id="r"><onentry><send event="ok" target="#_parent"/></onentry></state>'
+            "</scxml>"
+            "</content></invoke>"
+            '<transition event="ok"><assign location="ready" expr="ready + 1"/></transition>'
+            '<transition event="cycle" target="working"/>'
+            '<transition event="finish" target="done"/>'
+            "</state>"
+            '<final id="done"/>'
+            "</scxml>"
+        )
+        cls = load(doc, format="scxml")
+        scs_before = len(cls._io_processor.scs)
+        reg_before = len(registry._REGISTRY)
+
+        sm = cls()
+        for expected in range(1, 6):
+            deadline = time.monotonic() + 2.0
+            while sm.model.ready < expected and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert sm.model.ready == expected
+            if expected < 5:
+                sm.send("cycle")
+        sm.send("finish")
+        del sm
+        gc.collect()
+
+        assert len(cls._io_processor.scs) == scs_before == 1
+        assert len(registry._REGISTRY) == reg_before
+
+    def test_on_finalize_works_on_slotted_model(self):
+        from unittest.mock import Mock
+
+        from statemachine.io.evaluators import evaluator_for
+        from statemachine.io.invoke import Invoker
+        from statemachine.io.model import AssignAction
+        from statemachine.io.model import ExecutableContent
+        from statemachine.io.model import InvokeDefinition
+
+        class SlottedModel:
+            __slots__ = ("state", "x")
+
+            def __init__(self):
+                self.state = None
+                self.x = 0
+
+        defn = InvokeDefinition(
+            finalize=ExecutableContent(actions=[AssignAction(location="x", expr="42")])
+        )
+        invoker = Invoker(defn, "", lambda c, n: type(n, (), {}), evaluator_for(False))
+        model = SlottedModel()
+        trigger_data = Mock(
+            machine=Mock(model=model),
+            kwargs={},
+            args=(),
+            send_id=None,
+            event=Mock(internal=False, __str__=lambda s: "done.invoke.w"),
+        )
+        invoker.on_finalize(trigger_data)
+        assert model.x == 42

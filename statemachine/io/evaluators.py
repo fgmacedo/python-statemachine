@@ -31,6 +31,7 @@ import ast
 import builtins
 import html
 import re
+import types
 from collections.abc import Callable
 from collections.abc import Collection
 from functools import partialmethod
@@ -122,12 +123,34 @@ def _instance_dict(obj) -> "dict[str, Any] | None":
         return None
 
 
+_METHOD_TYPES = (
+    types.FunctionType,
+    types.MethodType,
+    types.BuiltinFunctionType,
+    types.BuiltinMethodType,
+    types.MethodDescriptorType,
+    types.ClassMethodDescriptorType,
+    types.WrapperDescriptorType,
+)
+
+
 def _is_own_method(name: str, model) -> bool:
-    """Whether ``name`` is a callable on ``type(model)``, not shadowed on ``model``."""
+    """Whether ``name`` is a callable declared on ``type(model)``, not shadowed on ``model``."""
     instance_attrs = _instance_dict(model)
     if instance_attrs is not None and name in instance_attrs:
         return False
-    return callable(getattr(type(model), name, None))
+    declared = _declared(name, model)
+    if declared is _MISSING:
+        return False
+    while isinstance(declared, (classmethod, staticmethod, partialmethod)):
+        declared = declared.func if isinstance(declared, partialmethod) else declared.__func__
+    if isinstance(declared, _METHOD_TYPES):
+        return True
+    return (
+        callable(declared)
+        and not isinstance(declared, type)
+        and not hasattr(type(declared), "__get__")
+    )
 
 
 def _is_async_attr(name: str, obj) -> bool:
@@ -198,7 +221,7 @@ def cond_variable_hook(name: str) -> Callable:
         value = _model_attr(name, model)
         if value is _MISSING:
             return _kwarg(name, kwargs)
-        if callable(value):
+        if callable(value) and not isinstance(value, type):
             if not _is_own_method(name, model):
                 raise TypeError(f"'{name}' is not a method of the model class")
             return callable_method(value)(*args, **kwargs)
@@ -290,6 +313,12 @@ class Evaluator(Protocol):
         """
         ...
 
+    def ensure_callback_ref_allowed(  # pragma: no cover - structural Protocol
+        self, ref: str
+    ) -> None:
+        """Guard named callback references in declarative documents."""
+        ...
+
 
 class RestrictedEvaluator:
     """Secure default: AST-allowlist evaluation, no ``eval``/``exec``.
@@ -356,6 +385,13 @@ class RestrictedEvaluator:
             "trusted=True to enable it, and only for trusted sources."
         )
 
+    def ensure_callback_ref_allowed(self, ref: str) -> None:
+        if ref.startswith("_"):
+            raise InvalidDefinition(
+                f"Private callback reference {ref!r} is not allowed by the restricted "
+                "datamodel. Pass trusted=True to enable it, and only for trusted sources."
+            )
+
     @staticmethod
     def _compile(expr: str, hook: Callable, await_parts: bool = False) -> Callable:
         try:
@@ -415,6 +451,9 @@ class PythonEvaluator:
             return content
 
     def ensure_external_src_allowed(self, descriptor: str) -> None:
+        return None
+
+    def ensure_callback_ref_allowed(self, ref: str) -> None:
         return None
 
 

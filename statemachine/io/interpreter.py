@@ -13,6 +13,7 @@ reader; YAML/JSON get the very same runtime behavior.
 """
 
 import os
+import threading
 from typing import Any
 from weakref import WeakKeyDictionary
 
@@ -44,6 +45,7 @@ class Interpreter:
         self._builder = DefinitionBuilder(evaluator=evaluator, hooks=self)
         self.scs: "dict[str, type[StateChart]]" = {}
         self.sessions: WeakKeyDictionary[Any, SessionData] = WeakKeyDictionary()
+        self._sessions_lock = threading.Lock()
 
     def process_definition(
         self, definition: StateMachineDefinition, location: str, is_invoked: bool = False
@@ -51,7 +53,7 @@ class Interpreter:
         blueprint, extra_kwargs = self._builder.build_blueprint(
             definition, name=location, is_invoked=is_invoked
         )
-        return self._add(location, blueprint, extra_kwargs)
+        return self._add(location, blueprint, extra_kwargs, register=not is_invoked)
 
     def start(self, **kwargs):
         self.root_cls = next(iter(self.scs.values()))
@@ -100,14 +102,15 @@ class Interpreter:
         return build_system_variables(machine, session_data, event, kwargs["event_data"])
 
     def _get_session(self, machine) -> SessionData:
-        session = self.sessions.get(machine)
-        if session is None:
-            session = SessionData(
-                processor=IOProcessor(self, machine=machine),
-                session_id=f"{machine.name}:{id(machine)}",
-            )
-            self.sessions[machine] = session
-        return session
+        with self._sessions_lock:
+            session = self.sessions.get(machine)
+            if session is None:
+                session = SessionData(
+                    processor=IOProcessor(machine.name),
+                    session_id=f"{machine.name}:{id(machine)}",
+                )
+                self.sessions[machine] = session
+            return session
 
     def _register_child(self, content, child_name: str) -> "type[StateChart]":
         """Compile and register a child statechart.
@@ -122,10 +125,18 @@ class Interpreter:
             definition = self.reader.read(content)
         return self.process_definition(definition, location=child_name, is_invoked=True)
 
-    def _add(self, location: str, blueprint, extra_kwargs: dict[str, Any]) -> "type[StateChart]":
+    def _add(
+        self,
+        location: str,
+        blueprint,
+        extra_kwargs: dict[str, Any],
+        *,
+        register: bool = True,
+    ) -> "type[StateChart]":
         try:
-            sc_class = build_class_from_blueprint(blueprint, **extra_kwargs)
-            self.scs[location] = sc_class
+            sc_class = build_class_from_blueprint(blueprint, register=register, **extra_kwargs)
+            if register:
+                self.scs[location] = sc_class
             return sc_class
         except Exception as e:  # pragma: no cover
             raise InvalidDefinition(

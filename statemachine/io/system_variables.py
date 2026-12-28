@@ -12,7 +12,7 @@ injects them on every event via :func:`build_system_variables`:
 - ``_ioprocessors``: the session's :class:`IOProcessor`.
 """
 
-import weakref
+import threading
 from dataclasses import dataclass
 from typing import Any
 from weakref import WeakSet
@@ -126,14 +126,8 @@ class IOProcessor:
     and ``location`` is the machine name.
     """
 
-    def __init__(self, interpreter, machine):
-        # Stored under private (``_``-prefixed) names so a restricted expression cannot
-        # reach the interpreter/machine via ``_ioprocessors.interpreter`` /
-        # ``_ioprocessors.machine`` and mutate the process-shared engine
-        # (GHSA-v3qq-3xvg-m77g). Only the SCXML-visible ``location`` stays public.
-        self._interpreter = interpreter
-        self._machine = weakref.ref(machine)
-        self._location = machine.name
+    def __init__(self, location: str):
+        self._location = location
 
     def __getitem__(self, name: str):
         return self
@@ -186,12 +180,16 @@ def create_invoke_init_callable():
     even for machines without a datamodel.
     """
     initialized: WeakSet[Any] = WeakSet()
+    lock = threading.Lock()
 
     def invoke_init(*args, **kwargs):
         machine = kwargs.get("machine")
-        if machine is None or machine in initialized:
+        if machine is None:
             return
-        initialized.add(machine)
+        with lock:
+            if machine in initialized:
+                return
+            initialized.add(machine)
         # Use get() not pop(): each callback receives a copy of kwargs
         # (via EventData.extended_kwargs), so pop would be misleading.
         machine._invoke_params = kwargs.get("_invoke_params")
