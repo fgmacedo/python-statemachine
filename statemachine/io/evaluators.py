@@ -32,7 +32,10 @@ import builtins
 import html
 import re
 from collections.abc import Callable
-from inspect import isawaitable
+from collections.abc import Collection
+from functools import partialmethod
+from inspect import iscoroutine
+from inspect import ismemberdescriptor
 from inspect import isroutine
 from typing import Any
 from typing import Protocol
@@ -40,7 +43,9 @@ from typing import Protocol
 from ..dispatcher import callable_method
 from ..event import _event_data_kwargs
 from ..exceptions import InvalidDefinition
+from ..signature import returns_coroutine
 from ..spec_parser import InState
+from ..spec_parser import awaited_in_guard
 from ..spec_parser import parse_expr
 
 #: Attributes that must never be exposed to or overwritten by datamodel
@@ -72,17 +77,68 @@ def normalize_cond(cond: str) -> str:
     return _COND_PATTERN.sub(lambda match: _COND_REPLACEMENTS[match.group(0)], cond)
 
 
-def _resolvable_model_attr(name: str, model) -> bool:
-    """The secure boundary for resolving a bare name off the model.
+_MISSING: Any = object()
 
-    Engine-protected names (``machine``, ``event``, system variables, …) and any
-    private/dunder name (leading underscore) never resolve off the model, mirroring the
-    dotted-access guard in :func:`statemachine.spec_parser.build_attribute`. System
-    variables stay reachable because they are provided via the call kwargs. This keeps a
-    semi-trusted document from reading the model's internals (``_secret``) or walking the
-    object graph (``__class__``).
-    """
-    return name not in protected_attrs and not name.startswith("_") and hasattr(model, name)
+
+def _is_public_name(name: str) -> bool:
+    return name not in protected_attrs and not name.startswith("_")
+
+
+def _model_attr(name: str, model) -> Any:
+    """Resolve a bare name off the model through the security boundary, or ``_MISSING``."""
+    return getattr(model, name, _MISSING) if _is_public_name(name) else _MISSING
+
+
+def _declared(name: str, obj) -> Any:
+    for cls in type(obj).__mro__:
+        attrs = vars(cls)
+        if name in attrs:
+            return attrs[name]
+    return _MISSING
+
+
+def _is_async_value(value: Any) -> bool:
+    return callable(value) and returns_coroutine(value)
+
+
+def _is_async_declared(value: Any) -> bool:
+    while isinstance(value, (classmethod, staticmethod, partialmethod)):
+        value = value.func if isinstance(value, partialmethod) else value.__func__
+    if isinstance(value, property):
+        return returns_coroutine(value.fget)
+    return _is_async_value(value)
+
+
+def _is_data_descriptor(value: Any) -> bool:
+    vtype = type(value)
+    return hasattr(vtype, "__set__") or hasattr(vtype, "__delete__")
+
+
+def _is_async_attr(name: str, obj) -> bool:
+    """Whether ``obj.<name>`` is async, without executing property getters."""
+    value = _declared(name, obj)
+    try:
+        instance_attrs = object.__getattribute__(obj, "__dict__")
+    except AttributeError:
+        instance_attrs = None
+    if instance_attrs is not None and name in instance_attrs:
+        if value is _MISSING or not _is_data_descriptor(value):
+            return _is_async_value(instance_attrs[name])
+    if ismemberdescriptor(value):
+        try:
+            return _is_async_value(value.__get__(obj, type(obj)))
+        except AttributeError:
+            value = _MISSING
+    if value is _MISSING:
+        try:
+            value = getattr(obj, name, _MISSING)
+        except Exception:
+            return False
+        if iscoroutine(value):
+            value.close()
+            return True
+        return value is not _MISSING and _is_async_value(value)
+    return _is_async_declared(value)
 
 
 def _kwarg(name: str, kwargs: dict) -> Any:
@@ -106,10 +162,8 @@ def variable_hook(name: str) -> Callable:
     """
 
     def resolver(*args, **kwargs):
-        model = kwargs["machine"].model
-        if _resolvable_model_attr(name, model):
-            return getattr(model, name)
-        return _kwarg(name, kwargs)
+        value = _model_attr(name, kwargs["machine"].model)
+        return _kwarg(name, kwargs) if value is _MISSING else value
 
     resolver.__name__ = name
     return resolver
@@ -125,13 +179,12 @@ def cond_variable_hook(name: str) -> Callable:
     """
 
     def resolver(*args, **kwargs):
-        model = kwargs["machine"].model
-        if _resolvable_model_attr(name, model):
-            value = getattr(model, name)
-            if callable(value):
-                return callable_method(value)(*args, **kwargs)
-            return value
-        return _kwarg(name, kwargs)
+        value = _model_attr(name, kwargs["machine"].model)
+        if value is _MISSING:
+            return _kwarg(name, kwargs)
+        if callable(value):
+            return callable_method(value)(*args, **kwargs)
+        return value
 
     resolver.__name__ = name
     return resolver
@@ -142,7 +195,7 @@ class _TrustedNamespace(dict):
 
     The model shadows the call kwargs. Instance attributes resolve as before; any other
     attribute (property, class attribute, slot) resolves through the same boundary as
-    :func:`_resolvable_model_attr`, unless it is named like a builtin. Methods are left out:
+    :func:`_model_attr`, unless it is named like a builtin. Methods are left out:
     the restricted guard dialect calls a bare method name, which ``eval`` cannot reproduce
     per name.
     """
@@ -158,9 +211,9 @@ class _TrustedNamespace(dict):
             instance_attrs = getattr(self._model, "__dict__", {})
             if name in instance_attrs:
                 return instance_attrs[name]
-            if name not in builtins.__dict__ and _resolvable_model_attr(name, self._model):
-                value = getattr(self._model, name)
-                if not isroutine(value):
+            if name not in builtins.__dict__:
+                value = _model_attr(name, self._model)
+                if value is not _MISSING and not isroutine(value):
                     return value
         return super().__getitem__(name)
 
@@ -191,7 +244,13 @@ class Evaluator(Protocol):
         ...
 
     def compile_bool(self, expr: str) -> Callable:  # pragma: no cover - structural Protocol
-        """Compile a boolean guard expression (``cond``)."""
+        """Compile a boolean expression (e.g. an ``<if>`` condition)."""
+        ...
+
+    def compile_guard(  # pragma: no cover - structural Protocol
+        self, expr: str, datamodel_names: "Collection[str]" = ()
+    ) -> Callable:
+        """Compile a transition guard (``cond``/``unless``)."""
         ...
 
     def compile_script(self, content: str) -> Callable:  # pragma: no cover - structural Protocol
@@ -226,21 +285,39 @@ class RestrictedEvaluator:
         return self._compile(expr, variable_hook)
 
     def compile_bool(self, expr: str) -> Callable:
-        # Guards resolve names with the Python dialect (methods are called); the
-        # result is coerced to bool, awaiting it first when a coroutine (an async
-        # guard method) flows through, so the async engine works too.
         value_fn = self._compile(normalize_cond(expr), cond_variable_hook)
 
         def cond(*args, **kwargs):
+            return bool(value_fn(*args, **kwargs))
+
+        return cond
+
+    def compile_guard(self, expr: str, datamodel_names: "Collection[str]" = ()) -> Callable:
+        names: set[str] = set()
+
+        def hook(name: str) -> Callable:
+            names.add(name)
+            return cond_variable_hook(name)
+
+        value_fn = self._compile(normalize_cond(expr), hook, await_parts=True)
+        model_names = {name for name in names.difference(datamodel_names) if _is_public_name(name)}
+
+        def cond(*args, **kwargs):
             result = value_fn(*args, **kwargs)
-            if isawaitable(result):
+            return result if awaited_in_guard(result) else bool(result)
 
-                async def _coerce():
-                    return bool(await result)
+        if model_names:
 
-                return _coerce()
-            return bool(result)
+            def is_async_for(model, checked: set[str]) -> bool:
+                for name in model_names:
+                    if name in checked:
+                        continue
+                    if _is_async_attr(name, model):
+                        return True
+                    checked.add(name)
+                return False
 
+            cond.is_async_for = is_async_for  # type: ignore[attr-defined]
         return cond
 
     def compile_script(self, content: str) -> Callable:
@@ -262,9 +339,9 @@ class RestrictedEvaluator:
         )
 
     @staticmethod
-    def _compile(expr: str, hook: Callable) -> Callable:
+    def _compile(expr: str, hook: Callable, await_parts: bool = False) -> Callable:
         try:
-            return parse_expr(expr, hook)
+            return parse_expr(expr, hook, await_parts=await_parts)
         except (ValueError, SyntaxError) as exc:
             raise InvalidDefinition(
                 f"Expression {expr!r} is not allowed by the restricted "
@@ -299,6 +376,9 @@ class PythonEvaluator:
             return _eval(normalized, **kwargs)
 
         return cond
+
+    def compile_guard(self, expr: str, datamodel_names: "Collection[str]" = ()) -> Callable:
+        return self.compile_bool(expr)
 
     def compile_script(self, content: str) -> Callable:
         def script(*args, **kwargs):

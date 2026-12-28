@@ -20,6 +20,7 @@ from .callbacks import SpecReference
 from .configuration import Configuration
 from .dispatcher import Listener
 from .dispatcher import Listeners
+from .dispatcher import is_async_property
 from .engines.async_ import AsyncEngine
 from .engines.sync import SyncEngine
 from .event import BoundEvent
@@ -183,6 +184,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         self._engine.start(**kwargs)
 
     def _get_engine(self):
+        self._callbacks.async_or_sync(self.model)
         if self._callbacks.has_async_callbacks:
             return AsyncEngine(self)
 
@@ -354,8 +356,6 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
                     f"Error on {visited!s} when resolving callbacks: {err}"
                 ) from err
 
-        self._callbacks.async_or_sync()
-
     def _resolve_with_scoped_methods(
         self,
         machine_listener: Listener,
@@ -422,6 +422,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
             name
             for name in ambiguous
             if (name in own_attrs or isinstance(getattr(cls, name, None), property))
+            and not is_async_property(self, name)
             and is_convention_callable(getattr(self, name, None))
         ]
         check_callback_names(cls.__name__, dynamic, stacklevel=stacklevel + 1)
@@ -436,7 +437,8 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
                 (
                     name
                     for name in ambiguous & listener.all_attrs
-                    if is_convention_callable(getattr(listener.obj, name, None))
+                    if not is_async_property(listener.obj, name)
+                    and is_convention_callable(getattr(listener.obj, name, None))
                 ),
                 stacklevel=stacklevel + 1,
             )

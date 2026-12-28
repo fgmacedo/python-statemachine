@@ -3,7 +3,8 @@ import operator
 import re
 from collections.abc import Callable
 from functools import reduce
-from inspect import isawaitable
+from inspect import iscoroutine
+from typing import Any
 
 replacements = {"!": "not ", "^": " and ", "v": " or "}
 
@@ -34,6 +35,19 @@ def _unique_key(left, right, operator) -> str:
     return f"{left_key} {operator} {right_key}"
 
 
+def _any_coroutine(*parts: Callable) -> bool:
+    return any(getattr(part, "is_coroutine", False) for part in parts)
+
+
+def awaited_in_guard(value: Any) -> bool:
+    """Whether a restricted guard awaits an intermediate value.
+
+    Coroutines come from async callables/properties; other awaitables (e.g. a
+    ``Future`` held on the model) are treated as plain values.
+    """
+    return iscoroutine(value)
+
+
 def replace_operators(expr: str) -> str:
     # preprocess the expression adding support for classical logical operators
     def match_func(match):
@@ -45,7 +59,7 @@ def replace_operators(expr: str) -> str:
 def custom_not(predicate: Callable) -> Callable:
     def decorated(*args, **kwargs):
         result = predicate(*args, **kwargs)
-        if isawaitable(result):
+        if awaited_in_guard(result):
 
             async def _negate():
                 return not await result
@@ -56,60 +70,57 @@ def custom_not(predicate: Callable) -> Callable:
     decorated.__name__ = f"not({predicate.__name__})"
     unique_key = getattr(predicate, "unique_key", "")
     decorated.unique_key = f"not({unique_key})"  # type: ignore[attr-defined]
+    decorated.is_coroutine = _any_coroutine(predicate)  # type: ignore[attr-defined]
     return decorated
 
 
 def custom_and(left: Callable, right: Callable) -> Callable:
     def decorated(*args, **kwargs):
         left_result = left(*args, **kwargs)
-        if isawaitable(left_result):
+        if awaited_in_guard(left_result):
 
             async def _async_and():
                 lr = await left_result
                 if not lr:
                     return lr
                 rr = right(*args, **kwargs)
-                if isawaitable(rr):
+                if awaited_in_guard(rr):
                     return await rr
                 return rr
 
             return _async_and()
         if not left_result:
             return left_result
-        right_result = right(*args, **kwargs)
-        if isawaitable(right_result):
-            return right_result
-        return right_result
+        return right(*args, **kwargs)
 
     decorated.__name__ = f"({left.__name__} and {right.__name__})"
     decorated.unique_key = _unique_key(left, right, "and")  # type: ignore[attr-defined]
+    decorated.is_coroutine = _any_coroutine(left, right)  # type: ignore[attr-defined]
     return decorated
 
 
 def custom_or(left: Callable, right: Callable) -> Callable:
     def decorated(*args, **kwargs):
         left_result = left(*args, **kwargs)
-        if isawaitable(left_result):
+        if awaited_in_guard(left_result):
 
             async def _async_or():
                 lr = await left_result
                 if lr:
                     return lr
                 rr = right(*args, **kwargs)
-                if isawaitable(rr):
+                if awaited_in_guard(rr):
                     return await rr
                 return rr
 
             return _async_or()
         if left_result:
             return left_result
-        right_result = right(*args, **kwargs)
-        if isawaitable(right_result):
-            return right_result
-        return right_result
+        return right(*args, **kwargs)
 
     decorated.__name__ = f"({left.__name__} or {right.__name__})"
     decorated.unique_key = _unique_key(left, right, "or")  # type: ignore[attr-defined]
+    decorated.is_coroutine = _any_coroutine(left, right)  # type: ignore[attr-defined]
     return decorated
 
 
@@ -162,87 +173,107 @@ def build_in_call(*state_ids: str) -> Callable:
     return decorated
 
 
+def _combine(
+    parts: "list[Callable]", combine: Callable, await_if: "Callable[[Any], bool] | None"
+) -> Callable:
+    """Evaluate ``parts`` left-to-right and pass the values to ``combine``."""
+    if await_if is None:
+        return lambda *args, **kwargs: combine(*[part(*args, **kwargs) for part in parts])
+
+    def awaiting(*args, **kwargs):
+        values = []
+        for part in parts:
+            value = part(*args, **kwargs)
+            if await_if(value):
+                return _combine_awaiting(parts, combine, await_if, values, value, args, kwargs)
+            values.append(value)
+        return combine(*values)
+
+    return awaiting
+
+
+async def _combine_awaiting(parts, combine, await_if, values, pending, args, kwargs):
+    values.append(await pending)
+    for part in parts[len(values) :]:
+        value = part(*args, **kwargs)
+        values.append(await value if await_if(value) else value)
+    return combine(*values)
+
+
 def build_custom_operator(operator) -> Callable:
     operator_repr = comparison_repr[operator]
 
+    def compare(left_value, right_value):
+        return bool(operator(left_value, right_value))
+
     def custom_comparator(left: Callable, right: Callable) -> Callable:
-        def decorated(*args, **kwargs):
-            left_result = left(*args, **kwargs)
-            right_result = right(*args, **kwargs)
-            if isawaitable(left_result) or isawaitable(right_result):
-
-                async def _async_compare():
-                    lr = (await left_result) if isawaitable(left_result) else left_result
-                    rr = (await right_result) if isawaitable(right_result) else right_result
-                    return bool(operator(lr, rr))
-
-                return _async_compare()
-            return bool(operator(left_result, right_result))
-
+        decorated = _combine([left, right], compare, awaited_in_guard)
         decorated.__name__ = f"({left.__name__} {operator_repr} {right.__name__})"
         decorated.unique_key = _unique_key(left, right, operator_repr)  # type: ignore[attr-defined]
+        decorated.is_coroutine = _any_coroutine(left, right)  # type: ignore[attr-defined]
         return decorated
 
     return custom_comparator
 
 
-def build_binop(op_fn, left: Callable, right: Callable) -> Callable:
-    def decorated(*args, **kwargs):
-        return op_fn(left(*args, **kwargs), right(*args, **kwargs))
-
+def build_binop(op_fn, left: Callable, right: Callable, await_if: "Callable | None") -> Callable:
+    decorated = _combine([left, right], op_fn, await_if)
     decorated.__name__ = f"({left.__name__} {op_fn.__name__} {right.__name__})"
     return decorated
 
 
-def build_unaryop(op_fn, operand: Callable) -> Callable:
-    def decorated(*args, **kwargs):
-        return op_fn(operand(*args, **kwargs))
-
+def build_unaryop(op_fn, operand: Callable, await_if: "Callable | None") -> Callable:
+    decorated = _combine([operand], op_fn, await_if)
     decorated.__name__ = f"{op_fn.__name__}({operand.__name__})"
     return decorated
 
 
-def build_collection(factory, item_exprs: "list[Callable]") -> Callable:
-    def decorated(*args, **kwargs):
-        items = [item(*args, **kwargs) for item in item_exprs]
-        _check_value_size(items, "collection")
+def build_collection(
+    factory, item_exprs: "list[Callable]", await_if: "Callable | None"
+) -> Callable:
+    def collect(*items):
+        _check_value_size(list(items), "collection")
         return factory(items)
 
+    decorated = _combine(item_exprs, collect, await_if)
     decorated.__name__ = f"{factory.__name__}(...)"
     return decorated
 
 
-def build_dict(key_exprs: "list[Callable]", value_exprs: "list[Callable]") -> Callable:
-    def decorated(*args, **kwargs):
-        items = [
-            (key(*args, **kwargs), value(*args, **kwargs))
-            for key, value in zip(key_exprs, value_exprs, strict=True)
-        ]
+def build_dict(
+    key_exprs: "list[Callable]", value_exprs: "list[Callable]", await_if: "Callable | None"
+) -> Callable:
+    def collect(*keys_and_values):
+        items = list(zip(keys_and_values[::2], keys_and_values[1::2], strict=True))
         _check_value_size(items, "dict")
         return dict(items)
 
+    pairs = zip(key_exprs, value_exprs, strict=True)
+    decorated = _combine([part for pair in pairs for part in pair], collect, await_if)
     decorated.__name__ = "dict(...)"
     return decorated
 
 
-def build_subscript(value_expr: Callable, slice_expr: Callable) -> Callable:
-    def decorated(*args, **kwargs):
-        return value_expr(*args, **kwargs)[slice_expr(*args, **kwargs)]
-
+def build_subscript(
+    value_expr: Callable, slice_expr: Callable, await_if: "Callable | None"
+) -> Callable:
+    decorated = _combine([value_expr, slice_expr], operator.getitem, await_if)
     decorated.__name__ = f"{value_expr.__name__}[{slice_expr.__name__}]"
     return decorated
 
 
-def build_attribute(value_expr: Callable, attr: str) -> Callable:
-    def decorated(*args, **kwargs):
-        return getattr(value_expr(*args, **kwargs), attr)
-
+def build_attribute(value_expr: Callable, attr: str, await_if: "Callable | None") -> Callable:
+    decorated = _combine([value_expr], lambda value: getattr(value, attr), await_if)
     decorated.__name__ = f"{value_expr.__name__}.{attr}"
     return decorated
 
 
 def build_expression(  # noqa: C901
-    node, variable_hook, operator_mapping, allow_value_nodes: bool = False
+    node,
+    variable_hook,
+    operator_mapping,
+    allow_value_nodes: bool = False,
+    await_if: "Callable[[Any], bool] | None" = None,
 ):
     """Build a callable from an AST node using an allowlist of allowed structures.
 
@@ -252,10 +283,14 @@ def build_expression(  # noqa: C901
             boolean-guard parser keeps this ``False`` so non-boolean expressions
             (e.g. ``a * b``, ``{}``) remain rejected; the SCXML datamodel parser
             (:func:`parse_expr`) sets it ``True``.
+        await_if: predicate for values that value-producing nodes await. ``None``
+            awaits nothing.
     """
 
     def recurse(child):
-        return build_expression(child, variable_hook, operator_mapping, allow_value_nodes)
+        return build_expression(
+            child, variable_hook, operator_mapping, allow_value_nodes, await_if
+        )
 
     match node:
         case ast.BoolOp():
@@ -288,28 +323,32 @@ def build_expression(  # noqa: C901
         case ast.UnaryOp(op=ast.Not()):
             return operator_mapping[type(node.op)](recurse(node.operand))
         case ast.UnaryOp(op=(ast.USub() | ast.UAdd())) if allow_value_nodes:
-            return build_unaryop(unary_operators[type(node.op)], recurse(node.operand))
+            return build_unaryop(unary_operators[type(node.op)], recurse(node.operand), await_if)
         case ast.BinOp() if allow_value_nodes:
             op_type = type(node.op)
             if op_type not in binary_operators:
                 # e.g. bitwise ``^``/``|``/``<<`` are outside the allowlist. (``**`` and ``*``
                 # are allowed but magnitude-capped, see ``binary_operators``.)
                 raise ValueError(f"Binary operator '{op_type.__name__}' is not allowed")
-            return build_binop(binary_operators[op_type], recurse(node.left), recurse(node.right))
+            return build_binop(
+                binary_operators[op_type], recurse(node.left), recurse(node.right), await_if
+            )
         case ast.List(elts=elts) if allow_value_nodes:
-            return build_collection(list, [recurse(e) for e in elts])
+            return build_collection(list, [recurse(e) for e in elts], await_if)
         case ast.Tuple(elts=elts) if allow_value_nodes:
-            return build_collection(tuple, [recurse(e) for e in elts])
+            return build_collection(tuple, [recurse(e) for e in elts], await_if)
         case ast.Set(elts=elts) if allow_value_nodes:
-            return build_collection(set, [recurse(e) for e in elts])
+            return build_collection(set, [recurse(e) for e in elts], await_if)
         case ast.Dict(keys=keys, values=values) if allow_value_nodes and all(
             key is not None for key in keys
         ):
             # ``key is not None`` rejects dict unpacking (``{**other}``), whose key
             # node is ``None``.
-            return build_dict([recurse(key) for key in keys], [recurse(value) for value in values])
+            return build_dict(
+                [recurse(key) for key in keys], [recurse(value) for value in values], await_if
+            )
         case ast.Subscript() if allow_value_nodes:
-            return build_subscript(recurse(node.value), recurse(node.slice))
+            return build_subscript(recurse(node.value), recurse(node.slice), await_if)
         case ast.Attribute(attr=attr) if allow_value_nodes:
             # Block dunder/private attribute access (``__class__``, ``__globals__``,
             # ...), the classic sandbox-escape chain. Subscript is allowed because,
@@ -317,7 +356,7 @@ def build_expression(  # noqa: C901
             # type objects.
             if attr.startswith("_"):
                 raise UnsupportedExpression(f"Attribute access to '{attr}' is not allowed")
-            return build_attribute(recurse(node.value), attr)
+            return build_attribute(recurse(node.value), attr, await_if)
         case ast.Name(id=name):
             return variable_hook(name)
         case ast.Constant(value=value):
@@ -352,7 +391,7 @@ def names_in_boolean_expr(expr: str) -> "set[str]":
     return {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
 
 
-def parse_expr(expr: str, variable_hook: Callable) -> Callable:
+def parse_expr(expr: str, variable_hook: Callable, await_parts: bool = False) -> Callable:
     """Parse a value expression into a callable using the restricted AST allowlist.
 
     Unlike :func:`parse_boolean_expr`, this does not apply the DSL operator
@@ -369,8 +408,9 @@ def parse_expr(expr: str, variable_hook: Callable) -> Callable:
     if expr.strip() == "":
         raise SyntaxError("Empty expression")
     tree = ast.parse(expr, mode="eval")
+    await_if = awaited_in_guard if await_parts else None
     compiled: Callable = build_expression(
-        tree.body, variable_hook, operator_mapping, allow_value_nodes=True
+        tree.body, variable_hook, operator_mapping, allow_value_nodes=True, await_if=await_if
     )
     return compiled
 

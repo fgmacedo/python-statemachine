@@ -196,12 +196,41 @@ instantiated, based on the registered callbacks:
 | Async | Yes | AsyncEngine | Reuses running loop |
 
 **Outer scope** is the context where the state machine instance is created.
-**Async callbacks** means at least one `async def` callback or condition is
+**Async callbacks** means at least one `async def` callback or condition, or an
+[invoke handler](invoke.md#coroutine-functions) with an async `run()`, is
 declared on the machine, its model, or its listeners. An instance that has a `__name__` and
 whose class defines an `async def __call__` counts as one, and so does a `staticmethod` object
-over an `async def` function. Do not cache an `async def` callback with `functools.lru_cache`:
-it caches the coroutine, not its result, and a coroutine that was already awaited or closed cannot
-be awaited again.
+over an `async def` function. A condition counts wherever an async callable or property appears:
+
+- alone or inside a [condition expression](guards.md#condition-expressions), as in
+  `cond="ready and not is_locked"`, and in `unless`;
+- as a method, async callable instance, or `@property` whose getter returns a coroutine;
+- in the `cond` or `unless` of a transition in a [JSON, YAML or SCXML document](io/formats.md)
+  loaded with the default restricted evaluator when the expression names an async callable
+  or property of the model (unless shadowed by a datamodel variable).
+
+```py
+>>> class Door(StateChart):
+...     closed = State(initial=True)
+...     opened = State(final=True)
+...     go = closed.to(opened, cond="not is_locked")
+...
+...     async def is_locked(self):
+...         return True
+
+>>> sm = Door()
+>>> sm.send("go")
+>>> list(sm.configuration_values)
+['closed']
+
+```
+
+The engine is chosen once at instantiation from the declared callbacks and conditions.
+Callbacks added later (e.g., via `add_listener()` or assigned to the model after
+instantiation), sync wrappers that return a coroutine, and arbitrary Python expressions
+in `trusted=True` documents are not inspected for async detection. Do not cache an `async def`
+callback with `functools.lru_cache`: it caches the coroutine, not its result, and a coroutine
+that was already awaited or closed cannot be awaited again.
 
 ```{note}
 All callbacks run on the same thread they are called from. Mixing

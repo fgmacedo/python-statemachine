@@ -310,9 +310,8 @@ True
 
 ```
 
-The `IInvoke` protocol also supports `async def run()`. Since `IInvoke` handlers
-are wrapped internally, you need at least one async callback in the machine to
-trigger the async engine (e.g., an `async def` action or listener):
+The `IInvoke` protocol also supports `async def run()`, which automatically
+selects the async engine:
 
 ```py
 >>> class AsyncFetcher:
@@ -325,7 +324,7 @@ trigger the async engine (e.g., an `async def` action or listener):
 ...     ready = State(final=True)
 ...     done_invoke_loading = loading.to(ready)
 ...
-...     async def on_enter_ready(self, data=None, **kwargs):
+...     def on_enter_ready(self, data=None, **kwargs):
 ...         self.result = data
 
 >>> async def run_fetcher():
@@ -349,8 +348,8 @@ raises `CancelledError` at the next `await` point, giving proper async cancellat
 semantics without cooperative polling.
 
 ```{note}
-Coroutine functions automatically select the async engine. Using an `IInvoke` with
-`async def run()` on the sync engine raises `InvalidDefinition`.
+Both coroutine functions and `IInvoke` handlers with `async def run()` automatically
+select the async engine.
 ```
 
 ## Event data propagation

@@ -8,6 +8,7 @@ from enum import IntFlag
 from enum import auto
 from functools import partial
 from inspect import isawaitable
+from inspect import iscoroutine
 from inspect import isfunction
 from typing import Any
 
@@ -96,6 +97,11 @@ class CallbackSpec:
         priority: CallbackPriority = CallbackPriority.NAMING,
         expected_value=None,
     ):
+        if group == CallbackGroup.INVOKE and not is_convention:
+            from .invoke import normalize_invoke_callback
+
+            func = normalize_invoke_callback(func)
+
         self.func = func
         self.group = group
         self.is_convention = is_convention
@@ -356,7 +362,7 @@ class CallbackWrapper:
 
     async def __call__(self, *args, **kwargs):
         value = self._callback(*args, **kwargs)
-        if isawaitable(value):
+        if iscoroutine(value) if self.meta.group == CallbackGroup.COND else isawaitable(value):
             value = await value
 
         if self.expected_value is not None:
@@ -512,10 +518,18 @@ class CallbacksRegistry:
                 _("Did not found name '{}' from model or statemachine").format(meta.func)
             )
 
-    def async_or_sync(self):
-        self.has_async_callbacks = any(
-            callback._iscoro for executor in self._registry.values() for callback in executor
-        )
+    def async_or_sync(self, model: Any):
+        checked: set[str] = set()
+        for executor in self._registry.values():
+            for callback in executor.items:
+                if callback._iscoro:
+                    self.has_async_callbacks = True
+                    return
+                is_async_for = getattr(type(callback.meta.func), "is_async_for", None)
+                if is_async_for is not None and is_async_for(callback.meta.func, model, checked):
+                    self.has_async_callbacks = True
+                    return
+        self.has_async_callbacks = False
 
     def call(
         self,
