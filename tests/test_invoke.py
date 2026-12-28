@@ -3,10 +3,12 @@
 import asyncio
 import threading
 import time
+from concurrent.futures import CancelledError
 
 import pytest
 from statemachine.invoke import IInvoke
 from statemachine.invoke import InvokeContext
+from statemachine.invoke import StateChartInvoker
 from statemachine.invoke import invoke_group
 
 from statemachine import Event
@@ -476,6 +478,228 @@ class TestInvokeMultiple:
 class TestInvokeStateChartChild:
     """StateChart as invoker — child machine runs, completion fires done event."""
 
+    @staticmethod
+    def _parent_for(child):
+        class Parent(StateChart):
+            loading = State(initial=True, invoke=child)
+            ready = State(final=True)
+            stopped = State(final=True)
+            done_invoke_loading = loading.to(ready)
+            failure = State(final=True)
+            error_execution = loading.to(failure)
+            cancel = loading.to(stopped)
+
+            def __init__(self, **kwargs):
+                self.completed = threading.Event()
+                self.error = None
+                super().__init__(**kwargs)
+
+            def on_enter_ready(self):
+                self.completed.set()
+
+            def on_enter_failure(self, error):
+                self.error = error
+                self.completed.set()
+
+        return Parent
+
+    @pytest.mark.parametrize("cancelled", [None, "activation", "nested"])
+    async def test_async_child_finishes_after_callbacks(self, sm_runner, cancelled):
+        cleaned = threading.Event()
+
+        class Child(StateChart):
+            waiting = State(initial=True)
+            end = State(final=True)
+            done_invoke_waiting = waiting.to(end, after="cleanup")
+
+            if cancelled == "activation":
+
+                async def on_enter_waiting(self):
+                    await self.send("done.invoke.waiting")
+            else:
+
+                async def on_invoke_waiting(self):
+                    await asyncio.sleep(0)
+
+            async def cleanup(self):
+                await asyncio.sleep(0.01)
+                cleaned.set()
+                if cancelled:
+                    raise asyncio.CancelledError("after failed")
+
+        parent = await sm_runner.start(self._parent_for(Child))
+        try:
+            assert await asyncio.to_thread(parent.completed.wait, 5)
+            assert cleaned.is_set()
+            if cancelled:
+                assert parent.configuration_values == {"failure"}
+                assert isinstance(parent.error, asyncio.CancelledError)
+            else:
+                assert parent.configuration_values == {"ready"}
+        finally:
+            parent._engine.stop()
+
+    @pytest.mark.parametrize("nested", [False, True])
+    async def test_cancel_async_child_during_activation(self, sm_runner, nested):
+        entered = threading.Event()
+        cleaned = threading.Event()
+
+        class Child(StateChart):
+            waiting = State(initial=True)
+            stay = waiting.to.itself()
+
+            async def on_enter_waiting(self):
+                entered.set()
+                try:
+                    await asyncio.wait_for(asyncio.Event().wait(), timeout=5)
+                finally:
+                    await asyncio.sleep(0.01)
+                    cleaned.set()
+
+        class Outer(StateChart):
+            active = State(initial=True, invoke=Child)
+            stay = active.to.itself()
+
+            async def on_enter_active(self):
+                await asyncio.sleep(0)
+
+        parent = await sm_runner.start(self._parent_for(Outer if nested else Child))
+        (invocation,) = parent._engine._invoke_manager._active.values()
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            await sm_runner.send(parent, "cancel")
+            if invocation.thread is not None:
+                assert not invocation.thread.is_alive()
+            if invocation.task is not None:
+                await asyncio.wait_for(invocation.task, timeout=1)
+            assert await asyncio.to_thread(cleaned.wait, 1)
+            assert parent.configuration_values == {"stopped"}
+        finally:
+            parent._engine.stop()
+
+    @pytest.mark.parametrize("during_init", [False, True])
+    @pytest.mark.parametrize("error_type", [ValueError, CancelledError])
+    async def test_error_in_child_final_transition(self, sm_runner, during_init, error_type):
+        children = []
+        started = threading.Event()
+        error = error_type("after failed")
+
+        class Child(StateMachine):
+            waiting = State(initial=True)
+            end = State(final=True)
+            finish = waiting.to(end, after="fail")
+
+            def __init__(self):
+                super().__init__()
+                children.append(self)
+                started.set()
+
+            def on_enter_waiting(self):
+                if during_init:
+                    self.send("finish")
+
+            def fail(self):
+                raise error
+
+        parent = await sm_runner.start(self._parent_for(Child))
+        try:
+            if not during_init:
+                assert await asyncio.to_thread(started.wait, 5)
+                with pytest.raises(error_type, match="after failed"):
+                    children[0].finish()
+            assert await asyncio.to_thread(parent.completed.wait, 5)
+            assert parent.error is error
+        finally:
+            parent._engine.stop()
+
+    def test_sync_parent_cancels_all_nested_invocations(self):
+        started = [threading.Event(), threading.Event()]
+        stopped = [threading.Event(), threading.Event()]
+
+        def wait_for_cancel(index):
+            def worker(ctx):
+                started[index].set()
+                if ctx.cancelled.wait(5):
+                    stopped[index].set()
+
+            return worker
+
+        class Child(StateChart):
+            working = State(initial=True, invoke=[wait_for_cancel(0), wait_for_cancel(1)])
+            stay = working.to.itself()
+
+            async def on_enter_working(self):
+                await asyncio.sleep(0)
+
+        Parent = self._parent_for(Child)
+        parent = Parent()
+        try:
+            assert all(event.wait(5) for event in started)
+            parent.cancel()
+            assert all(event.wait(1) for event in stopped)
+        finally:
+            parent._engine.stop()
+
+    @pytest.mark.parametrize("sm_runner", ["async"], indirect=True)
+    async def test_cancelling_waiter_does_not_report_child_error(self, sm_runner):
+        entered = asyncio.Event()
+
+        class Child(StateChart):
+            waiting = State(initial=True)
+            stay = waiting.to.itself()
+
+            async def on_enter_waiting(self):
+                entered.set()
+
+        parent = await sm_runner.start(self._parent_for(Child))
+        (invocation,) = parent._engine._invoke_manager._active.values()
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            invocation.task.cancel()
+            await asyncio.wait_for(invocation.task, timeout=1)
+            assert not parent.completed.is_set()
+        finally:
+            parent._engine.stop()
+
+    @pytest.mark.parametrize("action", ["finish", "cancel", "cancel_delayed"])
+    async def test_child_running_after_construction(self, sm_runner, action):
+        started = threading.Event()
+        children = []
+
+        class Child(StateChart):
+            waiting = State(initial=True)
+            finished = State(final=True)
+            finish = waiting.to(finished)
+
+            def __init__(self):
+                super().__init__()
+
+            def on_enter_waiting(self):
+                if action == "cancel_delayed":
+                    self.send("finish", delay=3000)
+                children.append(self)
+                started.set()
+
+        parent = await sm_runner.start(self._parent_for(Child))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            (child,) = children
+            assert not await asyncio.to_thread(parent.completed.wait, 0.1)
+            assert parent.configuration_values == {"loading"}
+            assert not child.is_terminated
+
+            if action != "finish":
+                await sm_runner.send(parent, "cancel")
+                assert parent.configuration_values == {"stopped"}
+                assert not parent.completed.is_set()
+            else:
+                child.finish()
+                assert await asyncio.to_thread(parent.completed.wait, 5)
+                assert parent.configuration_values == {"ready"}
+            assert child.is_terminated
+        finally:
+            parent._engine.stop()
+
     async def test_statechart_invoker(self, sm_runner):
         class ChildMachine(StateChart):
             start = State(initial=True)
@@ -865,9 +1089,25 @@ class TestInvokeOnCancelException:
 class TestStateChartInvokerOnCancel:
     """StateChartInvoker.on_cancel() cleans up the child reference."""
 
-    def test_on_cancel_clears_child(self):
-        from statemachine.invoke import StateChartInvoker
+    def test_cancel_before_activation(self):
+        entered = []
+        ctx = InvokeContext("test.123", "test", send=lambda *a, **kw: None, machine=None)
 
+        class Child(StateChart):
+            waiting = State(initial=True)
+            stay = waiting.to.itself()
+
+            async def on_enter_waiting(self):
+                entered.append(self)
+
+        invoker = StateChartInvoker(Child)
+        ctx.cancelled.set()
+        invoker.on_cancel()
+        invoker.run(ctx)
+        assert not entered
+        assert invoker._child is None
+
+    def test_on_cancel_clears_child(self):
         class ChildMachine(StateChart):
             start = State(initial=True, final=True)
 
@@ -878,10 +1118,11 @@ class TestStateChartInvokerOnCancel:
             send=lambda *a, **kw: None,
             machine=None,
         )
-        invoker.run(ctx)
-        assert invoker._child is not None
-        invoker.on_cancel()
-        assert invoker._child is None
+        for _ in range(2):
+            invoker.run(ctx)
+            assert invoker._child is not None
+            invoker.on_cancel()
+            assert invoker._child is None
 
 
 class TestNormalizeInvokeCallbacks:
@@ -962,9 +1203,21 @@ class TestResolveHandler:
         resolved = InvokeManager._resolve_handler(handler)
         assert resolved is handler
 
+    def test_statechart_invoker_is_per_invocation(self):
+        from statemachine.invoke import InvokeManager
+        from statemachine.invoke import normalize_invoke_callbacks
+
+        class Child(StateChart):
+            start = State(initial=True, final=True)
+
+        (callback,) = normalize_invoke_callbacks(StateChartInvoker(Child))
+        first = InvokeManager._resolve_handler(callback)
+        second = InvokeManager._resolve_handler(callback)
+        assert first is not second
+        assert first._child_class is second._child_class is Child
+
     def test_bare_statechart_class(self):
         from statemachine.invoke import InvokeManager
-        from statemachine.invoke import StateChartInvoker
 
         class ChildMachine(StateChart):
             start = State(initial=True, final=True)
