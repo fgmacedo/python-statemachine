@@ -260,20 +260,29 @@ class Listeners:
 
 def callable_method(a_callable) -> Callable:
     sig = SignatureAdapter.from_callable(a_callable)
-    sig_bind_expected = sig.bind_expected
+    bind_call = sig.bind_call
 
     metadata_to_copy = a_callable.func if isinstance(a_callable, partial) else a_callable
 
     if sig.is_coroutine:
+        if sig.parameters:
 
-        async def signature_adapter(*args: Any, **kwargs: Any) -> Any:  # pyright: ignore[reportRedeclaration]
-            ba = sig_bind_expected(*args, **kwargs)
-            return await a_callable(*ba.args, **ba.kwargs)
+            async def signature_adapter(*args: Any, **kwargs: Any) -> Any:  # pyright: ignore[reportRedeclaration]
+                call_args, call_kwargs = bind_call(args, kwargs)
+                return await a_callable(*call_args, **call_kwargs)
+        else:
+
+            async def signature_adapter(*args: Any, **kwargs: Any) -> Any:  # pyright: ignore[reportRedeclaration]
+                return await a_callable()
+    elif sig.parameters:
+
+        def signature_adapter(*args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
+            call_args, call_kwargs = bind_call(args, kwargs)
+            return a_callable(*call_args, **call_kwargs)
     else:
 
         def signature_adapter(*args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
-            ba = sig_bind_expected(*args, **kwargs)
-            return a_callable(*ba.args, **ba.kwargs)
+            return a_callable()
 
     signature_adapter.__name__ = metadata_to_copy.__name__
     signature_adapter.__doc__ = metadata_to_copy.__doc__
