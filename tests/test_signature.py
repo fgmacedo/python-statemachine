@@ -1,3 +1,4 @@
+import functools
 import inspect
 import itertools
 from functools import partial
@@ -349,6 +350,19 @@ class TestDirectBinding:
         for _ in range(2):
             assert wrapped(**{name: 1}) == {name: 1}
 
+    def test_wrapper_receives_keywords_in_the_same_order_every_time(self):
+        def callback(*, event, **kwargs):
+            """Only its signature is used."""
+
+        @functools.wraps(callback)
+        def wrapper(*args, **kwargs):
+            return list(kwargs)
+
+        wrapped = callable_method(wrapper)
+
+        for _ in range(2):
+            assert wrapped(x=1, event="go", y=2) == ["event", "x", "y"]
+
     def test_positional_parameters_mixing_both_sources(self):
         def fn(a, b, c, *args, d, **kwargs):
             return a, b, c, args, d, kwargs
@@ -391,7 +405,7 @@ def test_second_call_binds_as_the_first(source, names):
         args = tuple(range(count))
         for size in range(len(names) + 1):
             for keys in itertools.combinations(names, size):
-                kwargs = {key: f"{key} as keyword" for key in keys}
+                kwargs = {key: f"{key} as keyword" for key in reversed(keys)}
                 SignatureAdapter.from_callable.clear_cache()
                 wrapped = callable_method(func)
                 first = outcome(wrapped, args, kwargs)
@@ -401,4 +415,8 @@ def test_second_call_binds_as_the_first(source, names):
                 bound = adapter.bind_expected(*args, **kwargs)
                 call_args, call_kwargs = adapter.bind_call(args, dict(kwargs))
                 assert tuple(call_args) == bound.args, (source, args, kwargs)
-                assert call_kwargs == bound.kwargs, (source, args, kwargs)
+                assert list(call_kwargs.items()) == list(bound.kwargs.items()), (
+                    source,
+                    args,
+                    kwargs,
+                )

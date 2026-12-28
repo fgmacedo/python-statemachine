@@ -250,6 +250,9 @@ class SignatureAdapter(Signature):
         if var_keyword is not None:
             call_args = [args[s] if isinstance(s, int) else kwargs.pop(s) for s in arg_sources]
             call_kwargs = kwargs
+            if kwarg_names:
+                call_kwargs = {name: kwargs.pop(name) for name in kwarg_names}
+                call_kwargs.update(kwargs)
         else:
             call_args = [args[s] if isinstance(s, int) else kwargs[s] for s in arg_sources]
             call_kwargs = {name: kwargs[name] for name in kwarg_names}
