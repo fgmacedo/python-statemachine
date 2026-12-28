@@ -14,6 +14,7 @@ reader; YAML/JSON get the very same runtime behavior.
 
 import os
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from ..exceptions import InvalidDefinition
 from ..statemachine import StateChart
@@ -42,15 +43,15 @@ class Interpreter:
         self._evaluator = evaluator
         self._builder = DefinitionBuilder(evaluator=evaluator, hooks=self)
         self.scs: "dict[str, type[StateChart]]" = {}
-        self.sessions: dict[str, SessionData] = {}
+        self.sessions: WeakKeyDictionary[Any, SessionData] = WeakKeyDictionary()
 
     def process_definition(
         self, definition: StateMachineDefinition, location: str, is_invoked: bool = False
-    ):
+    ) -> "type[StateChart]":
         blueprint, extra_kwargs = self._builder.build_blueprint(
             definition, name=location, is_invoked=is_invoked
         )
-        self._add(location, blueprint, extra_kwargs)
+        return self._add(location, blueprint, extra_kwargs)
 
     def start(self, **kwargs):
         self.root_cls = next(iter(self.scs.values()))
@@ -99,13 +100,16 @@ class Interpreter:
         return build_system_variables(machine, session_data, event, kwargs["event_data"])
 
     def _get_session(self, machine) -> SessionData:
-        if machine.name not in self.sessions:
-            self.sessions[machine.name] = SessionData(
-                processor=IOProcessor(self, machine=machine), machine=machine
+        session = self.sessions.get(machine)
+        if session is None:
+            session = SessionData(
+                processor=IOProcessor(self, machine=machine),
+                session_id=f"{machine.name}:{id(machine)}",
             )
-        return self.sessions[machine.name]
+            self.sessions[machine] = session
+        return session
 
-    def _register_child(self, content, child_name: str) -> type:
+    def _register_child(self, content, child_name: str) -> "type[StateChart]":
         """Compile and register a child statechart.
 
         ``content`` is either source text (parsed via this interpreter's reader, so the
@@ -116,10 +120,9 @@ class Interpreter:
             definition = content
         else:
             definition = self.reader.read(content)
-        self.process_definition(definition, location=child_name, is_invoked=True)
-        return self.scs[child_name]
+        return self.process_definition(definition, location=child_name, is_invoked=True)
 
-    def _add(self, location: str, blueprint, extra_kwargs: dict[str, Any]):
+    def _add(self, location: str, blueprint, extra_kwargs: dict[str, Any]) -> "type[StateChart]":
         try:
             sc_class = build_class_from_blueprint(blueprint, **extra_kwargs)
             self.scs[location] = sc_class

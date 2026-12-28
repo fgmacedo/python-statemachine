@@ -12,8 +12,10 @@ injects them on every event via :func:`build_system_variables`:
 - ``_ioprocessors``: the session's :class:`IOProcessor`.
 """
 
+import weakref
 from dataclasses import dataclass
 from typing import Any
+from weakref import WeakSet
 
 
 @dataclass
@@ -130,14 +132,15 @@ class IOProcessor:
         # ``_ioprocessors.machine`` and mutate the process-shared engine
         # (GHSA-v3qq-3xvg-m77g). Only the SCXML-visible ``location`` stays public.
         self._interpreter = interpreter
-        self._machine = machine
+        self._machine = weakref.ref(machine)
+        self._location = machine.name
 
     def __getitem__(self, name: str):
         return self
 
     @property
     def location(self):
-        return self._machine.name
+        return self._location
 
     def get(self, name: str):
         if name.startswith("_"):
@@ -149,12 +152,9 @@ class IOProcessor:
 class SessionData:
     """Per-machine runtime session state held by the interpreter."""
 
-    machine: Any
     processor: IOProcessor
+    session_id: str
     first_event_raised: bool = False
-
-    def __post_init__(self):
-        self.session_id = f"{self.machine.name}:{id(self.machine)}"
 
 
 def build_system_variables(machine, session_data: SessionData, event, event_data) -> dict:
@@ -185,18 +185,16 @@ def create_invoke_init_callable():
     ``_invoke_session`` and ``_invoke_params`` are handled before any other callbacks run,
     even for machines without a datamodel.
     """
-    initialized = False
+    initialized: WeakSet[Any] = WeakSet()
 
     def invoke_init(*args, **kwargs):
-        nonlocal initialized
-        if initialized:
-            return
-        initialized = True
         machine = kwargs.get("machine")
-        if machine is not None:
-            # Use get() not pop(): each callback receives a copy of kwargs
-            # (via EventData.extended_kwargs), so pop would be misleading.
-            machine._invoke_params = kwargs.get("_invoke_params")
-            machine._invoke_session = kwargs.get("_invoke_session")
+        if machine is None or machine in initialized:
+            return
+        initialized.add(machine)
+        # Use get() not pop(): each callback receives a copy of kwargs
+        # (via EventData.extended_kwargs), so pop would be misleading.
+        machine._invoke_params = kwargs.get("_invoke_params")
+        machine._invoke_session = kwargs.get("_invoke_session")
 
     return invoke_init

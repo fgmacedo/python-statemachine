@@ -15,6 +15,7 @@ from itertools import chain
 from typing import Any
 from urllib.parse import urlparse
 from uuid import uuid4
+from weakref import WeakSet
 
 from ..event import BoundEvent
 from ..event import Event
@@ -570,13 +571,13 @@ def create_datamodel_action_callable(action: DataModel, evaluator: Evaluator) ->
     if not data_elements:
         return None
 
-    initialized = False
+    initialized: WeakSet[Any] = WeakSet()
 
     def datamodel(*args, **kwargs):
-        nonlocal initialized
-        if initialized:
+        machine = kwargs["machine"]
+        if machine in initialized:
             return
-        initialized = True
+        initialized.add(machine)
 
         for act in data_elements:
             act(**kwargs)
