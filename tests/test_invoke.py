@@ -217,6 +217,121 @@ class TestInvokeCancelOnExit:
         assert "cancelled_state" in sm.configuration_values
 
 
+@pytest.mark.parametrize("debug", [False, True], ids=["default", "asyncio-debug"])
+class TestInvokeCancelFromAnotherThread:
+    """Leaving the state from another thread wakes the event loop that owns the task."""
+
+    async def test_sync_handler_leaves_state_while_async_handler_runs(self, debug):
+        machine_ready = threading.Event()
+        async_started = threading.Event()
+        async_cancelled = threading.Event()
+        cancelled_while_loop_idle = []
+
+        def leave_from_executor(ctx):
+            assert machine_ready.wait(timeout=5)
+            assert async_started.wait(timeout=5)
+            ctx.send("leave")
+            cancelled_while_loop_idle.append(async_cancelled.wait(timeout=2))
+
+        class SM(StateChart):
+            loading = State(initial=True, invoke=leave_from_executor)
+            left = State(final=True)
+            leave = loading.to(left)
+
+            async def on_invoke_loading(self):
+                async_started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    async_cancelled.set()
+
+        asyncio.get_running_loop().set_debug(debug)
+        sm = SM()
+        await sm.activate_initial_state()
+        tasks = [inv.task for inv in sm._engine._invoke_manager._active.values()]
+        assert len(tasks) == 2
+        machine_ready.set()
+
+        _, pending = await asyncio.wait(tasks, timeout=5)
+        await asyncio.get_running_loop().shutdown_default_executor()
+
+        assert not pending
+        assert cancelled_while_loop_idle == [True]
+        assert sm.configuration_values == {"left"}
+
+    async def test_stop_from_thread_without_running_loop(self, debug):
+        async_started = threading.Event()
+        async_cancelled = threading.Event()
+        cancelled_while_loop_idle = []
+
+        class SM(StateChart):
+            loading = State(initial=True)
+            left = State(final=True)
+            leave = loading.to(left)
+
+            async def on_invoke_loading(self):
+                async_started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    async_cancelled.set()
+
+        asyncio.get_running_loop().set_debug(debug)
+        sm = SM()
+        await sm.activate_initial_state()
+        (invocation,) = sm._engine._invoke_manager._active.values()
+
+        def stop_engine():
+            assert async_started.wait(timeout=5)
+            sm._engine.stop()
+            cancelled_while_loop_idle.append(async_cancelled.wait(timeout=2))
+
+        thread = threading.Thread(target=stop_engine, daemon=True)
+        thread.start()
+        _, pending = await asyncio.wait([invocation.task], timeout=5)
+        thread.join(timeout=5)
+
+        assert not pending
+        assert cancelled_while_loop_idle == [True]
+
+    @pytest.mark.parametrize("async_handler", [True, False], ids=["coroutine", "sync"])
+    async def test_handler_not_started_yet_never_runs(self, debug, async_handler):
+        ran = []
+
+        async def charge_async():
+            ran.append("async")
+
+        def charge_sync():
+            ran.append("sync")
+
+        class SM(StateChart):
+            idle = State(initial=True)
+            loading = State(invoke=charge_async if async_handler else charge_sync)
+            left = State(final=True)
+            start = idle.to(loading)
+            leave = loading.to(left)
+
+            async def on_start(self):
+                """Select the async engine for both handlers."""
+
+        asyncio.get_running_loop().set_debug(debug)
+        sm = SM()
+        await sm.activate_initial_state()
+        await sm.send("start")
+        (invocation,) = sm._engine._invoke_manager._active.values()
+
+        # Joining here keeps the loop busy, so the task cannot start before the state is left.
+        thread = threading.Thread(target=sm.send, args=("leave",), daemon=True)
+        thread.start()
+        thread.join(timeout=5)
+        await asyncio.wait([invocation.task], timeout=5)
+        await asyncio.get_running_loop().shutdown_default_executor()
+
+        assert sm.configuration_values == {"left"}
+        assert ran == []
+        assert invocation.terminated
+
+
 class TestInvokeSelfCancelOnDone:
     """Self-cancel — an invoke whose done.invoke exits the owning state must
     not cancel itself when it completes after the initial loop releases."""
