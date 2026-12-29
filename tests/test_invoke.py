@@ -994,6 +994,48 @@ class TestInvokeConcurrentInstanceIsolation:
         finally:
             release.set()
 
+    async def test_iinvoke_init_exception_routes_to_error_execution_without_dropping_sibling(
+        self, sm_runner
+    ):
+        sibling_ran = threading.Event()
+        errors: list[Exception] = []
+
+        class FailingInitHandler:
+            def __init__(self):
+                raise RuntimeError("init boom")
+
+            def run(self, ctx: InvokeContext):  # pragma: no cover
+                return "unreachable"
+
+        class GoodHandler:
+            def run(self, ctx: InvokeContext):
+                sibling_ran.set()
+                return "sibling_ok"
+
+        class SM(StateChart):
+            loading = State(initial=True, invoke=[FailingInitHandler, GoodHandler])
+            ready = State(final=True)
+            error_execution = loading.to.itself(internal=True, on="record_error")
+            done_invoke_loading = loading.to(ready)
+
+            def record_error(self, error=None, **kwargs):
+                if error is not None:
+                    errors.append(error)
+
+        sm = await sm_runner.start(SM)
+        deadline = time.monotonic() + 3.0
+        while (
+            not sibling_ran.is_set() or "ready" not in sm.configuration_values or not errors
+        ) and time.monotonic() < deadline:
+            await sm_runner.sleep(0.01)
+            await sm_runner.processing_loop(sm)
+
+        assert sibling_ran.is_set()
+        assert "ready" in sm.configuration_values
+        assert len(errors) == 1
+        assert isinstance(errors[0], RuntimeError)
+        assert str(errors[0]) == "init boom"
+
 
 class TestInvokeGroupOnCancelBeforeRun:
     """InvokeGroup.on_cancel() before run() is a safe no-op."""

@@ -20,7 +20,7 @@ from weakref import WeakKeyDictionary
 from ..exceptions import InvalidDefinition
 from ..statemachine import StateChart
 from .builder import DefinitionBuilder
-from .class_factory import create_machine_class_from_definition
+from .class_factory import _create_machine_class_from_definition
 from .evaluators import Evaluator
 from .invoke import Invoker
 from .model import InvokeDefinition
@@ -100,9 +100,12 @@ class Interpreter:
         return build_system_variables(machine, session_data, event, kwargs["event_data"])
 
     def _get_session(self, machine) -> SessionData:
+        session = self.sessions.get(machine)
+        if session is not None:
+            return session
         with self._sessions_lock:
             session = self.sessions.get(machine)
-            if session is None:
+            if session is None:  # pragma: no branch
                 session = SessionData(
                     processor=IOProcessor(location=machine.name),
                     session_id=f"{machine.name}:{id(machine)}",
@@ -127,8 +130,10 @@ class Interpreter:
         self, location: str, definition: dict[str, Any], *, register: bool = True
     ) -> "type[StateChart]":
         try:
-            sc_class = create_machine_class_from_definition(
-                location, register=register, **definition
+            states = definition["states"]
+            extra = {k: v for k, v in definition.items() if k != "states"}
+            sc_class = _create_machine_class_from_definition(
+                location, states, extra, register=register
             )
             if register:
                 self.scs[location] = sc_class

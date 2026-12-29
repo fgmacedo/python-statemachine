@@ -24,6 +24,8 @@ try:
 except ImportError:  # pragma: no cover
     from typing_extensions import Protocol  # type: ignore[assignment]
 
+from .event import BoundEvent
+
 if TYPE_CHECKING:
     from .callbacks import CallbackWrapper
     from .engines.base import BaseEngine
@@ -331,13 +333,23 @@ class InvokeManager:
                 event_kwargs=event_kwargs,
             )
 
+    def _enqueue_error(self, exc: Exception) -> None:
+        trigger = BoundEvent("error.execution", _sm=self.sm).build_trigger(
+            machine=self.sm, error=exc
+        )
+        self._engine.put(trigger)
+
     def _spawn_one_sync(self, callback: "CallbackWrapper", **kwargs):
         state: "State" = kwargs["state"]
         event_kwargs: dict = kwargs.get("event_kwargs", {})
 
         # Use meta.func to find the original (unwrapped) handler; the callback
         # system wraps everything in a signature_adapter closure.
-        handler = self._resolve_handler(callback.meta.func)
+        try:
+            handler = self._resolve_handler(callback.meta.func)
+        except Exception as e:
+            self._enqueue_error(e)
+            return
 
         if handler is not None and _has_async_run(handler):
             from .exceptions import InvalidDefinition
@@ -418,7 +430,11 @@ class InvokeManager:
         state: "State" = kwargs["state"]
         event_kwargs: dict = kwargs.get("event_kwargs", {})
 
-        handler = self._resolve_handler(callback.meta.func)
+        try:
+            handler = self._resolve_handler(callback.meta.func)
+        except Exception as e:
+            self._enqueue_error(e)
+            return
         ctx = self._make_context(state, event_kwargs, handler=handler)
         invocation = Invocation(invokeid=ctx.invokeid, state_id=state.id, ctx=ctx)
 

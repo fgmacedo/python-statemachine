@@ -153,42 +153,13 @@ def _parse_states(
     return (states_instances, events_definitions)
 
 
-def create_machine_class_from_definition(
+def _create_machine_class_from_definition(
     name: str,
     states: Mapping[str, "StateKwargs | StateDefinition"],
+    definition: dict[str, Any],
     *,
     register: bool = True,
-    **definition,
 ) -> "type[StateChart]":  # noqa: C901
-    """Create a StateChart class dynamically from a dictionary definition.
-
-    Args:
-        name: The class name for the generated state machine.
-        states: A mapping of state IDs to state definitions. Each state definition
-            can include ``initial``, ``final``, ``parallel``, ``name``, ``value``,
-            ``enter``/``exit`` callbacks, ``donedata``, nested ``states``,
-            ``history``, and transitions via ``on`` (event-triggered) or
-            ``transitions`` (eventless).
-        **definition: Additional keyword arguments passed to the metaclass
-            (e.g., ``validate_final_reachability=False``).
-
-    Returns:
-        A new StateChart subclass configured with the given states and transitions.
-
-    Example:
-
-    >>> machine = create_machine_class_from_definition(
-    ...     "TrafficLightMachine",
-    ...     **{
-    ...         "states": {
-    ...             "green": {"initial": True, "on": {"change": [{"target": "yellow"}]}},
-    ...             "yellow": {"on": {"change": [{"target": "red"}]}},
-    ...             "red": {"on": {"change": [{"target": "green"}]}},
-    ...         },
-    ...     }
-    ... )
-
-    """
     states_instances, events_definitions = _parse_states(states)
 
     events: dict[str, TransitionList] = {}
@@ -238,3 +209,38 @@ def create_machine_class_from_definition(
 
     attrs_mapper = {**definition, **top_level_states, **events}
     return StateMachineMetaclass(name, (StateChart,), attrs_mapper, register=register)  # type: ignore[return-value]
+
+
+def create_machine_class_from_definition(
+    name: str, states: Mapping[str, "StateKwargs | StateDefinition"], **definition
+) -> "type[StateChart]":
+    """Create a StateChart class dynamically from a dictionary definition.
+
+    Args:
+        name: The class name for the generated state machine.
+        states: A mapping of state IDs to state definitions. Each state definition
+            can include ``initial``, ``final``, ``parallel``, ``name``, ``value``,
+            ``enter``/``exit`` callbacks, ``donedata``, nested ``states``,
+            ``history``, and transitions via ``on`` (event-triggered) or
+            ``transitions`` (eventless).
+        **definition: Additional keyword arguments passed to the metaclass
+            (e.g., ``validate_final_reachability=False``).
+
+    Returns:
+        A new StateChart subclass configured with the given states and transitions.
+
+    Example:
+
+    >>> machine = create_machine_class_from_definition(
+    ...     "TrafficLightMachine",
+    ...     **{
+    ...         "states": {
+    ...             "green": {"initial": True, "on": {"change": [{"target": "yellow"}]}},
+    ...             "yellow": {"on": {"change": [{"target": "red"}]}},
+    ...             "red": {"on": {"change": [{"target": "green"}]}},
+    ...         },
+    ...     }
+    ... )
+
+    """
+    return _create_machine_class_from_definition(name, states, definition, register=True)

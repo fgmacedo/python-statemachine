@@ -32,6 +32,7 @@ import html
 import re
 import types
 from collections.abc import Callable
+from functools import partial
 from functools import partialmethod
 from inspect import isawaitable
 from typing import Any
@@ -43,9 +44,11 @@ from ..exceptions import InvalidDefinition
 from ..spec_parser import InState
 from ..spec_parser import parse_expr
 
+_SYSTEM_VARS = frozenset({"_event", "_name", "_sessionid", "_ioprocessors"})
+
 #: Attributes that must never be exposed to or overwritten by datamodel
 #: expressions (engine internals and SCXML system variables).
-protected_attrs = _event_data_kwargs | {"_sessionid", "_ioprocessors", "_name", "_event"}
+protected_attrs = _event_data_kwargs | _SYSTEM_VARS
 
 
 _COND_REPLACEMENTS = {
@@ -79,6 +82,10 @@ def _is_public_name(name: str) -> bool:
     return name not in protected_attrs and not name.startswith("_")
 
 
+def _is_resolvable_kwarg(name: str, kwargs: dict) -> bool:
+    return (name in _SYSTEM_VARS or _is_public_name(name)) and name in kwargs
+
+
 def _resolvable_model_attr(name: str, model) -> bool:
     """The secure boundary for resolving a bare name off the model.
 
@@ -105,7 +112,7 @@ def variable_hook(name: str) -> Callable:
     """
 
     def resolver(*args, **kwargs):
-        if name not in _event_data_kwargs and name in kwargs:
+        if _is_resolvable_kwarg(name, kwargs):
             return kwargs[name]
         model = kwargs["machine"].model
         if _resolvable_model_attr(name, model):
@@ -150,8 +157,10 @@ def _is_own_method(name: str, model) -> bool:
     declared = _declared(name, model)
     if declared is _MISSING:
         return False
-    while isinstance(declared, (classmethod, staticmethod, partialmethod)):
-        declared = declared.func if isinstance(declared, partialmethod) else declared.__func__
+    while isinstance(declared, (classmethod, staticmethod, partialmethod, partial)):
+        declared = (
+            declared.func if isinstance(declared, (partialmethod, partial)) else declared.__func__
+        )
     if isinstance(declared, _METHOD_TYPES):
         return True
     return (
@@ -171,7 +180,7 @@ def cond_variable_hook(name: str) -> Callable:
     """
 
     def resolver(*args, **kwargs):
-        if name not in _event_data_kwargs and name in kwargs:
+        if _is_resolvable_kwarg(name, kwargs):
             return kwargs[name]
         model = kwargs["machine"].model
         if _resolvable_model_attr(name, model):

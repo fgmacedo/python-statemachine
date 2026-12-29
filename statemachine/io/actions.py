@@ -8,14 +8,12 @@ is format-neutral: it is shared by the SCXML, JSON and YAML readers.
 
 import logging
 import re
-import threading
 import types
 from collections.abc import Callable
 from itertools import chain
 from typing import Any
 from urllib.parse import urlparse
 from uuid import uuid4
-from weakref import WeakSet
 
 from ..event import BoundEvent
 from ..event import Event
@@ -38,6 +36,7 @@ from .model import Param
 from .model import RaiseAction
 from .model import ScriptAction
 from .model import SendAction
+from .system_variables import _once_per_machine
 
 logger = logging.getLogger(__name__)
 _debug = logger.debug if logger.isEnabledFor(logging.DEBUG) else lambda *a, **k: None
@@ -562,20 +561,11 @@ def create_datamodel_action_callable(action: DataModel, evaluator: Evaluator) ->
     if not data_elements:
         return None
 
-    initialized: WeakSet[Any] = WeakSet()
-    lock = threading.Lock()
-
     def datamodel(*args, **kwargs):
-        machine = kwargs["machine"]
-        with lock:
-            if machine in initialized:
-                return
-            initialized.add(machine)
-
         for act in data_elements:
             act(**kwargs)
 
-    return datamodel
+    return _once_per_machine(datamodel)
 
 
 class ExecuteBlock(CallableAction):

@@ -1259,6 +1259,29 @@ class TestGuardOwnMethodOnly:
         sm.send("check")
         assert "passed" in _config(sm)
 
+    def test_is_own_method_unwraps_functools_partial(self):
+        from functools import partial
+
+        from statemachine.io.evaluators import _is_own_method
+
+        def _always(flag):
+            return flag
+
+        class SomeType:
+            pass
+
+        class Model:
+            cls_partial = partial(_always, True)
+            type_partial = partial(SomeType)
+
+            def __init__(self):
+                self.inst_partial = partial(_always, True)
+
+        model = Model()
+        assert _is_own_method("cls_partial", model) is True
+        assert _is_own_method("inst_partial", model) is False
+        assert _is_own_method("type_partial", model) is False
+
 
 class TestSystemVariableHardening:
     """Defense-in-depth hardening for system-variable facades, ``namelist``, and native refs."""
@@ -2038,3 +2061,185 @@ class TestInvokerCancellationAndMemoryHygiene:
         cancelled.set()
         session.send_to_parent("late", x=2)
         parent.send.assert_called_once()
+
+    @pytest.mark.parametrize("fmt", FORMATS)
+    @pytest.mark.parametrize(
+        "expr",
+        ["_invoke_session", "_invoke_session.parent", "_invoke_params", "_invokeid"],
+    )
+    def test_invoked_child_cannot_read_internal_invoke_kwargs(self, fmt, expr):
+        if fmt == "scxml":
+            doc = (
+                '<scxml xmlns="http://www.w3.org/2005/07/scxml" name="Parent" initial="working">'
+                '<datamodel><data id="secret" expr="\'intact\'"/>'
+                '<data id="child_outcome" expr="\'\'"/></datamodel>'
+                '<state id="working">'
+                '<invoke id="child" type="scxml"><content>'
+                '<scxml xmlns="http://www.w3.org/2005/07/scxml" name="Child" initial="c1">'
+                '<datamodel><data id="leaked" expr="0"/></datamodel>'
+                '<state id="c1">'
+                f'<onentry><assign location="leaked" expr="{_attr(expr)}"/></onentry>'
+                '<transition event="error.execution" target="child_failed"/>'
+                "</state>"
+                '<final id="child_failed">'
+                '<onentry><send event="child_failed" target="#_parent"/></onentry>'
+                "</final>"
+                "</scxml>"
+                "</content></invoke>"
+                '<transition event="child_failed">'
+                '<assign location="child_outcome" expr="\'failed\'"/>'
+                "</transition>"
+                '<transition event="done.invoke" target="done"/>'
+                "</state>"
+                '<final id="done"/>'
+                "</scxml>"
+            )
+        else:
+            raw = {
+                "name": "Parent",
+                "datamodel": [
+                    {"id": "secret", "expr": "'intact'"},
+                    {"id": "child_outcome", "expr": "''"},
+                ],
+                "states": {
+                    "working": {
+                        "initial": True,
+                        "invoke": [
+                            {
+                                "id": "child",
+                                "content": {
+                                    "name": "Child",
+                                    "datamodel": [{"id": "leaked", "expr": "0"}],
+                                    "states": {
+                                        "c1": {
+                                            "initial": True,
+                                            "enter": [
+                                                {"assign": {"location": "leaked", "expr": expr}}
+                                            ],
+                                            "transitions": [
+                                                {
+                                                    "event": "error.execution",
+                                                    "target": "child_failed",
+                                                }
+                                            ],
+                                        },
+                                        "child_failed": {
+                                            "final": True,
+                                            "enter": [
+                                                {
+                                                    "send": {
+                                                        "event": "child_failed",
+                                                        "target": "#_parent",
+                                                    }
+                                                }
+                                            ],
+                                        },
+                                    },
+                                },
+                            }
+                        ],
+                        "transitions": [
+                            {
+                                "event": "child_failed",
+                                "on": [
+                                    {
+                                        "assign": {
+                                            "location": "child_outcome",
+                                            "expr": "'failed'",
+                                        }
+                                    }
+                                ],
+                            },
+                            {"event": "done.invoke", "target": "done"},
+                        ],
+                    },
+                    "done": {"final": True},
+                },
+            }
+            doc = json.dumps(raw) if fmt == "json" else yaml.safe_dump(raw)
+
+        cls = load(doc, format=fmt)
+        sm = cls()
+        deadline = time.monotonic() + 3.0
+        while "done" not in _config(sm) and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        assert "done" in _config(sm)
+        assert sm.model.child_outcome == "failed"
+        assert sm.model.secret == "intact"
+
+    def test_invoker_on_finalize_does_not_unpack_model_dict(self):
+        called: list[str] = []
+
+        class Model:
+            def __init__(self):
+                self.machine = "not_the_statechart"
+                self.done_flag = 0
+                self.fn = lambda: called.append("trap") or True
+
+        errors: list[Exception] = []
+
+        class CaptureErrors:
+            def on_enter_failed(self, error=None, **kwargs):
+                if error is not None:
+                    errors.append(error)
+
+        doc = (
+            '<scxml xmlns="http://www.w3.org/2005/07/scxml" name="FinParent" initial="working">'
+            '<state id="working">'
+            '<invoke id="w" type="scxml">'
+            '<content><scxml xmlns="http://www.w3.org/2005/07/scxml" initial="f">'
+            '<final id="f"/></scxml></content>'
+            "<finalize>"
+            '<assign location="done_flag" expr="1"/>'
+            '<if cond="fn"><assign location="done_flag" expr="99"/></if>'
+            "</finalize>"
+            "</invoke>"
+            '<transition event="error.execution" target="failed"/>'
+            "</state>"
+            '<final id="failed"/>'
+            "</scxml>"
+        )
+        model = Model()
+        sm = load(doc, format="scxml")(model=model, listeners=[CaptureErrors()])
+        deadline = time.monotonic() + 3.0
+        while "failed" not in _config(sm) and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        assert called == []
+        assert model.done_flag == 1
+        assert model.machine == "not_the_statechart"
+        assert "failed" in _config(sm)
+        assert len(errors) == 1
+        assert isinstance(errors[0], TypeError)
+
+    def test_create_machine_class_from_definition_allows_register_callback_kwarg(self):
+        from statemachine.io import create_machine_class_from_definition
+
+        from statemachine import registry
+
+        ran: list[bool] = []
+
+        def on_register(self):
+            ran.append(True)
+
+        cls = create_machine_class_from_definition(
+            "AccountWithRegisterCallback",
+            states={
+                "draft": {
+                    "initial": True,
+                    "on": {"go": [{"target": "active", "on": "register"}]},
+                },
+                "active": {"final": True},
+            },
+            register=on_register,
+        )
+        try:
+            assert any(v is cls for v in registry._REGISTRY.values())
+            sm = cls()
+            sm.send("go")
+            assert ran == [True]
+            assert "active" in _config(sm)
+        finally:
+            for k in [k for k, v in registry._REGISTRY.items() if v is cls]:
+                del registry._REGISTRY[k]
