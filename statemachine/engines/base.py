@@ -626,7 +626,7 @@ class BaseEngine:
                     BoundEvent(f"done.state.{grandparent.id}", _sm=self.sm, internal=True).put(
                         *donedata_args, **donedata_kwargs
                     )
-                    if grandparent.parent is None and self._is_sole_top_level_state(grandparent):
+                    if grandparent.parent is None and self._has_single_top_level_state():
                         self._root_parallel_final_pending = grandparent
 
     def _enter_states(
@@ -976,9 +976,9 @@ class BaseEngine:
                             default_history_content,
                         )
 
-    def _is_sole_top_level_state(self, state: State) -> bool:
-        """Whether ``state`` is the only state declared at the top level of the machine."""
-        return len(self.sm.states) == 1 and self.sm.states[0] is state
+    def _has_single_top_level_state(self) -> bool:
+        """Whether the machine declares exactly one state at its top level."""
+        return len(self.sm.states) == 1
 
     def _check_root_final_state(self):
         """SCXML spec: terminate when the root configuration is final.
