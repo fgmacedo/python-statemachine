@@ -146,7 +146,7 @@ class Invoker:
         # because the child's ``__init__`` may block for an extended time when
         # there are delayed events, and ``on_event()`` needs access to the child
         # to forward events from the parent session.
-        session = _InvokeSession(parent=machine, invokeid=ctx.invokeid, cancelled=ctx.cancelled)
+        session = _InvokeSession(send=ctx.send, invokeid=ctx.invokeid, cancelled=ctx.cancelled)
         ref_setter = _ChildRefSetter(self, ctx.cancelled)
         child = child_cls(
             _invoke_params=invoke_params,
@@ -286,10 +286,15 @@ class _ChildRefSetter:
 
 
 class _InvokeSession:
-    """Holds the reference to the parent machine for ``#_parent`` routing."""
+    """Holds the sender to the parent machine for ``#_parent`` routing."""
 
-    def __init__(self, parent, invokeid: str, cancelled: "threading.Event | None" = None):
-        self._parent = parent
+    def __init__(
+        self,
+        send: "Callable[..., Any]",
+        invokeid: str,
+        cancelled: "threading.Event | None" = None,
+    ):
+        self._send = send
         self.invokeid = invokeid
         self._cancelled = cancelled
         self._pending_tasks: "set[asyncio.Future]" = set()
@@ -299,7 +304,7 @@ class _InvokeSession:
         """Send an event to the parent machine's external queue."""
         if self._cancelled is not None and self._cancelled.is_set():
             return
-        result = self._parent.send(event, _invokeid=self.invokeid, **data)
+        result = self._send(event, _invokeid=self.invokeid, **data)
         if isawaitable(result):
             task = asyncio.ensure_future(result)
             self._pending_tasks.add(task)

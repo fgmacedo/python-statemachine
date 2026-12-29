@@ -25,10 +25,14 @@ except ImportError:  # pragma: no cover
 
 from .event import BoundEvent
 from .signature import returns_coroutine
+from .utils import get_running_loop_or_none
+from .utils import is_sync_context_loop
+from .utils import run_in_loop
 
 if TYPE_CHECKING:
     from .callbacks import CallbackWrapper
     from .engines.base import BaseEngine
+    from .event_data import TriggerData
     from .state import State
     from .statemachine import StateChart
 
@@ -52,17 +56,16 @@ def _stop_child_machine(child: "StateChart | None") -> None:
 
 
 def _cancel_task(task: "asyncio.Task[Any]") -> None:
-    """Cancel a task from any thread, unless it is the task calling this function."""
-    task_loop = task.get_loop()
-    try:
-        running_loop = asyncio.get_running_loop()
-    except RuntimeError:
-        running_loop = None
+    """Cancel a task from any thread, unless it is the task calling this function.
 
-    if running_loop is not task_loop:
-        task_loop.call_soon_threadsafe(task.cancel)
-    elif task is not asyncio.current_task():
-        task.cancel()
+    A task of a closed event loop never runs again, so there is nothing to cancel.
+    """
+
+    def cancel():
+        if task is not asyncio.current_task():
+            task.cancel()
+
+    run_in_loop(task.get_loop(), cancel)
 
 
 class _InvokeCallableWrapper:
@@ -146,7 +149,10 @@ class InvokeContext:
     """The id of the state that triggered this invocation."""
 
     send: "Callable[..., None]"
-    """``send(event, **data)`` — enqueue an event on the parent machine's external queue."""
+    """``send(event, **data)`` — enqueue an event on the parent machine's external queue.
+
+    A sync handler of the async engine gets ``None`` at once, and the event loop that runs the
+    invocation processes the event. A coroutine handler can ``await`` the result."""
 
     machine: "StateChart"
     """Reference to the parent state machine."""
@@ -277,6 +283,10 @@ class InvokeManager:
         self._engine = engine
         self._active: dict[str, Invocation] = {}
         self._pending: "list[tuple[State, dict]]" = []
+        self._pending_outcomes: "dict[str, Exception | None]" = {}
+        self._pending_error_ids: "dict[int, str]" = {}
+        self._delivery_task: "asyncio.Task[None] | None" = None
+        self._latest_delivery: "asyncio.Future[object] | None" = None
 
     @property
     def _debug(self):
@@ -414,9 +424,11 @@ class InvokeManager:
                 # unrelated macrostep in progress, or stall if no macrostep is
                 # active (the internal queue is only drained within a macrostep).
                 # This matches done.invoke, which also uses the external queue.
+                self._record_outcome(ctx.invokeid, e)
                 self.sm.send("error.execution", error=e)
         else:
             if not ctx.cancelled.is_set():
+                self._record_outcome(ctx.invokeid, None)
                 self.sm.send(f"done.invoke.{ctx.invokeid}", data=result)
         finally:
             invocation.terminated = True
@@ -461,6 +473,8 @@ class InvokeManager:
         self._debug("%s invoke spawn async: %s on state %s", self._log_id, ctx.invokeid, state.id)
 
         loop = asyncio.get_running_loop()
+        if not is_sync_context_loop(loop):
+            ctx.send = self._sender_through(loop)
         task = loop.create_task(self._run_async_handler(callback, handler, ctx, invocation))
         invocation.task = task
 
@@ -501,6 +515,7 @@ class InvokeManager:
         except Exception as e:
             if not ctx.cancelled.is_set():
                 # External queue — see comment in _run_sync_handler.
+                self._record_outcome(ctx.invokeid, e)
                 await self.sm.send("error.execution", error=e)
         else:
             if not ctx.cancelled.is_set():
@@ -514,12 +529,93 @@ class InvokeManager:
                 ctx.cancelled.is_set(),
             )
 
+    def _sender_through(self, loop: asyncio.AbstractEventLoop) -> "Callable[..., Any]":
+        """Build a ``ctx.send`` whose events are processed by ``loop``.
+
+        Processed in the executor thread of a sync handler, they would create the tasks of the
+        states they enter on an event loop that stops as soon as ``send`` returns.
+        """
+
+        def send(*args, **kwargs):
+            if get_running_loop_or_none() is None and loop.is_running():
+                return self._send_to_loop(loop, *args, **kwargs)
+            return self.sm.send(*args, **kwargs)
+
+        return send
+
+    def _send_to_loop(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        /,
+        event: str,
+        *args,
+        delay: "float | None" = None,
+        send_id: "str | None" = None,
+        internal: "bool | None" = None,
+        **kwargs,
+    ) -> None:
+        # Enqueue before returning so an event sent by a sync handler stays ahead of the
+        # done.invoke or error.execution queued when the handler returns.
+        try:
+            bound = BoundEvent.for_machine(self.sm, event, delay=delay, internal=internal)
+            trigger = bound.build_trigger(*args, machine=self.sm, send_id=send_id, **kwargs)
+            future: asyncio.Future[object] = loop.create_future()
+            trigger.future = future
+            self.sm._put_nonblocking(trigger, internal=bound.internal)
+        except Exception as e:
+            run_in_loop(loop, self._report_handler_send_error, e)
+            return None
+
+        run_in_loop(loop, self._start_delivery, future)
+        return None
+
+    def _start_delivery(self, caller_future: "asyncio.Future[object]") -> None:
+        caller_future.add_done_callback(self._report_future_error)
+        self._latest_delivery = caller_future
+        if self._delivery_task is None or self._delivery_task.done():
+            self._delivery_task = asyncio.get_running_loop().create_task(self._drain_delivered())
+
+    async def _drain_delivered(self) -> None:
+        while self._latest_delivery is not None:
+            target = self._latest_delivery
+            self._latest_delivery = None
+            try:
+                await self.sm._processing_loop(target)
+            except Exception as e:
+                if not target.done() or target.exception() is not e:
+                    self._report_handler_send_error(e)
+
+    @staticmethod
+    def _report_future_error(future: "asyncio.Future[object]") -> None:
+        if not future.cancelled():
+            exc = future.exception()
+            if exc is not None:
+                InvokeManager._report_handler_send_error(exc)
+
+    @staticmethod
+    def _report_handler_send_error(exc: BaseException) -> None:
+        asyncio.get_running_loop().call_exception_handler(
+            {"message": "Error while processing an event sent by a handler", "exception": exc}
+        )
+
+    def _record_outcome(self, invokeid: str, error: "Exception | None") -> None:
+        self._pending_outcomes[invokeid] = error
+        if error is not None:
+            self._pending_error_ids[id(error)] = invokeid
+
+    def _clear_outcome(self, invokeid: str) -> "Exception | None":
+        error = self._pending_outcomes.pop(invokeid, None)
+        if error is not None:
+            self._pending_error_ids.pop(id(error), None)
+        return error
+
     async def _send_done_async(self, invokeid: str, result: Any):
         """Send ``done.invoke`` and report an error raised while processing it.
 
         The invocation's task drives the macrostep when the machine is idle, and no caller
         awaits that task, so the error goes to the event loop's exception handler.
         """
+        self._record_outcome(invokeid, None)
         try:
             await self.sm.send(f"done.invoke.{invokeid}", data=result)
         except Exception as e:
@@ -559,6 +655,26 @@ class InvokeManager:
         ):
             invocation.thread.join(timeout=2.0)
 
+        # 5) Drop any queued outcome (done.invoke or error.execution) if still pending.
+        self._drop_queued_outcome(invokeid)
+
+    def _drop_queued_outcome(self, invokeid: str) -> None:
+        if invokeid not in self._pending_outcomes:
+            return
+        error = self._clear_outcome(invokeid)
+        done_event = f"done.invoke.{invokeid}"
+
+        def is_outcome(trigger_data: "TriggerData") -> bool:
+            if trigger_data.event == done_event:
+                return True
+            return (
+                error is not None
+                and trigger_data.event == "error.execution"
+                and trigger_data.kwargs.get("error") is error
+            )
+
+        self._engine.external_queue.cancel_where(is_outcome)
+
     def send_to_child(self, invokeid: str, event: str, **data) -> bool:
         """Send an event to an invoked child session by its invokeid.
 
@@ -591,6 +707,11 @@ class InvokeManager:
         if event_name.startswith("done.invoke."):
             invokeid = event_name[len("done.invoke.") :]
             trigger_data.kwargs.setdefault("_invokeid", invokeid)
+            self._clear_outcome(invokeid)
+        elif event_name == "error.execution":
+            inv_id = self._pending_error_ids.pop(id(trigger_data.kwargs.get("error")), None)
+            if inv_id is not None:
+                self._pending_outcomes.pop(inv_id, None)
 
         for inv in list(self._active.values()):
             handler = inv._handler

@@ -395,7 +395,10 @@ the run-to-completion (RTC) guarantee while allowing safe concurrent access.
 
 - **Do not share a state machine instance across threads with the async engine**
   unless you ensure only one event loop drives the machine. The async engine is
-  designed for `asyncio` concurrency, not thread-based concurrency.
+  designed for `asyncio` concurrency, not thread-based concurrency. A `send()` from a
+  plain thread processes the event in that thread, and a coroutine invoke started there
+  does not outlive the call. `ctx.send()` from an [invoke handler](invoke.md#sending-events-from-a-handler)
+  is safe: the machine's event loop processes its events.
 - **Callbacks execute in the processing thread**, not in the thread that sent
   the event. Design callbacks accordingly (e.g., use locks if they access
   shared external state).

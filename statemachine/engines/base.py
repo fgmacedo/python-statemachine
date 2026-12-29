@@ -25,6 +25,8 @@ from ..orderedset import OrderedSet
 from ..state import HistoryState
 from ..state import State
 from ..transition import Transition
+from ..utils import reject_future
+from ..utils import resolve_future
 
 if TYPE_CHECKING:
     from ..statemachine import StateChart
@@ -122,21 +124,21 @@ class EventQueue:
         """
         with self.queue.mutex:
             for trigger_data in self.queue.queue:
-                future = trigger_data.future
-                if future is not None and not future.done():
-                    future.set_exception(exc)
+                reject_future(trigger_data.future, exc)
 
     def cancel(self, send_id: str):
-        """Cancel every trigger with this ``send_id``, and answer a caller awaiting one with
+        """Cancel every trigger with this ``send_id``."""
+        self.cancel_where(lambda trigger_data: trigger_data.send_id == send_id)
+
+    def cancel_where(self, matches: "Callable[[TriggerData], bool]"):
+        """Cancel every trigger that ``matches``, and answer a caller awaiting one with
         ``None``. Each stays where it is, so the heap keeps its order, until :meth:`is_empty`
         drops it from the head."""
         with self.queue.mutex:
             for trigger_data in self.queue.queue:
-                if trigger_data.send_id == send_id:
+                if not trigger_data.cancelled and matches(trigger_data):
                     trigger_data.cancelled = True
-                    future = trigger_data.future
-                    if future is not None and not future.done():
-                        future.set_result(None)
+                    resolve_future(trigger_data.future, None)
 
 
 _ERROR_EXECUTION = "error.execution"
@@ -196,14 +198,12 @@ class BaseEngine:
         """Drop the external events left once the machine has stopped, answering a caller
         awaiting one as the stopped machine answers a new event."""
         for trigger_data in self.external_queue.drain():
-            future = trigger_data.future
-            if future is None or future.done():
-                continue
             if self.sm.allow_event_without_transition:
-                future.set_result(None)
+                resolve_future(trigger_data.future, None)
             else:
-                future.set_exception(
-                    TransitionNotAllowed(trigger_data.event, self.sm.configuration)
+                reject_future(
+                    trigger_data.future,
+                    TransitionNotAllowed(trigger_data.event, self.sm.configuration),
                 )
 
     def cancel_event(self, send_id: str):

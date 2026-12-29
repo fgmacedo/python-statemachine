@@ -280,4 +280,18 @@ class Event(AddCallbacksMixin, str):
 
 
 class BoundEvent(Event):
-    pass
+    @classmethod
+    def for_machine(
+        cls,
+        sm: "StateChart",
+        event: str,
+        delay: "float | None" = None,
+        internal: "bool | None" = None,
+    ) -> "BoundEvent":
+        known_event = sm.__class__._events.get(event)
+        event_name = known_event.name if known_event else event
+        if delay is None:
+            delay = cast(float, known_event.delay if known_event else 0)
+        if internal is None:
+            internal = bool(known_event and known_event.internal)
+        return cls(id=event, name=event_name, delay=delay, internal=internal, _sm=sm)

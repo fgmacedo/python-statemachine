@@ -1947,10 +1947,10 @@ class TestInvokerHardeningAndLifecycle:
         child_mock._engine.stop.assert_called_once()
 
         # 4. _InvokeSession drops send_to_parent once cancelled
-        parent_mock = Mock()
-        session = _InvokeSession(parent_mock, invokeid="id1", cancelled=cancelled_ev)
+        send_mock = Mock()
+        session = _InvokeSession(send_mock, invokeid="id1", cancelled=cancelled_ev)
         session.send_to_parent("late_event")
-        parent_mock.send.assert_not_called()
+        send_mock.assert_not_called()
 
     def test_cancel_during_child_entry_stops_child_via_ref_setter(self, monkeypatch):
         from statemachine.io.invoke import _ChildRefSetter

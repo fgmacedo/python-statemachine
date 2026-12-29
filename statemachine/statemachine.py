@@ -572,15 +572,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
             See: :ref:`triggering events`.
         """
-        know_event = self.__class__._events.get(event)
-        event_name = know_event.name if know_event else event
-        if delay is None:
-            delay = cast(float, know_event.delay if know_event else 0)
-        if internal is None:
-            internal = bool(know_event and know_event.internal)
-        event_instance = BoundEvent(
-            id=event, name=event_name, delay=delay, internal=internal, _sm=self
-        )
+        event_instance = BoundEvent.for_machine(self, event, delay=delay, internal=internal)
         result = event_instance(*args, send_id=send_id, **kwargs)
         if not isawaitable(result):
             return result
