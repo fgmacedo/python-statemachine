@@ -76,17 +76,25 @@ def run_in_loop(
     return True
 
 
-def resolve_future(future: "asyncio.Future[Any] | None", result: Any) -> None:
-    """Resolve a future of any event loop, if present and not yet done."""
-    if future is not None and not future.done():
-        run_in_loop(future.get_loop(), _settle, future, future.set_result, result)
+def resolve_future(future: "Any | None", result: Any) -> None:
+    """Resolve an asyncio or sync future, if present and not yet done."""
+    if future is None or future.done():
+        return
+    get_loop = getattr(future, "get_loop", None)
+    if get_loop is not None:
+        run_in_loop(get_loop(), _settle, future, future.set_result, result)
+    else:
+        future._set_result(result)
 
 
-def reject_future(future: "asyncio.Future[Any] | None", exc: BaseException) -> bool:
-    """Reject a future of any event loop; returns whether its loop accepted the rejection."""
+def reject_future(future: "Any | None", exc: BaseException) -> bool:
+    """Reject an asyncio or sync future; returns whether it accepted the rejection."""
     if future is None or future.done():
         return False
-    return run_in_loop(future.get_loop(), _settle, future, future.set_exception, exc)
+    get_loop = getattr(future, "get_loop", None)
+    if get_loop is not None:
+        return run_in_loop(get_loop(), _settle, future, future.set_exception, exc)
+    return bool(future._set_exception(exc))
 
 
 def _settle(future: "asyncio.Future[Any]", setter: "Callable[[Any], None]", value: Any) -> None:

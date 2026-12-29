@@ -1,7 +1,12 @@
+import weakref
 from collections.abc import Callable
 from itertools import chain
+from threading import Lock
+from threading import Timer
+from threading import current_thread
 from time import monotonic
-from time import sleep
+from typing import TYPE_CHECKING
+from typing import Any
 
 from statemachine.event import BoundEvent
 from statemachine.orderedset import OrderedSet
@@ -9,13 +14,66 @@ from statemachine.orderedset import OrderedSet
 from ..event_data import TriggerData
 from ..exceptions import InvalidDefinition
 from ..exceptions import TransitionNotAllowed
+from ..factory import validate_sync_delay_mode
+from ..future import EventFuture
 from ..state import State
 from ..transition import Transition
+from ..utils import reject_future
+from ..utils import resolve_future
 from .base import BaseEngine
 from .base import _processing_step
+from .base import _running_engine
+
+if TYPE_CHECKING:
+    from ..statemachine import StateChart
+
+
+def _cancel_trigger(
+    engine_ref: "Callable[[], SyncEngine | None]",
+    trigger_ref: "Callable[[], TriggerData | None]",
+) -> None:
+    engine = engine_ref()
+    trigger = trigger_ref()
+    if engine is not None and trigger is not None:
+        engine._on_future_cancelled(trigger)
+
+
+def _is_reentrant_engine(engine_ref: "Callable[[], SyncEngine | None]") -> bool:
+    engine = engine_ref()
+    return engine is not None and _running_engine.get() is engine
+
+
+def _fire_scheduled_timer(engine_ref: "Callable[[], SyncEngine | None]") -> None:
+    engine = engine_ref()
+    if engine is not None:
+        engine._on_timer_fired(current_thread())
 
 
 class SyncEngine(BaseEngine):
+    def __init__(self, sm: "StateChart"):
+        super().__init__(sm)
+        self._delay_mode: str = validate_sync_delay_mode(sm.sync_delay_mode)
+        self._timer_lock = Lock()
+        self._timer: "Timer | None" = None
+        self._timer_due: "float | None" = None
+
+    def put(self, trigger_data: TriggerData, internal: bool = False):
+        if (
+            self._delay_mode != "block"
+            and not internal
+            and trigger_data.future is None
+            and trigger_data.event is not None
+            and trigger_data.event.delay > 0
+        ):
+            engine_ref = weakref.ref(self)
+            trigger_ref = weakref.ref(trigger_data)
+            trigger_data.future = EventFuture(
+                on_cancel=lambda: _cancel_trigger(engine_ref, trigger_ref),
+                is_reentrant=lambda: _is_reentrant_engine(engine_ref),
+                can_wait=self._delay_mode == "thread",
+            )
+        super().put(trigger_data, internal=internal)
+
     def start(self, **kwargs):
         if self.sm.current_state_value is not None:
             return
@@ -45,7 +103,16 @@ class SyncEngine(BaseEngine):
                 self._processing.release()
         return self.processing_loop()
 
-    def processing_loop(self):
+    def process_due_events(self):
+        """Process every queued external event whose delay has already elapsed without blocking."""
+        return self.processing_loop(wait_for_delays=False)
+
+    def processing_loop(
+        self,
+        caller_future: "EventFuture[Any] | None" = None,
+        *,
+        wait_for_delays: bool = True,
+    ):
         """Process event triggers.
 
         The event is put on a queue, and only the first event will have the result collected.
@@ -55,43 +122,97 @@ class SyncEngine(BaseEngine):
             will be processed sequentially (and not nested).
 
         """
-        # We make sure that only the first event enters the processing critical section,
-        # next events will only be put on the queue and processed by the same loop.
-        if not self._processing.acquire(blocking=False):
-            return None
+        should_block = wait_for_delays and self._delay_mode == "block"
+        first_result = self._sentinel
+        while True:
+            # We make sure that only the first event enters the processing critical section,
+            # next events will only be put on the queue and processed by the same loop.
+            if not self._processing.acquire(blocking=False):
+                break
 
-        # We will collect the first result as the processing result to keep backwards compatibility
-        # so we need to use a sentinel object instead of `None` because the first result may
-        # be also `None`, and on this case the `first_result` may be overridden by another result.
+            try:
+                loop_result = self._run_processing_loop(should_block=should_block)
+                if first_result is self._sentinel:
+                    first_result = loop_result
+            finally:
+                self._processing.release()
+
+            if not self.running:
+                self._drop_external_events()
+                self._sync_timer()
+                break
+
+            next_due = self.external_queue.next_execution_time()
+            if next_due is None:
+                self._sync_timer()
+                break
+
+            if next_due <= monotonic():
+                continue
+
+            self._sync_timer()
+            break
+
+        if caller_future is not None:
+            return caller_future
+        return first_result if first_result is not self._sentinel else None
+
+    def _run_processing_loop(self, *, should_block: bool):
         self._debug("%s Processing loop started: %s", self._log_id, self.sm.current_state_value)
         first_result = self._sentinel
-        try:
-            with _processing_step(self):
+        active: list[Any] = [None, None]
+        with _processing_step(self):
+            try:
                 took_events = True
                 while took_events and self.running:
                     self.clear_cache()
-                    try:
-                        took_events = self._run_macrostep()
-                        # Spawn invoke handlers for states entered during this macrostep.
-                        self._invoke_manager.spawn_pending_sync()
-                    except Exception:
-                        self.clear()
-                        raise
+                    took_events = self._run_macrostep()
+                    # Spawn invoke handlers for states entered during this macrostep.
+                    self._invoke_manager.spawn_pending_sync()
                     self._check_root_final_state()
                     if not self.running:
+                        self._drop_external_events()
+                        if active[0] is not None:
+                            resolve_future(active[0], active[1])
+                            active[0] = None
+                            active[1] = None
                         break
 
+                    if active[0] is not None:
+                        resolve_future(active[0], active[1])
+                        active[0] = None
+                        active[1] = None
+
                     took_external_events, first_result = self._take_due_external_event(
-                        first_result
+                        first_result, active, should_block=should_block
                     )
                     took_events = took_events or took_external_events
 
                 if not self.running:
                     self._drop_external_events()
-        finally:
-            self._processing.release()
+                if active[0] is not None:
+                    resolve_future(active[0], active[1])
+                    active[0] = None
+                    active[1] = None
+            except Exception as exc:
+                pending = self.external_queue.drain()
+                self.internal_queue.clear()
+                self._cancel_timer()
+                has_unfutured_pending = any(trigger.future is None for trigger in pending)
+                for trigger in pending:
+                    reject_future(trigger.future, exc)
+                step_future = active[0]
+                active[0] = None
+                active[1] = None
+                rejected_step = reject_future(step_future, exc)
+                step_future = None
+                if not rejected_step or has_unfutured_pending:
+                    raise
+            finally:
+                self.clear_cache()
+
         self._debug("%s Processing loop ended", self._log_id)
-        return first_result if first_result is not self._sentinel else None
+        return first_result
 
     def _run_macrostep(self) -> bool:
         """Take eventless transitions and internal events until neither enables a transition.
@@ -120,38 +241,54 @@ class SyncEngine(BaseEngine):
                 took_events = True
                 self.microstep(list(enabled_transitions), internal_event)
 
-    def _take_due_external_event(self, first_result):
+    def _take_due_external_event(self, first_result, active: list[Any], *, should_block: bool):
         """Take the external event at the head of the queue, if it is due.
 
         One at a time, so the macrostep that follows runs the internal events and eventless
         transitions it enabled before the next external event is taken.
 
-        Returns whether the queue held an event, and ``first_result`` updated with the result
-        of the first event that enabled a transition.
+        Returns whether the loop should continue, and ``first_result`` updated with the result
+        of the first non-futured event that enabled a transition.
         """
-        self._debug("%s Macrostep %d: external queue", self._log_id, self._macrostep_count)
-        if self.external_queue.is_empty():
-            return False, first_result
+        while True:
+            self._debug("%s Macrostep %d: external queue", self._log_id, self._macrostep_count)
+            if self.external_queue.is_empty():
+                return False, first_result
 
-        self.clear_cache()
-        external_event = self.external_queue.pop_due(monotonic())
-        if external_event is None:
-            sleep(self.sm._loop_sleep_in_ms)
+            now = monotonic()
+            external_event, next_due = self.external_queue.pop_due_or_next(now)
+            if external_event is None:
+                if next_due is None:
+                    return False, first_result
+                if should_block:
+                    remaining = max(0.0, next_due - now)
+                    self.external_queue.wait_until(next_due, remaining, lambda: not self.running)
+                    return True, first_result
+                return False, first_result
+
+            if isinstance(external_event.future, EventFuture):
+                if not external_event.future._set_running():
+                    continue
+
+            self.clear_cache()
+            self._macrostep_count += 1
+            self._microstep_count = 0
+            self._debug(
+                "%s macrostep %d: event=%s",
+                self._log_id,
+                self._macrostep_count,
+                external_event.event,
+            )
+
+            active[0] = external_event.future
+            active[1] = None
+            external_event.future = None
+            result = self._take_external_event(external_event)
+            if result is not self._sentinel:
+                active[1] = result
+            if active[0] is None and first_result is self._sentinel:
+                first_result = result
             return True, first_result
-
-        self._macrostep_count += 1
-        self._microstep_count = 0
-        self._debug(
-            "%s macrostep %d: event=%s",
-            self._log_id,
-            self._macrostep_count,
-            external_event.event,
-        )
-
-        result = self._take_external_event(external_event)
-        if first_result is self._sentinel:
-            first_result = result
-        return True, first_result
 
     def _take_external_event(self, external_event: TriggerData):
         """Run one external event.
@@ -168,13 +305,69 @@ class SyncEngine(BaseEngine):
                 raise TransitionNotAllowed(external_event.event, self.sm.configuration)
             return self._sentinel
 
+        return self.microstep(list(enabled_transitions), external_event)
+
+    def _on_timer_fired(self, timer: object) -> None:
+        if not self.running:
+            return
+        with self._timer_lock:
+            if self._timer is timer:
+                self._timer = None
+                self._timer_due = None
+        self.processing_loop()
+
+    def _sync_timer(self) -> None:
+        """Atomically align the active timer with the earliest pending external trigger."""
+        if self._delay_mode != "thread":
+            return
+        with self._timer_lock:
+            next_due = self.external_queue.next_execution_time() if self.running else None
+            if next_due is None:
+                if self._timer is not None:
+                    self._timer.cancel()
+                    self._timer = None
+                    self._timer_due = None
+                return
+            if self._timer is not None and self._timer_due == next_due:
+                return
+            if self._timer is not None:
+                self._timer.cancel()
+            delay_s = max(0.0, next_due - monotonic())
+            timer = Timer(delay_s, _fire_scheduled_timer, args=(weakref.ref(self),))
+            timer.daemon = True
+            self._timer = timer
+            self._timer_due = next_due
+            timer.start()
+
+    def _cancel_timer(self) -> None:
+        if self._delay_mode != "thread":
+            return
+        with self._timer_lock:
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+                self._timer_due = None
+
+    def _on_future_cancelled(self, trigger_data: TriggerData) -> None:
+        if self.external_queue.cancel_trigger(trigger_data):
+            self._sync_timer()
+
+    def cancel_event(self, send_id: str):
+        if self.external_queue.cancel(send_id):
+            self._sync_timer()
+
+    def stop(self):
+        super().stop()
+        self._cancel_timer()
+        self._drop_external_events()
+
+    def __del__(self):
         try:
-            return self.microstep(list(enabled_transitions), external_event)
-        except Exception:
-            # We clear the queue as we don't have an expected behavior
-            # and cannot keep processing
-            self.clear()
-            raise
+            self._cancel_timer()
+            self._drop_external_events()
+        except Exception:  # pragma: no cover - defensive during interpreter shutdown
+            pass
+        super().__del__()
 
     def select_eventless_transitions(self, trigger_data: TriggerData):
         """

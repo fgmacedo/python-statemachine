@@ -144,10 +144,81 @@ which takes no time, so any delay on an internal event, given or declared, raise
 `send(..., delay=...)` on an event declared `internal=True`. An explicit `delay=0` overrides a
 declared delay.
 
+#### Sync delay modes (`sync_delay_mode`)
+
+In the async engine, delays yield to the `asyncio` event loop. In the sync engine there is
+no ambient event loop, so `StateChart.sync_delay_mode` selects how `delay > 0` is handled:
+
+| `sync_delay_mode` | Behavior on `delay > 0` | Return value | Best for |
+|---|---|---|---|
+| `"block"` *(default)* | Calling thread waits on a condition variable until due (wakes immediately on cancel/earlier event) | Transition result | Single-threaded scripts, Django/SQLite models, SCXML batch runs |
+| `"thread"` | Schedules a daemon `threading.Timer` and returns immediately | {class}`~statemachine.future.EventFuture` | Non-blocking sync machines needing autonomous timers and single-threaded cancellation |
+| `"defer"` | Enqueues the trigger without threads and returns immediately; pump due events via `sm.process_due_events()` | {class}`~statemachine.future.EventFuture` | Deterministic unit tests, simulated clocks, GUI/game loops, Django/SQLite |
+
+In `"block"` mode (the default), a single thread calling `sm.send("timeout", delay=5000)`
+blocks until the 5 seconds elapse, so it cannot call `sm.cancel_event()` on the next line
+from the same thread. Set `sync_delay_mode = "thread"` (or `"defer"`) for non-blocking sync
+delays, or use {ref}`timeout` for state-scoped timeouts:
+
+```py
+>>> from statemachine import EventFuture, State, StateChart
+
+>>> class NonBlockingTimeout(StateChart):
+...     sync_delay_mode = "thread"
+...
+...     waiting = State(initial=True)
+...     done = State(final=True)
+...     timed_out = State(final=True)
+...
+...     ack = waiting.to(done)
+...     expire = waiting.to(timed_out)
+...
+...     def on_enter_waiting(self):
+...         self._timeout = self.send("expire", delay=5000)
+...
+...     def on_exit_waiting(self):
+...         self._timeout.cancel()
+
+>>> sm = NonBlockingTimeout()  # returns immediately
+>>> sm.waiting.is_active
+True
+>>> isinstance(sm._timeout, EventFuture)
+True
+>>> sm.send("ack")
+>>> sm.done.is_active
+True
+
+```
+
+With `sync_delay_mode = "defer"`, no background thread is created and due events run when
+you call `sm.process_due_events()` (or on the next `sm.send()` once due):
+
+```py
+>>> class DeferredMachine(StateChart):
+...     sync_delay_mode = "defer"
+...
+...     idle = State(initial=True)
+...     done = State(final=True)
+...     finish = idle.to(done, on=lambda: "finished")
+
+>>> sm = DeferredMachine()
+>>> future = sm.send("finish", delay=5000)
+>>> future.done()
+False
+>>> future.cancel()
+True
+>>> future.cancelled()
+True
+
+```
+
 ```{note}
-The delay is **blocking** in the sync engine: the processing loop sleeps until the
-delay elapses, holding the calling thread. In the async engine, delays are scheduled
-with `asyncio` and do not block the event loop.
+In `"thread"` mode, delayed transition callbacks run on a background timer thread. Avoid
+`"thread"` when callbacks touch thread-affine resources such as SQLite connections
+(`check_same_thread=True`), Django `transaction.atomic()` blocks, or GUI widgets; prefer
+`"defer"` or the async engine instead. On `StateMachine` (`catch_errors_as_events=False`),
+an exception raised by a delayed event is delivered to `future.result()`, or forwarded to
+`threading.excepthook` if the returned `EventFuture` is discarded.
 ```
 
 

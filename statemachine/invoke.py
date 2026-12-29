@@ -14,6 +14,7 @@ from concurrent.futures import Future
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from dataclasses import field
+from time import monotonic
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import runtime_checkable
@@ -53,6 +54,31 @@ def _stop_child_machine(child: "StateChart | None") -> None:
     if child is None:
         return
     child._engine.stop()
+
+
+def _wait_for_child_completion(child: "StateChart", cancelled: threading.Event) -> None:
+    """Keep an invoked child alive while it has pending delayed events."""
+    engine = child._engine
+    while not child.is_terminated and not cancelled.is_set():
+        if not engine._processing.acquire(timeout=0.01):
+            continue
+        try:
+            next_due = engine.external_queue.next_execution_time()
+        finally:
+            engine._processing.release()
+        if child.is_terminated or cancelled.is_set() or next_due is None:
+            return
+        remaining = next_due - monotonic()
+        if remaining <= 0:
+            child.process_due_events()
+            if not child.is_terminated and not cancelled.is_set():
+                engine.external_queue.wait_until(
+                    next_due, 0.005, lambda: child.is_terminated or cancelled.is_set()
+                )
+            continue
+        engine.external_queue.wait_until(
+            next_due, remaining, lambda: child.is_terminated or cancelled.is_set()
+        )
 
 
 def _cancel_task(task: "asyncio.Task[Any]") -> None:
@@ -188,16 +214,32 @@ class StateChartInvoker:
     def __init__(self, child_class: "type[StateChart]"):
         self._child_class = child_class
         self._child: "StateChart | None" = None
+        self._cancelled: bool = False
+        self._lock = threading.Lock()
 
-    def run(self, _ctx: "InvokeContext") -> Any:
-        self._child = self._child_class()
-        # The child machine starts automatically in its constructor.
-        # If it has final states, it will terminate on its own.
+    def _attach_child(self, child: "StateChart", cancelled: threading.Event) -> bool:
+        with self._lock:
+            is_cancelled = self._cancelled or cancelled.is_set()
+            self._child = None if is_cancelled else child
+        if is_cancelled:
+            _stop_child_machine(child)
+            return False
+        return True
+
+    def run(self, ctx: "InvokeContext") -> Any:
+        if ctx.cancelled.is_set():
+            return None
+        child = self._child_class()
+        if self._attach_child(child, ctx.cancelled):
+            _wait_for_child_completion(child, ctx.cancelled)
         return None
 
     def on_cancel(self):
-        _stop_child_machine(self._child)
-        self._child = None
+        with self._lock:
+            self._cancelled = True
+            child = self._child
+            self._child = None
+        _stop_child_machine(child)
 
 
 class InvokeGroup:
