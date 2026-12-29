@@ -21,6 +21,7 @@ from ..event import Event
 from ..event import raise_delayed_internal
 from ..statemachine import StateChart
 from .evaluators import Evaluator
+from .evaluators import _is_public_name
 from .evaluators import protected_attrs
 from .model import Action
 from .model import AssignAction
@@ -36,6 +37,7 @@ from .model import Param
 from .model import RaiseAction
 from .model import ScriptAction
 from .model import SendAction
+from .system_variables import _once_per_machine
 
 logger = logging.getLogger(__name__)
 _debug = logger.debug if logger.isEnabledFor(logging.DEBUG) else lambda *a, **k: None
@@ -373,7 +375,7 @@ def _resolve_event_and_params(action: SendAction, evaluator: Evaluator, **kwargs
     event = action.event or evaluator.compile_value(action.eventexpr)(**kwargs)  # type: ignore[arg-type]
     names = []
     for name in (action.namelist or "").strip().split():
-        if not hasattr(machine.model, name):
+        if not _is_public_name(name) or not hasattr(machine.model, name):
             raise NameError(f"Namelist variable '{name}' not found on model")
         names.append(Param(name=name, expr=name))
     params_values = {}
@@ -570,18 +572,11 @@ def create_datamodel_action_callable(action: DataModel, evaluator: Evaluator) ->
     if not data_elements:
         return None
 
-    initialized = False
-
     def datamodel(*args, **kwargs):
-        nonlocal initialized
-        if initialized:
-            return
-        initialized = True
-
         for act in data_elements:
             act(**kwargs)
 
-    return datamodel
+    return _once_per_machine(datamodel)
 
 
 class ExecuteBlock(CallableAction):

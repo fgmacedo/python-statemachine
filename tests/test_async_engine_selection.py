@@ -63,6 +63,14 @@ class SyncGuards:
         return True
 
 
+@pytest.fixture()
+def recwarn(recwarn):
+    """Record only the warnings of the test, not those of garbage earlier tests left behind."""
+    gc.collect()
+    recwarn.clear()
+    return recwarn
+
+
 def statechart_with(**guard):
     class Door(StateChart):
         closed = State(initial=True)
@@ -439,17 +447,25 @@ class TestRestrictedDocumentGuards:
         assert sm.model.x == 0
         assert list(sm.configuration_values) == ["failed"]
 
-    def test_async_callable_behind_getattr(self, running_loop):
+    def test_async_callable_behind_getattr_not_called(self, running_loop):
+        called = []
+
+        class Target:
+            async def is_locked(self):
+                called.append(True)
+                return True
+
         class Proxy:
             state = None
 
             def __getattr__(self, name):
-                return getattr(Guards(), name)
+                return getattr(Target(), name)
 
         cls = document(cond="not is_locked")
         assert_guard(
-            lambda: cls(Proxy()), engine=AsyncEngine, passes=False, running_loop=running_loop
+            lambda: cls(Proxy()), engine=SyncEngine, passes=False, running_loop=running_loop
         )
+        assert called == []
 
     def test_async_property_behind_getattr_no_coroutine_leak(self, running_loop, recwarn):
         class Proxy:
@@ -523,14 +539,25 @@ class TestRestrictedDocumentGuards:
             running_loop=running_loop,
         )
 
-        mock_model = Guards()
-        mock_model.allowed = AsyncMock(return_value=False)
+        class MockModel(Guards):
+            allowed = AsyncMock(return_value=False)
+
         assert_guard(
-            lambda: cls(mock_model),
+            lambda: cls(MockModel()),
             engine=AsyncEngine,
             passes=False,
             running_loop=running_loop,
         )
+
+        instance_mock = Guards()
+        instance_mock.allowed = AsyncMock(return_value=False)
+        assert_guard(
+            lambda: cls(instance_mock),
+            engine=SyncEngine,
+            passes=False,
+            running_loop=running_loop,
+        )
+        instance_mock.allowed.assert_not_called()
 
     def test_async_callable_instance_in_restricted_guard_and_property(self, running_loop):
         class AsyncCheck:
@@ -671,20 +698,28 @@ class TestRestrictedDocumentGuards:
             lambda: cls(Guards()), engine=AsyncEngine, passes=True, running_loop=running_loop
         )
 
-    def test_async_callable_in_slot(self, running_loop):
+    def test_async_callable_in_slot_not_called(self, running_loop):
+        called = []
+
+        class Target:
+            async def is_open(self):
+                called.append(True)
+                return True
+
         class Slotted:
             __slots__ = ("allowed", "state")
 
         def model():
             slotted = Slotted()
             slotted.state = None
-            slotted.allowed = Guards().is_open
+            slotted.allowed = Target().is_open
             return slotted
 
         cls = document(cond="allowed")
         assert_guard(
-            lambda: cls(model()), engine=AsyncEngine, passes=False, running_loop=running_loop
+            lambda: cls(model()), engine=SyncEngine, passes=False, running_loop=running_loop
         )
+        assert called == []
 
     @pytest.mark.parametrize("slot", ["cond", "unless"])
     def test_datamodel_variable_shadows_async_callable(self, slot):

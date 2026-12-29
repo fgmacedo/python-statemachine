@@ -412,6 +412,49 @@ class TestInvokeErrorHandling:
         assert errors == [True]
         assert "error_state" in sm.configuration_values
 
+    async def test_error_in_iinvoke_init_routes_to_error_execution_and_keeps_sibling(
+        self, sm_runner
+    ):
+        caught: list[Exception] = []
+        sibling_ran = threading.Event()
+
+        class BrokenInvoker:
+            def __init__(self):
+                raise RuntimeError("init boom")
+
+            def run(self, ctx):  # pragma: no cover
+                return None
+
+        def sibling_worker():
+            sibling_ran.set()
+            return "sibling_ok"
+
+        class SM(StateChart):
+            idle = State(initial=True)
+            loading = State(invoke=[BrokenInvoker, sibling_worker])
+            done = State(final=True)
+
+            start = idle.to(loading)
+            error_execution = loading.to.itself(internal=True, on="record_error")
+            done_invoke_loading = loading.to(done)
+
+            def record_error(self, error=None, **kwargs):
+                if error is not None:
+                    caught.append(error)
+
+        sm = await sm_runner.start(SM)
+        await sm_runner.send(sm, "start")
+        deadline = time.monotonic() + 3.0
+        while "done" not in sm.configuration_values and time.monotonic() < deadline:
+            await sm_runner.sleep(0.02)
+            await sm_runner.processing_loop(sm)
+
+        assert sibling_ran.is_set()
+        assert "done" in sm.configuration_values
+        assert len(caught) == 1
+        assert isinstance(caught[0], RuntimeError)
+        assert str(caught[0]) == "init boom"
+
 
 @pytest.fixture()
 def thread_errors(monkeypatch) -> "list[BaseException]":
@@ -1087,6 +1130,39 @@ class TestResolveHandler:
         resolved = InvokeManager._resolve_handler(ChildMachine)
         assert isinstance(resolved, StateChartInvoker)
 
+    def test_bare_iinvoke_class_instantiates_fresh_each_call(self):
+        from statemachine.invoke import InvokeManager
+
+        class MyHandler:
+            def run(self, ctx):
+                return "result"
+
+        first = InvokeManager._resolve_handler(MyHandler)
+        second = InvokeManager._resolve_handler(MyHandler)
+        assert isinstance(first, MyHandler)
+        assert isinstance(second, MyHandler)
+        assert first is not second
+
+    def test_plain_class_returns_none(self):
+        from statemachine.invoke import InvokeManager
+
+        class PlainClass:
+            pass
+
+        assert InvokeManager._resolve_handler(PlainClass) is None
+
+    def test_invoke_group_returns_fresh_instance_each_call(self):
+        from statemachine.invoke import InvokeGroup
+        from statemachine.invoke import InvokeManager
+
+        group = invoke_group(lambda: 1)
+        first = InvokeManager._resolve_handler(group)
+        second = InvokeManager._resolve_handler(group)
+        assert isinstance(first, InvokeGroup)
+        assert isinstance(second, InvokeGroup)
+        assert first is not group
+        assert first is not second
+
     def test_plain_callable_returns_none(self):
         from statemachine.invoke import InvokeManager
 
@@ -1096,42 +1172,8 @@ class TestResolveHandler:
         assert InvokeManager._resolve_handler(my_func) is None
 
 
-class TestInvokeCallableWrapperOnCancel:
-    """_InvokeCallableWrapper.on_cancel() edge cases."""
-
-    def test_on_cancel_non_class_instance_with_on_cancel(self):
-        """Non-class handler (already instantiated) delegates on_cancel."""
-        from statemachine.invoke import _InvokeCallableWrapper
-
-        cancel_called = []
-
-        class MyHandler:
-            def run(self, ctx):
-                return "result"
-
-            def on_cancel(self):
-                cancel_called.append(True)
-
-        handler = MyHandler()
-        wrapper = _InvokeCallableWrapper(handler)
-        # _instance is None, _is_class is False → falls through to _invoke_handler
-        wrapper.on_cancel()
-        assert cancel_called == [True]
-
-    def test_on_cancel_class_not_yet_instantiated(self):
-        """Class handler not yet instantiated — on_cancel is a no-op."""
-        from statemachine.invoke import _InvokeCallableWrapper
-
-        class MyHandler:
-            def run(self, ctx):
-                return "result"
-
-            def on_cancel(self):
-                raise RuntimeError("should not be called")
-
-        wrapper = _InvokeCallableWrapper(MyHandler)
-        # _instance is None, _is_class is True → early return
-        wrapper.on_cancel()  # should not raise
+class TestInvokeCallableWrapperCall:
+    """_InvokeCallableWrapper.__call__ returns the wrapped handler."""
 
     def test_callable_wrapper_call_returns_handler(self):
         """__call__ returns the original handler (used by callback system for resolution)."""
@@ -1143,6 +1185,121 @@ class TestInvokeCallableWrapperOnCancel:
 
         wrapper = _InvokeCallableWrapper(MyHandler)
         assert wrapper() is MyHandler
+
+
+class TestInvokeConcurrentInstanceIsolation:
+    """Concurrent StateChart instances do not share IInvoke or InvokeGroup runtime state."""
+
+    async def test_concurrent_iinvoke_class_cancel_isolated(self, sm_runner):
+        started = []
+        cancelled = []
+        release = threading.Event()
+        both_started = threading.Event()
+        lock = threading.Lock()
+
+        class TrackedWorker:
+            def __init__(self):
+                self.label = None
+
+            def run(self, ctx: InvokeContext):
+                self.label = ctx.machine.model.label
+                with lock:
+                    started.append(self.label)
+                    if len(started) == 2:
+                        both_started.set()
+                while not ctx.cancelled.is_set() and not release.is_set():
+                    ctx.cancelled.wait(0.01)
+                return (self.label, ctx.cancelled.is_set())
+
+            def on_cancel(self):
+                with lock:
+                    cancelled.append(self.label)
+
+        class SM(StateChart):
+            loading = State(initial=True, invoke=TrackedWorker)
+            ready = State(final=True)
+            stopped = State(final=True)
+            done_invoke_loading = loading.to(ready)
+            cancel = loading.to(stopped)
+
+            def on_enter_ready(self, data=None, **kwargs):
+                self.result = data
+
+        class Model:
+            def __init__(self, label: str):
+                self.label = label
+
+        sm1 = await sm_runner.start(SM, model=Model("m1"))
+        sm2 = await sm_runner.start(SM, model=Model("m2"))
+        try:
+            deadline = time.monotonic() + 3.0
+            while not both_started.is_set() and time.monotonic() < deadline:
+                await sm_runner.sleep(0.01)
+            assert both_started.is_set()
+
+            await sm_runner.send(sm1, "cancel")
+            assert "stopped" in sm1.configuration_values
+            assert "loading" in sm2.configuration_values
+            assert cancelled == ["m1"]
+
+            release.set()
+            deadline = time.monotonic() + 3.0
+            while "ready" not in sm2.configuration_values and time.monotonic() < deadline:
+                await sm_runner.sleep(0.02)
+                await sm_runner.processing_loop(sm2)
+
+            assert "ready" in sm2.configuration_values
+            assert sm2.result == ("m2", False)
+        finally:
+            release.set()
+
+    async def test_concurrent_invoke_group_cancel_isolated(self, sm_runner):
+        started_count = 0
+        both_started = threading.Event()
+        release = threading.Event()
+        lock = threading.Lock()
+
+        def worker():
+            nonlocal started_count
+            with lock:
+                started_count += 1
+                if started_count == 2:
+                    both_started.set()
+            release.wait(timeout=5.0)
+            return "ok"
+
+        class SM(StateChart):
+            loading = State(initial=True, invoke=invoke_group(worker))
+            ready = State(final=True)
+            stopped = State(final=True)
+            done_invoke_loading = loading.to(ready)
+            cancel = loading.to(stopped)
+
+            def on_enter_ready(self, data=None, **kwargs):
+                self.result = data
+
+        sm1 = await sm_runner.start(SM)
+        sm2 = await sm_runner.start(SM)
+        try:
+            deadline = time.monotonic() + 3.0
+            while not both_started.is_set() and time.monotonic() < deadline:
+                await sm_runner.sleep(0.01)
+            assert both_started.is_set()
+
+            await sm_runner.send(sm1, "cancel")
+            assert "stopped" in sm1.configuration_values
+            assert "loading" in sm2.configuration_values
+
+            release.set()
+            deadline = time.monotonic() + 3.0
+            while "ready" not in sm2.configuration_values and time.monotonic() < deadline:
+                await sm_runner.sleep(0.02)
+                await sm_runner.processing_loop(sm2)
+
+            assert "ready" in sm2.configuration_values
+            assert sm2.result == ["ok"]
+        finally:
+            release.set()
 
 
 class TestInvokeGroupOnCancelBeforeRun:

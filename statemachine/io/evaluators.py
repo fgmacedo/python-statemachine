@@ -31,8 +31,10 @@ import ast
 import builtins
 import html
 import re
+import types
 from collections.abc import Callable
 from collections.abc import Collection
+from functools import partial
 from functools import partialmethod
 from inspect import iscoroutine
 from inspect import ismemberdescriptor
@@ -48,9 +50,11 @@ from ..spec_parser import InState
 from ..spec_parser import awaited_in_guard
 from ..spec_parser import parse_expr
 
+_SYSTEM_VARS = frozenset({"_event", "_name", "_sessionid", "_ioprocessors"})
+
 #: Attributes that must never be exposed to or overwritten by datamodel
 #: expressions (engine internals and SCXML system variables).
-protected_attrs = _event_data_kwargs | {"_sessionid", "_ioprocessors", "_name", "_event"}
+protected_attrs = _event_data_kwargs | _SYSTEM_VARS
 
 
 _COND_REPLACEMENTS = {
@@ -97,16 +101,27 @@ def _declared(name: str, obj) -> Any:
     return _MISSING
 
 
-def _is_async_value(value: Any) -> bool:
-    return callable(value) and returns_coroutine(value)
+def _unwrap_declared(value: Any) -> Any:
+    while isinstance(value, (classmethod, staticmethod, partialmethod, partial)):
+        value = value.func if isinstance(value, (partialmethod, partial)) else value.__func__
+    return value
+
+
+def _is_callable_declaration(declared: Any) -> bool:
+    if isinstance(declared, _METHOD_TYPES):
+        return True
+    return (
+        callable(declared)
+        and not isinstance(declared, type)
+        and not hasattr(type(declared), "__get__")
+    )
 
 
 def _is_async_declared(value: Any) -> bool:
-    while isinstance(value, (classmethod, staticmethod, partialmethod)):
-        value = value.func if isinstance(value, partialmethod) else value.__func__
     if isinstance(value, property):
         return returns_coroutine(value.fget)
-    return _is_async_value(value)
+    declared = _unwrap_declared(value)
+    return _is_callable_declaration(declared) and returns_coroutine(declared)
 
 
 def _is_data_descriptor(value: Any) -> bool:
@@ -114,21 +129,50 @@ def _is_data_descriptor(value: Any) -> bool:
     return hasattr(vtype, "__set__") or hasattr(vtype, "__delete__")
 
 
+def _instance_dict(obj) -> "dict[str, Any] | None":
+    try:
+        attrs: dict[str, Any] = object.__getattribute__(obj, "__dict__")
+        return attrs
+    except AttributeError:
+        return None
+
+
+_METHOD_TYPES = (
+    types.FunctionType,
+    types.MethodType,
+    types.BuiltinFunctionType,
+    types.BuiltinMethodType,
+    types.MethodDescriptorType,
+    types.ClassMethodDescriptorType,
+    types.WrapperDescriptorType,
+)
+
+
+def _is_own_method(name: str, model) -> bool:
+    """Whether ``name`` is a callable declared on ``type(model)``, not shadowed on ``model``."""
+    instance_attrs = _instance_dict(model)
+    if instance_attrs is not None and name in instance_attrs:
+        return False
+    declared = _declared(name, model)
+    if declared is _MISSING:
+        return False
+    return _is_callable_declaration(_unwrap_declared(declared))
+
+
 def _is_async_attr(name: str, obj) -> bool:
     """Whether ``obj.<name>`` is async, without executing property getters."""
     value = _declared(name, obj)
-    try:
-        instance_attrs = object.__getattribute__(obj, "__dict__")
-    except AttributeError:
-        instance_attrs = None
+    instance_attrs = _instance_dict(obj)
     if instance_attrs is not None and name in instance_attrs:
         if value is _MISSING or not _is_data_descriptor(value):
-            return _is_async_value(instance_attrs[name])
+            return False
     if ismemberdescriptor(value):
         try:
-            return _is_async_value(value.__get__(obj, type(obj)))
+            value.__get__(obj, type(obj))
         except AttributeError:
             value = _MISSING
+        else:
+            return False
     if value is _MISSING:
         try:
             value = getattr(obj, name, _MISSING)
@@ -137,12 +181,12 @@ def _is_async_attr(name: str, obj) -> bool:
         if iscoroutine(value):
             value.close()
             return True
-        return value is not _MISSING and _is_async_value(value)
+        return False
     return _is_async_declared(value)
 
 
 def _kwarg(name: str, kwargs: dict) -> Any:
-    if name not in _event_data_kwargs and name in kwargs:
+    if (name in _SYSTEM_VARS or _is_public_name(name)) and name in kwargs:
         return kwargs[name]
     raise NameError(f"name '{name}' is not defined")
 
@@ -179,10 +223,13 @@ def cond_variable_hook(name: str) -> Callable:
     """
 
     def resolver(*args, **kwargs):
-        value = _model_attr(name, kwargs["machine"].model)
+        model = kwargs["machine"].model
+        value = _model_attr(name, model)
         if value is _MISSING:
             return _kwarg(name, kwargs)
-        if callable(value):
+        if callable(value) and not isinstance(value, type):
+            if not _is_own_method(name, model):
+                raise TypeError(f"'{name}' is not a method of the model class")
             return callable_method(value)(*args, **kwargs)
         return value
 
@@ -272,6 +319,12 @@ class Evaluator(Protocol):
         """
         ...
 
+    def ensure_callback_ref_allowed(  # pragma: no cover - structural Protocol
+        self, ref: str
+    ) -> None:
+        """Guard named callback references in declarative documents."""
+        ...
+
 
 class RestrictedEvaluator:
     """Secure default: AST-allowlist evaluation, no ``eval``/``exec``.
@@ -338,6 +391,13 @@ class RestrictedEvaluator:
             "trusted=True to enable it, and only for trusted sources."
         )
 
+    def ensure_callback_ref_allowed(self, ref: str) -> None:
+        if ref.startswith("_"):
+            raise InvalidDefinition(
+                f"Private callback reference {ref!r} is not allowed by the restricted "
+                "datamodel. Pass trusted=True to enable it, and only for trusted sources."
+            )
+
     @staticmethod
     def _compile(expr: str, hook: Callable, await_parts: bool = False) -> Callable:
         try:
@@ -397,6 +457,9 @@ class PythonEvaluator:
             return content
 
     def ensure_external_src_allowed(self, descriptor: str) -> None:
+        return None
+
+    def ensure_callback_ref_allowed(self, ref: str) -> None:
         return None
 
 

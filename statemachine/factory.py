@@ -163,7 +163,14 @@ class StateMachineMetaclass(type):
     def __prepare__(mcs, _name, _bases, /, **kwargs):  # type: ignore[override]
         return push_body_scope()
 
-    def __new__(mcs, name: str, bases: tuple[type], attrs: dict[str, Any]):
+    def __new__(
+        mcs,
+        name: str,
+        bases: tuple[type],
+        attrs: dict[str, Any],
+        *,
+        register: bool = True,
+    ):
         shadowed = _PROTECTED_API_ATTRS & attrs.keys()
         if shadowed:
             class_attrs = {
@@ -179,11 +186,14 @@ class StateMachineMetaclass(type):
         name: str,
         bases: tuple[type],
         attrs: dict[str, Any],
+        *,
+        register: bool = True,
     ) -> None:
         scope = pop_body_scope(attrs)
         cleaned_attrs, rebuilt_bp, rebuilt_own = _extract_rebuilt_attrs(attrs)
         super().__init__(name, bases, attrs)
-        registry.register(cls)
+        if register:
+            registry.register(cls)
 
         cls._specs = CallbackSpecList()
         cls._specs._add_convention(

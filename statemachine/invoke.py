@@ -23,6 +23,7 @@ try:
 except ImportError:  # pragma: no cover
     from typing_extensions import Protocol  # type: ignore[assignment]
 
+from .event import BoundEvent
 from .signature import returns_coroutine
 
 if TYPE_CHECKING:
@@ -69,18 +70,12 @@ class _InvokeCallableWrapper:
 
     The callback resolution system expects plain callables or strings. This wrapper
     makes IInvoke classes, IInvoke instances, and StateChart classes look like regular
-    callables while preserving the original object for the InvokeManager to detect.
-
-    When ``_invoke_handler`` is a **class**, ``run()`` instantiates it on each call
-    so that each StateChart instance gets its own handler — avoiding shared mutable
-    state between machines.
+    callables while preserving the original object for the InvokeManager to resolve.
     """
 
     def __init__(self, handler: Any):
         self._invoke_handler = handler
-        self._is_class = isinstance(handler, type)
         self._is_async = _is_async_invoke_handler(handler)
-        self._instance: Any = None
         self.__name__ = getattr(handler, "__name__", type(handler).__name__)
 
     def is_async_for(self, model: Any, checked: set[str]) -> bool:
@@ -89,25 +84,6 @@ class _InvokeCallableWrapper:
 
     def __call__(self, **kwargs):
         return self._invoke_handler
-
-    def run(self, ctx: "InvokeContext") -> Any:
-        """Create a fresh instance (if class) and delegate to its ``run()``."""
-        handler = self._invoke_handler
-        if self._is_class:
-            handler = handler()
-        self._instance = handler
-        return handler.run(ctx)
-
-    def on_cancel(self):
-        """Delegate to the live instance's ``on_cancel()`` if available."""
-        if self._instance is not None:
-            target = self._instance
-        elif self._is_class:
-            return  # Handler hasn't been instantiated yet — nothing to cancel
-        else:
-            target = self._invoke_handler
-        if hasattr(target, "on_cancel"):
-            target.on_cancel()
 
 
 def _is_async_invoke_handler(handler: Any) -> bool:
@@ -155,13 +131,8 @@ def _needs_wrapping(item: Any) -> bool:
 
 
 def _has_async_run(handler: Any) -> bool:
-    """Check if a handler (or its wrapped inner) has an async ``run()`` method."""
-    if returns_coroutine(getattr(handler, "run", None)):
-        return True
-    if isinstance(handler, _InvokeCallableWrapper):
-        inner = handler._invoke_handler
-        return returns_coroutine(getattr(inner, "run", None))
-    return False
+    """Check if a handler has an async ``run()`` method."""
+    return returns_coroutine(getattr(handler, "run", None))
 
 
 @dataclass
@@ -239,6 +210,9 @@ class InvokeGroup:
         self._callables = list(callables)
         self._futures: "list[Future[Any]]" = []
         self._executor: "ThreadPoolExecutor | None" = None
+
+    def _spawn_handler(self) -> "InvokeGroup":
+        return InvokeGroup(self._callables)
 
     def run(self, ctx: "InvokeContext") -> "list[Any]":
         results: "list[Any]" = [None] * len(self._callables)
@@ -380,13 +354,23 @@ class InvokeManager:
                 event_kwargs=event_kwargs,
             )
 
+    def _enqueue_error(self, exc: Exception) -> None:
+        trigger_data = BoundEvent("error.execution", _sm=self.sm).build_trigger(
+            machine=self.sm, error=exc
+        )
+        self._engine.put(trigger_data)
+
     def _spawn_one_sync(self, callback: "CallbackWrapper", **kwargs):
         state: "State" = kwargs["state"]
         event_kwargs: dict = kwargs.get("event_kwargs", {})
 
         # Use meta.func to find the original (unwrapped) handler; the callback
         # system wraps everything in a signature_adapter closure.
-        handler = self._resolve_handler(callback.meta.func)
+        try:
+            handler = self._resolve_handler(callback.meta.func)
+        except Exception as e:
+            self._enqueue_error(e)
+            return
 
         if handler is not None and _has_async_run(handler):  # pragma: no cover
             from .exceptions import InvalidDefinition
@@ -464,7 +448,11 @@ class InvokeManager:
         state: "State" = kwargs["state"]
         event_kwargs: dict = kwargs.get("event_kwargs", {})
 
-        handler = self._resolve_handler(callback.meta.func)
+        try:
+            handler = self._resolve_handler(callback.meta.func)
+        except Exception as e:
+            self._enqueue_error(e)
+            return
         ctx = self._make_context(state, event_kwargs, handler=handler)
         invocation = Invocation(invokeid=ctx.invokeid, state_id=state.id, ctx=ctx)
 
@@ -654,21 +642,21 @@ class InvokeManager:
 
     @staticmethod
     def _resolve_handler(underlying: Any) -> "Any | None":
-        """Determine the handler type from the resolved callable."""
+        """Determine and instantiate a per-invocation handler from the resolved callable."""
         from .statemachine import StateChart
 
-        if isinstance(underlying, _InvokeCallableWrapper):
-            inner = underlying._invoke_handler
-            if isinstance(inner, type) and issubclass(inner, StateChart):
-                return StateChartInvoker(inner)
-            # Return the inner handler directly if it's an IInvoke instance
-            # (e.g., SCXMLInvoker) so duck-typed attributes like invoke_id are accessible.
-            # Exclude classes — @runtime_checkable matches classes that define run().
-            if not isinstance(inner, type) and isinstance(inner, IInvoke):
-                return inner
-            return underlying
-        if isinstance(underlying, IInvoke):
-            return underlying
-        if isinstance(underlying, type) and issubclass(underlying, StateChart):
-            return StateChartInvoker(underlying)
+        target = (
+            underlying._invoke_handler
+            if isinstance(underlying, _InvokeCallableWrapper)
+            else underlying
+        )
+        if isinstance(target, type):
+            if issubclass(target, StateChart):
+                return StateChartInvoker(target)
+            if isinstance(target, IInvoke):
+                return target()
+            return None
+        if isinstance(target, IInvoke):
+            spawn = getattr(target, "_spawn_handler", None)
+            return spawn() if callable(spawn) else target
         return None
