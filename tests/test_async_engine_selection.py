@@ -63,6 +63,14 @@ class SyncGuards:
         return True
 
 
+@pytest.fixture()
+def recwarn(recwarn):
+    """Record only the warnings of the test, not those of garbage earlier tests left behind."""
+    gc.collect()
+    recwarn.clear()
+    return recwarn
+
+
 def statechart_with(**guard):
     class Door(StateChart):
         closed = State(initial=True)
