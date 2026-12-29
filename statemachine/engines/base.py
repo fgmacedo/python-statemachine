@@ -626,7 +626,7 @@ class BaseEngine:
                     BoundEvent(f"done.state.{grandparent.id}", _sm=self.sm, internal=True).put(
                         *donedata_args, **donedata_kwargs
                     )
-                    if grandparent._parent is None or grandparent._parent._is_root:
+                    if grandparent.parent is None and self._has_single_top_level_state():
                         self._root_parallel_final_pending = grandparent
 
     def _enter_states(
@@ -976,12 +976,18 @@ class BaseEngine:
                             default_history_content,
                         )
 
+    def _has_single_top_level_state(self) -> bool:
+        """Whether the machine declares exactly one state at its top level."""
+        return len(self.sm.states) == 1
+
     def _check_root_final_state(self):
         """SCXML spec: terminate when the root configuration is final.
 
-        For top-level parallel states, the machine terminates when all child
-        regions have reached their final states — equivalent to the SCXML
-        algorithm's ``isInFinalState(scxml_element)`` check.
+        A top-level parallel state terminates the machine when all of its regions
+        have reached a final state only if it is the sole top-level state, since
+        ``isInFinalState(scxml_element)`` requires a final child of the root. When
+        the parallel has siblings, its completion raises ``done.state.<id>`` and
+        the machine keeps running.
 
         Uses a flag set by ``_handle_final_state`` (Information Expert) to
         avoid re-scanning top-level states on every macrostep.  The flag is
