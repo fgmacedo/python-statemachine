@@ -67,6 +67,7 @@ class SyncGuards:
 def recwarn(recwarn):
     """Record only the warnings of the test, not those of garbage earlier tests left behind."""
     gc.collect()
+    gc.collect()
     recwarn.clear()
     return recwarn
 
