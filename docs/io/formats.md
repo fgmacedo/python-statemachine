@@ -195,11 +195,14 @@ property or attribute is *read* and a **method** is *called* (with dependency in
 
 `cond` and `unless` also accept a list; the transition is taken only when every entry holds.
 
-A bare name resolves to a datamodel variable or a model attribute (including a property) first
-and to the event's keyword arguments only when the model has no attribute of that name, in
-both trusted and restricted mode. Under `trusted=True`, model methods and non-instance
-attributes named like a Python builtin (`id`, `type`, ...) are not resolved by bare name. A
-payload key that collides with a datamodel variable is still reachable as `_event.data.<name>`:
+### Bare-name resolution
+
+In both the default restricted mode (`trusted=False`) and `trusted=True`, a bare name in a
+guard or value expression resolves to a datamodel variable or a public model attribute
+(instance attribute, property, class attribute, slot, or `__getattr__`) first, and falls
+back to the event's keyword arguments only when the model has no attribute of that name. A
+payload key that collides with a datamodel variable or model attribute is always reachable
+as `_event.data.<name>`:
 
 ```py
 >>> sc = load(
@@ -224,6 +227,91 @@ payload key that collides with a datamodel variable is still reachable as `_even
 ['within']
 
 ```
+
+Three cases differ between the two evaluators or need care when binding custom models:
+
+- **Model methods:** under the default restricted evaluator, a bare name matching a method
+  declared on the model class (`def`, `@classmethod`, `@staticmethod`,
+  `functools.partialmethod`) is *called* in guards (`cond`/`unless`) and `if` conditions,
+  shadowing any event keyword argument of the same name, and resolves to the method object
+  without calling it in value expressions (`assign`, `send`, `log`). Under `trusted=True`,
+  model class methods are excluded from bare-name lookup (so a bare name resolves to the
+  event keyword argument or raises `NameError`); call them explicitly as `model.<method>()`:
+
+  ```py
+  >>> class Policy:
+  ...     def allowed(self):
+  ...         return True
+  >>> doc = """
+  ... states:
+  ...   idle:
+  ...     initial: true
+  ...     transitions:
+  ...       - {event: go, target: ok, cond: "model.allowed() and allowed == 'payload'"}
+  ...   ok: {final: true}
+  ... """
+  >>> sm = load(doc, format="yaml", trusted=True, validate=True)(model=Policy())
+  >>> _ = sm.send("go", allowed="payload")
+  >>> sorted(sm.configuration_values)
+  ['ok']
+
+  ```
+
+- **Attributes named like Python builtins (`len`, `type`, `id`, ...):** under the default
+  restricted evaluator, Python builtins are unavailable, so any public model attribute
+  (instance attribute, property, class attribute, slot, or `__getattr__`) resolves by bare
+  name, and call syntax such as `len([items])` is rejected at load time. Under
+  `trusted=True`, instance attributes stored in `model.__dict__` (including datamodel
+  variables) resolve as usual, while class attributes, properties, slots, and `__getattr__`
+  lookups named like a Python builtin are skipped so builtins (`len(...)`, `type(...)`) and
+  event payloads keep working; access those model attributes via `model.<name>`:
+
+  ```py
+  >>> class Order:
+  ...     type = "vip"
+  ...     len = 0
+  ...     items = [1, 2]
+  >>> doc = """
+  ... states:
+  ...   idle:
+  ...     initial: true
+  ...     transitions:
+  ...       - {event: go, target: ok, cond: "len(items) == 2 and type == 'guest' and model.type == 'vip'"}
+  ...   ok: {final: true}
+  ... """
+  >>> sm = load(doc, format="yaml", trusted=True, validate=True)(model=Order())
+  >>> _ = sm.send("go", type="guest")
+  >>> sorted(sm.configuration_values)
+  ['ok']
+
+  ```
+
+- **Models with a catch-all `__getattr__`:** proxies, dynamic records, and `Mock`-like
+  objects answer every public bare name under both evaluators (except names matching a
+  Python builtin under `trusted=True`), shadowing event keyword arguments. Read event data
+  through `_event.data.<name>`. Private and dunder names (`_secret`, `__class__`) are never
+  dispatched to `__getattr__` in either mode:
+
+  ```py
+  >>> class Proxy:
+  ...     def __init__(self):
+  ...         self.state = None
+  ...     def __getattr__(self, name):
+  ...         return f"model:{name}"
+  >>> doc = """
+  ... states:
+  ...   idle:
+  ...     initial: true
+  ...     transitions:
+  ...       - {event: go, target: ok, cond: "token == 'model:token' and _event.data.token == 'payload'"}
+  ...   ok: {final: true}
+  ... """
+  >>> sm = load(doc, format="yaml", validate=True)(model=Proxy())
+  >>> _ = sm.send("go", token="payload")
+  >>> sorted(sm.configuration_values)
+  ['ok']
+
+  ```
 
 ## Actions
 

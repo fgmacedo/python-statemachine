@@ -38,7 +38,6 @@ from functools import partial
 from functools import partialmethod
 from inspect import iscoroutine
 from inspect import ismemberdescriptor
-from inspect import isroutine
 from typing import Any
 from typing import Protocol
 
@@ -240,11 +239,12 @@ def cond_variable_hook(name: str) -> Callable:
 class _TrustedNamespace(dict):
     """``eval`` locals that resolve a bare name the way the restricted evaluator does.
 
-    The model shadows the call kwargs. Instance attributes resolve as before; any other
-    attribute (property, class attribute, slot) resolves through the same boundary as
-    :func:`_model_attr`, unless it is named like a builtin. Methods are left out:
-    the restricted guard dialect calls a bare method name, which ``eval`` cannot reproduce
-    per name.
+    The model shadows the call kwargs. Instance attributes in ``__dict__`` resolve as
+    before; any other attribute (property, class attribute, slot, ``__getattr__``)
+    resolves through the same boundary as :func:`_model_attr`, unless it is named like a
+    builtin or declared as a method on the model class. Methods are left out because the
+    restricted guard dialect calls a bare method name, which ``eval`` cannot reproduce per
+    name.
     """
 
     def __init__(self, model, kwargs: dict, **overrides):
@@ -255,12 +255,12 @@ class _TrustedNamespace(dict):
 
     def __getitem__(self, name: str) -> Any:
         if name not in self._overrides and name not in protected_attrs:
-            instance_attrs = getattr(self._model, "__dict__", {})
-            if name in instance_attrs:
+            instance_attrs = _instance_dict(self._model)
+            if instance_attrs is not None and name in instance_attrs:
                 return instance_attrs[name]
-            if name not in builtins.__dict__:
+            if name not in builtins.__dict__ and not _is_own_method(name, self._model):
                 value = _model_attr(name, self._model)
-                if value is not _MISSING and not isroutine(value):
+                if value is not _MISSING:
                     return value
         return super().__getitem__(name)
 

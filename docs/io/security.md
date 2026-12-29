@@ -103,6 +103,14 @@ Everything else, the `assign`, `raise`, `send`, `log`, `foreach`, `cancel` and `
 already works in both modes; `script` is the only action gated behind `trusted`. Errors in
 trusted expressions surface at runtime (as `error.execution`) rather than at load time.
 
+Bare-name resolution under `trusted=True` shares the same model-before-payload precedence as
+restricted mode, with two deliberate differences: methods declared on the model class are
+excluded from bare-name lookup (call them as `model.<method>()`), and attributes outside
+`model.__dict__` (class attributes, properties, slots, and `__getattr__` lookups) named like
+a Python builtin (`len`, `type`, `id`, ...) are skipped so Python builtins stay usable.
+Private and dunder bare names are never dispatched to a model's `__getattr__` in either
+mode. See [](formats.md#bare-name-resolution) for details and examples.
+
 Use `trusted=True` **only** for documents you fully control.
 
 ## Write targets are confined to public attributes
