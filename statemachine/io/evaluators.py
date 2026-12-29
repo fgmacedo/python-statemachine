@@ -34,6 +34,7 @@ import re
 import types
 from collections.abc import Callable
 from collections.abc import Collection
+from functools import partial
 from functools import partialmethod
 from inspect import iscoroutine
 from inspect import ismemberdescriptor
@@ -49,9 +50,11 @@ from ..spec_parser import InState
 from ..spec_parser import awaited_in_guard
 from ..spec_parser import parse_expr
 
+_SYSTEM_VARS = frozenset({"_event", "_name", "_sessionid", "_ioprocessors"})
+
 #: Attributes that must never be exposed to or overwritten by datamodel
 #: expressions (engine internals and SCXML system variables).
-protected_attrs = _event_data_kwargs | {"_sessionid", "_ioprocessors", "_name", "_event"}
+protected_attrs = _event_data_kwargs | _SYSTEM_VARS
 
 
 _COND_REPLACEMENTS = {
@@ -98,16 +101,27 @@ def _declared(name: str, obj) -> Any:
     return _MISSING
 
 
-def _is_async_value(value: Any) -> bool:
-    return callable(value) and returns_coroutine(value)
+def _unwrap_declared(value: Any) -> Any:
+    while isinstance(value, (classmethod, staticmethod, partialmethod, partial)):
+        value = value.func if isinstance(value, (partialmethod, partial)) else value.__func__
+    return value
+
+
+def _is_callable_declaration(declared: Any) -> bool:
+    if isinstance(declared, _METHOD_TYPES):
+        return True
+    return (
+        callable(declared)
+        and not isinstance(declared, type)
+        and not hasattr(type(declared), "__get__")
+    )
 
 
 def _is_async_declared(value: Any) -> bool:
-    while isinstance(value, (classmethod, staticmethod, partialmethod)):
-        value = value.func if isinstance(value, partialmethod) else value.__func__
     if isinstance(value, property):
         return returns_coroutine(value.fget)
-    return _is_async_value(value)
+    declared = _unwrap_declared(value)
+    return _is_callable_declaration(declared) and returns_coroutine(declared)
 
 
 def _is_data_descriptor(value: Any) -> bool:
@@ -142,15 +156,7 @@ def _is_own_method(name: str, model) -> bool:
     declared = _declared(name, model)
     if declared is _MISSING:
         return False
-    while isinstance(declared, (classmethod, staticmethod, partialmethod)):
-        declared = declared.func if isinstance(declared, partialmethod) else declared.__func__
-    if isinstance(declared, _METHOD_TYPES):
-        return True
-    return (
-        callable(declared)
-        and not isinstance(declared, type)
-        and not hasattr(type(declared), "__get__")
-    )
+    return _is_callable_declaration(_unwrap_declared(declared))
 
 
 def _is_async_attr(name: str, obj) -> bool:
@@ -180,7 +186,7 @@ def _is_async_attr(name: str, obj) -> bool:
 
 
 def _kwarg(name: str, kwargs: dict) -> Any:
-    if name not in _event_data_kwargs and name in kwargs:
+    if (name in _SYSTEM_VARS or _is_public_name(name)) and name in kwargs:
         return kwargs[name]
     raise NameError(f"name '{name}' is not defined")
 

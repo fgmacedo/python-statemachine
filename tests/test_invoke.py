@@ -412,6 +412,49 @@ class TestInvokeErrorHandling:
         assert errors == [True]
         assert "error_state" in sm.configuration_values
 
+    async def test_error_in_iinvoke_init_routes_to_error_execution_and_keeps_sibling(
+        self, sm_runner
+    ):
+        caught: list[Exception] = []
+        sibling_ran = threading.Event()
+
+        class BrokenInvoker:
+            def __init__(self):
+                raise RuntimeError("init boom")
+
+            def run(self, ctx):  # pragma: no cover
+                return None
+
+        def sibling_worker():
+            sibling_ran.set()
+            return "sibling_ok"
+
+        class SM(StateChart):
+            idle = State(initial=True)
+            loading = State(invoke=[BrokenInvoker, sibling_worker])
+            done = State(final=True)
+
+            start = idle.to(loading)
+            error_execution = loading.to.itself(internal=True, on="record_error")
+            done_invoke_loading = loading.to(done)
+
+            def record_error(self, error=None, **kwargs):
+                if error is not None:
+                    caught.append(error)
+
+        sm = await sm_runner.start(SM)
+        await sm_runner.send(sm, "start")
+        deadline = time.monotonic() + 3.0
+        while "done" not in sm.configuration_values and time.monotonic() < deadline:
+            await sm_runner.sleep(0.02)
+            await sm_runner.processing_loop(sm)
+
+        assert sibling_ran.is_set()
+        assert "done" in sm.configuration_values
+        assert len(caught) == 1
+        assert isinstance(caught[0], RuntimeError)
+        assert str(caught[0]) == "init boom"
+
 
 @pytest.fixture()
 def thread_errors(monkeypatch) -> "list[BaseException]":

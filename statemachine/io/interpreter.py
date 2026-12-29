@@ -102,9 +102,12 @@ class Interpreter:
         return build_system_variables(machine, session_data, event, kwargs["event_data"])
 
     def _get_session(self, machine) -> SessionData:
+        session = self.sessions.get(machine)
+        if session is not None:
+            return session
         with self._sessions_lock:
             session = self.sessions.get(machine)
-            if session is None:
+            if session is None:  # pragma: no branch
                 session = SessionData(
                     processor=IOProcessor(machine.name),
                     session_id=f"{machine.name}:{id(machine)}",
@@ -134,7 +137,7 @@ class Interpreter:
         register: bool = True,
     ) -> "type[StateChart]":
         try:
-            sc_class = build_class_from_blueprint(blueprint, register=register, **extra_kwargs)
+            sc_class = build_class_from_blueprint(blueprint, extra_kwargs, register=register)
             if register:
                 self.scs[location] = sc_class
             return sc_class

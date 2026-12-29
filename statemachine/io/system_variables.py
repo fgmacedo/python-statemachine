@@ -13,7 +13,9 @@ injects them on every event via :func:`build_system_variables`:
 """
 
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import wraps
 from typing import Any
 from weakref import WeakSet
 
@@ -172,6 +174,25 @@ def build_system_variables(machine, session_data: SessionData, event, event_data
     }
 
 
+def _once_per_machine(fn: Callable[..., Any]) -> Callable[..., None]:
+    """Wrap ``fn`` so it runs at most once per machine instance."""
+    initialized: WeakSet[Any] = WeakSet()
+    lock = threading.Lock()
+
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        machine = kwargs.get("machine")
+        if machine is None or machine in initialized:
+            return
+        with lock:
+            if machine in initialized:  # pragma: no cover
+                return
+            initialized.add(machine)
+        fn(*args, **kwargs)
+
+    return wrapper
+
+
 def create_invoke_init_callable():
     """Create a callback that extracts invoke-specific kwargs and stores them on the machine.
 
@@ -179,20 +200,12 @@ def create_invoke_init_callable():
     ``_invoke_session`` and ``_invoke_params`` are handled before any other callbacks run,
     even for machines without a datamodel.
     """
-    initialized: WeakSet[Any] = WeakSet()
-    lock = threading.Lock()
 
     def invoke_init(*args, **kwargs):
-        machine = kwargs.get("machine")
-        if machine is None:
-            return
-        with lock:
-            if machine in initialized:
-                return
-            initialized.add(machine)
+        machine = kwargs["machine"]
         # Use get() not pop(): each callback receives a copy of kwargs
         # (via EventData.extended_kwargs), so pop would be misleading.
         machine._invoke_params = kwargs.get("_invoke_params")
         machine._invoke_session = kwargs.get("_invoke_session")
 
-    return invoke_init
+    return _once_per_machine(invoke_init)

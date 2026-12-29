@@ -435,11 +435,14 @@ def blueprint_from_definition(
 
 
 def build_class_from_blueprint(
-    blueprint: StateChartBlueprint, *, register: bool = True, **extra_attrs: Any
+    blueprint: StateChartBlueprint,
+    extra_attrs: "Mapping[str, Any] | None" = None,
+    *,
+    register: bool = True,
 ) -> "type[StateChart]":
     """Compile a :class:`StateChartBlueprint` into a concrete :class:`StateChart` subclass."""
     attrs: dict[str, Any] = {
-        **extra_attrs,
+        **(extra_attrs or {}),
         "validate_disconnected_states": blueprint.validate_disconnected_states,
         "validate_trap_states": blueprint.validate_trap_states,
         "validate_final_reachability": blueprint.validate_final_reachability,
@@ -487,4 +490,4 @@ def create_machine_class_from_definition(
 
     """
     blueprint = blueprint_from_definition(name, states, **definition)
-    return build_class_from_blueprint(blueprint, **definition)
+    return build_class_from_blueprint(blueprint, definition)

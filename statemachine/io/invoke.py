@@ -11,6 +11,7 @@ format the interpreter understands.
 """
 
 import asyncio
+import copy
 import logging
 import threading
 from collections.abc import Callable
@@ -24,7 +25,6 @@ from ..invoke import _stop_child_machine
 from .actions import ExecuteBlock
 from .actions import _ensure_writable_target
 from .evaluators import Evaluator
-from .evaluators import _instance_dict
 from .evaluators import _is_public_name
 from .model import InvokeDefinition
 from .model import StateMachineDefinition
@@ -82,19 +82,18 @@ class Invoker:
 
     def _spawn_handler(self) -> "Invoker":
         """Return a fresh per-invocation Invoker sharing immutable configuration."""
-        clone = Invoker.__new__(Invoker)
-        clone._definition = self._definition
-        clone._register_child = self._register_child
+        clone = copy.copy(self)
         clone._child = None
         clone._cancelled = False
         clone._lock = threading.Lock()
-        clone._base_dir = self._base_dir
-        clone._evaluator = self._evaluator
-        clone.invoke_id = self.invoke_id
-        clone.idlocation = self.idlocation
-        clone.autoforward = self.autoforward
-        clone._finalize_block = self._finalize_block
         return clone
+
+    def _attach_child(self, child: Any, cancelled: threading.Event) -> None:
+        with self._lock:
+            is_cancelled = self._cancelled or cancelled.is_set()
+            self._child = None if is_cancelled else child
+        if is_cancelled:
+            _stop_child_machine(child)
 
     def _eval(self, expr: str, machine) -> Any:
         return self._evaluator.compile_value(expr)(machine=machine)
@@ -148,20 +147,13 @@ class Invoker:
         # there are delayed events, and ``on_event()`` needs access to the child
         # to forward events from the parent session.
         session = _InvokeSession(parent=machine, invokeid=ctx.invokeid, cancelled=ctx.cancelled)
-        ref_setter = _ChildRefSetter(self, ctx)
+        ref_setter = _ChildRefSetter(self, ctx.cancelled)
         child = child_cls(
             _invoke_params=invoke_params,
             _invoke_session=session,
             listeners=[ref_setter],
         )
-        with self._lock:
-            cancelled = self._cancelled or ctx.cancelled.is_set()
-            if cancelled:
-                self._child = None
-            else:
-                self._child = child
-        if cancelled:
-            _stop_child_machine(child)
+        self._attach_child(child, ctx.cancelled)
 
         return None
 
@@ -187,19 +179,11 @@ class Invoker:
         """Execute the finalize block before the parent processes the event."""
         if self._finalize_block is not None:
             machine = trigger_data.machine
-            kwargs = {
-                "machine": machine,
-                "model": machine.model,
-            }
-            kwargs.update(
-                {
-                    k: v
-                    for k, v in (_instance_dict(machine.model) or {}).items()
-                    if not k.startswith("_")
-                }
+            self._finalize_block(
+                machine=machine,
+                model=machine.model,
+                _event=EventDataWrapper.from_trigger_data(trigger_data),
             )
-            kwargs["_event"] = EventDataWrapper.from_trigger_data(trigger_data)
-            self._finalize_block(**kwargs)
 
     def _resolve_content(self, machine):
         """Resolve the child statechart content from content/src/srcexpr.
@@ -289,30 +273,23 @@ class _ChildRefSetter:
     ``on_event()`` can forward events to the child immediately.
     """
 
-    def __init__(self, invoker: "Invoker", ctx: InvokeContext):
+    def __init__(self, invoker: "Invoker", cancelled: threading.Event):
         self._invoker = invoker
-        self._ctx = ctx
+        self._cancelled = cancelled
+        self._done = False
 
-    def on_enter_state(self, machine=None, **kwargs):
-        if machine is None:  # pragma: no cover
+    def on_enter_state(self, machine, **kwargs):
+        if self._done:
             return
-        with self._invoker._lock:
-            if self._invoker._cancelled or self._ctx.cancelled.is_set():
-                stop = True
-            elif self._invoker._child is None:
-                self._invoker._child = machine
-                stop = False
-            else:
-                return
-        if stop:
-            _stop_child_machine(machine)
+        self._done = True
+        self._invoker._attach_child(machine, self._cancelled)
 
 
 class _InvokeSession:
     """Holds the reference to the parent machine for ``#_parent`` routing."""
 
     def __init__(self, parent, invokeid: str, cancelled: "threading.Event | None" = None):
-        self.parent = parent
+        self._parent = parent
         self.invokeid = invokeid
         self._cancelled = cancelled
         self._pending_tasks: "set[asyncio.Future]" = set()
@@ -322,7 +299,7 @@ class _InvokeSession:
         """Send an event to the parent machine's external queue."""
         if self._cancelled is not None and self._cancelled.is_set():
             return
-        result = self.parent.send(event, _invokeid=self.invokeid, **data)
+        result = self._parent.send(event, _invokeid=self.invokeid, **data)
         if isawaitable(result):
             task = asyncio.ensure_future(result)
             self._pending_tasks.add(task)
