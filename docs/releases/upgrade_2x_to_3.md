@@ -29,7 +29,7 @@ Try a prompt like:
 6. Replace `sm.add_observer(...)` with `sm.add_listener(...)`.
 7. Update code that catches `TransitionNotAllowed` and accesses `.state` → use `.configuration`.
 8. Review `on` callbacks that query `is_active` or `current_state` during transitions.
-9. If using `StateChart`, note that self-transitions now trigger entry/exit callbacks.
+9. If using `StateChart` on 3.0 to 3.2, note that `internal=True` self-transitions ran entry callbacks there.
 10. If using `States.from_enum`, note that `use_enum_instance` now defaults to `True`.
 11. If using `get_machine_cls()` with short names, switch to fully-qualified names.
 12. Remove `strict_states=True/False` — replace with `validate_trap_states` / `validate_final_reachability`.
@@ -54,13 +54,12 @@ now a subclass of `StateChart` with defaults that preserve 2.x behavior:
 | Attribute                         | `StateChart` | `StateMachine` |
 |-----------------------------------|:------------:|:--------------:|
 | `allow_event_without_transition`  | `True`       | `False`        |
-| `enable_self_transition_entries`  | `True`       | `False`        |
 | `atomic_configuration_update`     | `False`      | `True`         |
 | `catch_errors_as_events`              | `True`       | `False`        |
 
 **Recommendation:** Use `StateChart` for new code. It follows the
-[SCXML specification](https://www.w3.org/TR/scxml/) defaults — structured error handling,
-self-transition entry/exit, and non-atomic configuration updates.
+[SCXML specification](https://www.w3.org/TR/scxml/) defaults — structured error handling
+and non-atomic configuration updates.
 
 For existing code, you can continue using `StateMachine` — it works as before. You can also adopt
 individual `StateChart` behaviors granularly by overriding class-level attributes:
@@ -303,27 +302,23 @@ Or simply use `StateMachine`, which has `atomic_configuration_update=True` by de
 
 ## Self-transition entry/exit behavior
 
-In `StateChart`, self-transitions (a state transitioning to itself) now execute entry and exit
-actions, following the SCXML spec. In `StateMachine`, the 2.x behavior is preserved (no
-entry/exit on self-transitions). See {ref}`self-transition`.
-
-**Before (2.x):**
+Self-transitions (a state transitioning to itself) behave as in 2.x on `StateMachine` and
+`StateChart`: an external one runs the state's exit and entry actions, and an `internal=True`
+one on an atomic state runs only the transition's actions. See {ref}`self-transition`.
 
 ```python
-# Self-transitions did NOT trigger on_enter_*/on_exit_* callbacks
+# Triggers on_exit_*/on_enter_* callbacks, in 2.x and in 3.x
 loop = s1.to.itself()
+
+# Skips them, in 2.x and in 3.x
+update = s1.to.itself(internal=True)
 ```
 
-**After (3.0 with `StateChart`):**
-
-```python
-# Self-transitions DO trigger on_enter_*/on_exit_* callbacks
-loop = s1.to.itself()
-
-
-# To disable (preserve 2.x behavior):
-class MyChart(StateChart):
-    enable_self_transition_entries = False
+```{note}
+From 3.0 to 3.2, a `StateChart` ran the entry actions of an `internal=True` self-transition,
+without its exit actions, unless `enable_self_transition_entries = False` was set. 3.3.0 fixes
+it and deprecates the attribute, which never changed an external self-transition. See
+{ref}`release-3.3.0-internal`.
 ```
 
 

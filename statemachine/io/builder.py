@@ -1,9 +1,9 @@
-"""Compile the neutral IR into StateChart class keyword arguments.
+"""Compile the neutral IO IR into a :class:`~statemachine.blueprint.StateChartBlueprint`.
 
 :class:`DefinitionBuilder` translates a :class:`~statemachine.io.model.StateMachineDefinition`
-into the ``kwargs`` accepted by :func:`~statemachine.io.create_machine_class_from_definition`,
-compiling guards and executable content through an
-:class:`~statemachine.io.evaluators.Evaluator` (secure by default).
+by compiling guards, executable content, datamodel initializers, and invokers through an
+:class:`~statemachine.io.evaluators.Evaluator` (secure by default), then delegates structural
+blueprint construction to :func:`~statemachine.io.class_factory.blueprint_from_definition`.
 
 It is format-neutral and runtime-agnostic: anything that is a runtime concern
 (system-variable injection, the invoke bootstrap, building invokers) is requested from a
@@ -14,14 +14,16 @@ there is no import cycle.
 from typing import Any
 from typing import Protocol
 
-from .actions import Cond
+from ..blueprint import StateChartBlueprint
 from .actions import DoneDataCallable
 from .actions import ExecuteBlock
+from .actions import Guard
 from .actions import create_datamodel_action_callable
 from .class_factory import HistoryDefinition
 from .class_factory import StateDefinition
 from .class_factory import TransitionDict
 from .class_factory import TransitionsList
+from .class_factory import blueprint_from_definition
 from .evaluators import Evaluator
 from .model import HistoryState
 from .model import InvokeDefinition
@@ -40,7 +42,7 @@ class RuntimeHooks(Protocol):
         ...
 
     def definition_kwargs(self, definition) -> dict:  # pragma: no cover - structural Protocol
-        """Extra kwargs for ``create_machine_class_from_definition`` (e.g. ``prepare_event``)."""
+        """Extra class attributes for the compiled statechart (e.g. ``prepare_event``)."""
         ...
 
     def make_invoker(
@@ -51,55 +53,74 @@ class RuntimeHooks(Protocol):
 
 
 class DefinitionBuilder:
-    """Translates the neutral IR into ``create_machine_class_from_definition`` kwargs."""
+    """Translates the neutral IO IR into a :class:`StateChartBlueprint`."""
 
     def __init__(self, *, evaluator: Evaluator, hooks: RuntimeHooks):
         self._evaluator = evaluator
         self._hooks = hooks
 
-    def build_class_kwargs(self, definition: StateMachineDefinition, *, is_invoked: bool) -> dict:
-        states_dict = self._process_states(definition.states)
+    def build_blueprint(
+        self, definition: StateMachineDefinition, *, name: str, is_invoked: bool
+    ) -> tuple[StateChartBlueprint, dict[str, Any]]:
+        """Compile ``definition`` into ``(StateChartBlueprint, extra_class_attrs)``."""
+        datamodel_names = (
+            frozenset(item.id for item in definition.datamodel.data)
+            if definition.datamodel
+            else frozenset()
+        )
+        states_dict = self._process_states(definition.states, datamodel_names)
 
-        # Find the initial state for inserting init callbacks
-        try:
-            initial_state = next(s for s in iter(states_dict.values()) if s.get("initial"))
-        except StopIteration:
-            initial_state = next(iter(states_dict.values()))
-
-        if "enter" not in initial_state:
-            initial_state["enter"] = []
-
-        insert_pos = 0
-        # Runtime callbacks that must run before the datamodel (e.g. invoke init).
-        for callback in self._hooks.initial_enter_prefix(is_invoked):
-            initial_state["enter"].insert(insert_pos, callback)  # type: ignore[union-attr]
-            insert_pos += 1
-
-        # Process datamodel (initial variables)
+        init_prefix: list[Any] = list(self._hooks.initial_enter_prefix(is_invoked))
         if definition.datamodel:
             datamodel = create_datamodel_action_callable(definition.datamodel, self._evaluator)
             if datamodel:  # pragma: no branch – parse guarantees non-empty
-                if isinstance(  # pragma: no branch – always a list from lines above
-                    initial_state["enter"], list
-                ):
-                    initial_state["enter"].insert(insert_pos, datamodel)  # type: ignore[arg-type]
+                init_prefix.append(datamodel)
 
-        return {"states": states_dict, **self._hooks.definition_kwargs(definition)}
+        if init_prefix and states_dict:
+            initial_state = next(
+                (s for s in states_dict.values() if s.get("initial")),
+                next(iter(states_dict.values())),
+            )
+            existing_enter = initial_state.get("enter")
+            initial_state["enter"] = (
+                [*init_prefix, *existing_enter]
+                if isinstance(existing_enter, list)
+                else init_prefix
+            )
 
-    def _process_history(self, history: dict[str, HistoryState]) -> dict[str, HistoryDefinition]:
+        extra_kwargs = dict(self._hooks.definition_kwargs(definition))
+        blueprint = blueprint_from_definition(
+            name,
+            states_dict,
+            start_configuration_values=extra_kwargs.get("start_configuration_values", ()),
+            validate_disconnected_states=extra_kwargs.get("validate_disconnected_states", False),
+            validate_trap_states=extra_kwargs.get("validate_trap_states", False),
+            validate_final_reachability=extra_kwargs.get("validate_final_reachability", False),
+        )
+        return blueprint, extra_kwargs
+
+    def _process_history(
+        self, history: dict[str, HistoryState], datamodel_names: frozenset[str]
+    ) -> dict[str, HistoryDefinition]:
         states_dict: dict[str, HistoryDefinition] = {}
         for state_id, state in history.items():
-            state_dict = HistoryDefinition()
-            state_dict["type"] = state.type
+            state_dict = HistoryDefinition(type=state.type)
             if state.transitions:
-                state_dict["transitions"] = self._process_transitions(state.transitions)
+                state_dict["transitions"] = self._process_transitions(
+                    state.transitions, datamodel_names
+                )
             states_dict[state_id] = state_dict
         return states_dict
 
-    def _process_states(self, states: dict[str, State]) -> dict[str, StateDefinition]:
-        return {state_id: self._process_state(state) for state_id, state in states.items()}
+    def _process_states(
+        self, states: dict[str, State], datamodel_names: frozenset[str]
+    ) -> dict[str, StateDefinition]:
+        return {
+            state_id: self._process_state(state, datamodel_names)
+            for state_id, state in states.items()
+        }
 
-    def _process_state(self, state: State) -> StateDefinition:  # noqa: C901
+    def _process_state(self, state: State, datamodel_names: frozenset[str]) -> StateDefinition:  # noqa: C901
         state_dict = StateDefinition()
         if state.initial:
             state_dict["initial"] = True
@@ -108,88 +129,85 @@ class DefinitionBuilder:
         if state.parallel:
             state_dict["parallel"] = True
 
-        # Process enter actions (executable content first, then callback refs)
-        enter_callables: list = [
+        enter_callables: list[Any] = [
             ExecuteBlock(content, self._evaluator)
             for content in state.onentry
             if not content.is_empty
         ]
-        enter_callables.extend(state.enter_refs)
+        enter_callables.extend(self._validate_refs(state.enter_refs))
         if enter_callables:
             state_dict["enter"] = enter_callables
         if state.final and state.donedata:
             state_dict["donedata"] = DoneDataCallable(state.donedata, self._evaluator)
 
-        # Process exit actions (executable content first, then callback refs)
-        exit_callables: list = [
+        exit_callables: list[Any] = [
             ExecuteBlock(content, self._evaluator)
             for content in state.onexit
             if not content.is_empty
         ]
-        exit_callables.extend(state.exit_refs)
+        exit_callables.extend(self._validate_refs(state.exit_refs))
         if exit_callables:
             state_dict["exit"] = exit_callables
 
-        # Process transitions
         if state.transitions:
-            state_dict["transitions"] = self._process_transitions(state.transitions)
+            state_dict["transitions"] = self._process_transitions(
+                state.transitions, datamodel_names
+            )
 
-        # Process invoke elements (delegated to the runtime)
         if state.invocations:
-            invokers = [self._hooks.make_invoker(inv) for inv in state.invocations]
-            state_dict["invoke"] = invokers  # type: ignore[typeddict-unknown-key]
+            state_dict["invoke"] = [self._hooks.make_invoker(inv) for inv in state.invocations]
 
         if state.states:
-            state_dict["states"] = self._process_states(state.states)
+            state_dict["states"] = self._process_states(state.states, datamodel_names)
 
         if state.history:
-            state_dict["history"] = self._process_history(state.history)
+            state_dict["history"] = self._process_history(state.history, datamodel_names)
 
         return state_dict
 
-    def _process_transitions(self, transitions: list[Transition]):
+    def _process_transitions(
+        self, transitions: list[Transition], datamodel_names: frozenset[str]
+    ) -> TransitionsList:
         result: TransitionsList = []
         for transition in transitions:
-            event = transition.event or None
             transition_dict: TransitionDict = {
-                "event": event,
+                "event": transition.event or None,
                 "target": transition.target,
                 "internal": transition.internal,
                 "initial": transition.initial,
             }
-
-            # Process guards (cond / unless) as compiled expressions
             if transition.cond:
-                transition_dict["cond"] = self._compile_guard(transition.cond)
+                transition_dict["cond"] = self._compile_guard(transition.cond, datamodel_names)
             if transition.unless:
-                transition_dict["unless"] = self._compile_guard(transition.unless)
+                transition_dict["unless"] = self._compile_guard(transition.unless, datamodel_names)
 
-            # Each callback slot is executable content (compiled first) followed by the
-            # callback references. `on` mirrors SCXML; `before`/`after` are native-only
-            # library lifecycle slots that accept the same vocabulary.
-            on = self._lifecycle_callables(transition.on, transition.on_refs)
-            if on:
-                transition_dict["on"] = on if len(on) > 1 else on[0]
-            before = self._lifecycle_callables(transition.before, transition.before_refs)
-            if before:
-                transition_dict["before"] = before if len(before) > 1 else before[0]
-            after = self._lifecycle_callables(transition.after, transition.after_refs)
-            if after:
-                transition_dict["after"] = after if len(after) > 1 else after[0]
+            for slot, content, refs in (
+                ("on", transition.on, transition.on_refs),
+                ("before", transition.before, transition.before_refs),
+                ("after", transition.after, transition.after_refs),
+            ):
+                callables = self._lifecycle_callables(content, refs)
+                if callables:
+                    transition_dict[slot] = callables if len(callables) > 1 else callables[0]  # type: ignore[literal-required]
 
             result.append(transition_dict)
         return result
 
-    def _lifecycle_callables(self, content, refs: list) -> list:
+    def _validate_refs(self, refs: list[str]) -> list[str]:
+        for ref in refs:
+            self._evaluator.ensure_callback_ref_allowed(ref)
+        return refs
+
+    def _lifecycle_callables(self, content, refs: list) -> list[Any]:
         """Compose a transition callback slot: executable content (if any) then named refs."""
-        callables: list = []
+        callables: list[Any] = []
         if content and not content.is_empty:
             callables.append(ExecuteBlock(content, self._evaluator))
-        callables.extend(refs)
+        callables.extend(self._validate_refs(refs))
         return callables
 
-    def _compile_guard(self, expr) -> Any:
-        """Compile a guard expression (or list of them) into Cond callables."""
+    def _compile_guard(self, expr, datamodel_names: frozenset[str]) -> Any:
+        """Compile a guard expression (or list of them) into Guard callables."""
         if isinstance(expr, (list, tuple)):
-            return [Cond.create(e, self._evaluator) for e in expr]
-        return Cond.create(expr, self._evaluator)
+            return [Guard(e, self._evaluator, datamodel_names) for e in expr]
+        return Guard(expr, self._evaluator, datamodel_names)

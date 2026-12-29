@@ -28,22 +28,33 @@ See the :mod:`statemachine.io.scxml` package docstring and the GHSA-v4jc-pm6r-3v
 """
 
 import ast
+import builtins
 import html
 import re
+import types
 from collections.abc import Callable
-from inspect import isawaitable
+from collections.abc import Collection
+from functools import partial
+from functools import partialmethod
+from inspect import iscoroutine
+from inspect import ismemberdescriptor
+from inspect import isroutine
 from typing import Any
 from typing import Protocol
 
 from ..dispatcher import callable_method
 from ..event import _event_data_kwargs
 from ..exceptions import InvalidDefinition
+from ..signature import returns_coroutine
 from ..spec_parser import InState
+from ..spec_parser import awaited_in_guard
 from ..spec_parser import parse_expr
+
+_SYSTEM_VARS = frozenset({"_event", "_name", "_sessionid", "_ioprocessors"})
 
 #: Attributes that must never be exposed to or overwritten by datamodel
 #: expressions (engine internals and SCXML system variables).
-protected_attrs = _event_data_kwargs | {"_sessionid", "_ioprocessors", "_name", "_event"}
+protected_attrs = _event_data_kwargs | _SYSTEM_VARS
 
 
 _COND_REPLACEMENTS = {
@@ -70,38 +81,133 @@ def normalize_cond(cond: str) -> str:
     return _COND_PATTERN.sub(lambda match: _COND_REPLACEMENTS[match.group(0)], cond)
 
 
-def _resolvable_model_attr(name: str, model) -> bool:
-    """The secure boundary for resolving a bare name off the model.
+_MISSING: Any = object()
 
-    Engine-protected names (``machine``, ``event``, system variables, …) and any
-    private/dunder name (leading underscore) never resolve off the model, mirroring the
-    dotted-access guard in :func:`statemachine.spec_parser.build_attribute`. System
-    variables stay reachable because they are provided via the call kwargs, which are
-    consulted before this. This keeps a semi-trusted document from reading the model's
-    internals (``_secret``) or walking the object graph (``__class__``).
-    """
-    return name not in protected_attrs and not name.startswith("_") and hasattr(model, name)
+
+def _is_public_name(name: str) -> bool:
+    return name not in protected_attrs and not name.startswith("_")
+
+
+def _model_attr(name: str, model) -> Any:
+    """Resolve a bare name off the model through the security boundary, or ``_MISSING``."""
+    return getattr(model, name, _MISSING) if _is_public_name(name) else _MISSING
+
+
+def _declared(name: str, obj) -> Any:
+    for cls in type(obj).__mro__:
+        attrs = vars(cls)
+        if name in attrs:
+            return attrs[name]
+    return _MISSING
+
+
+def _unwrap_declared(value: Any) -> Any:
+    while isinstance(value, (classmethod, staticmethod, partialmethod, partial)):
+        value = value.func if isinstance(value, (partialmethod, partial)) else value.__func__
+    return value
+
+
+def _is_callable_declaration(declared: Any) -> bool:
+    if isinstance(declared, _METHOD_TYPES):
+        return True
+    return (
+        callable(declared)
+        and not isinstance(declared, type)
+        and not hasattr(type(declared), "__get__")
+    )
+
+
+def _is_async_declared(value: Any) -> bool:
+    if isinstance(value, property):
+        return returns_coroutine(value.fget)
+    declared = _unwrap_declared(value)
+    return _is_callable_declaration(declared) and returns_coroutine(declared)
+
+
+def _is_data_descriptor(value: Any) -> bool:
+    vtype = type(value)
+    return hasattr(vtype, "__set__") or hasattr(vtype, "__delete__")
+
+
+def _instance_dict(obj) -> "dict[str, Any] | None":
+    try:
+        attrs: dict[str, Any] = object.__getattribute__(obj, "__dict__")
+        return attrs
+    except AttributeError:
+        return None
+
+
+_METHOD_TYPES = (
+    types.FunctionType,
+    types.MethodType,
+    types.BuiltinFunctionType,
+    types.BuiltinMethodType,
+    types.MethodDescriptorType,
+    types.ClassMethodDescriptorType,
+    types.WrapperDescriptorType,
+)
+
+
+def _is_own_method(name: str, model) -> bool:
+    """Whether ``name`` is a callable declared on ``type(model)``, not shadowed on ``model``."""
+    instance_attrs = _instance_dict(model)
+    if instance_attrs is not None and name in instance_attrs:
+        return False
+    declared = _declared(name, model)
+    if declared is _MISSING:
+        return False
+    return _is_callable_declaration(_unwrap_declared(declared))
+
+
+def _is_async_attr(name: str, obj) -> bool:
+    """Whether ``obj.<name>`` is async, without executing property getters."""
+    value = _declared(name, obj)
+    instance_attrs = _instance_dict(obj)
+    if instance_attrs is not None and name in instance_attrs:
+        if value is _MISSING or not _is_data_descriptor(value):
+            return False
+    if ismemberdescriptor(value):
+        try:
+            value.__get__(obj, type(obj))
+        except AttributeError:
+            value = _MISSING
+        else:
+            return False
+    if value is _MISSING:
+        try:
+            value = getattr(obj, name, _MISSING)
+        except Exception:
+            return False
+        if iscoroutine(value):
+            value.close()
+            return True
+        return False
+    return _is_async_declared(value)
+
+
+def _kwarg(name: str, kwargs: dict) -> Any:
+    if (name in _SYSTEM_VARS or _is_public_name(name)) and name in kwargs:
+        return kwargs[name]
+    raise NameError(f"name '{name}' is not defined")
 
 
 def variable_hook(name: str) -> Callable:
     """Resolve a datamodel name at call time.
 
-    Looks the name up in the call kwargs first (SCXML system variables such as
-    ``_event``, ``_name``), then falls back to a (non-protected, non-private) attribute of
-    ``machine.model``. Names in :data:`~statemachine.event._event_data_kwargs` (``machine``,
-    ``model``, ``event``, ``transition``, ...) are the live engine-capability objects; they
-    are **withheld** from the kwargs lookup so an untrusted expression cannot obtain the
-    engine and pivot through it onto shared classes (GHSA-v3qq-3xvg-m77g). The ``_``-prefixed
-    system variables are not engine objects and stay resolvable.
+    Looks the name up as a (non-protected, non-private) attribute of ``machine.model``
+    first, so the datamodel shadows an event keyword argument of the same name (the payload
+    stays reachable as ``_event.data.<name>``). It then falls back to the call kwargs, which
+    carry the SCXML system variables (``_event``, ``_name``) and the event payload. Names in
+    :data:`~statemachine.event._event_data_kwargs` (``machine``, ``model``, ``event``,
+    ``transition``, ...) are the live engine-capability objects; they are **withheld** from
+    the kwargs lookup so an untrusted expression cannot obtain the engine and pivot through
+    it onto shared classes (GHSA-v3qq-3xvg-m77g). The ``_``-prefixed system variables are not
+    engine objects and stay resolvable.
     """
 
     def resolver(*args, **kwargs):
-        if name not in _event_data_kwargs and name in kwargs:
-            return kwargs[name]
-        model = kwargs["machine"].model
-        if _resolvable_model_attr(name, model):
-            return getattr(model, name)
-        raise NameError(f"name '{name}' is not defined")
+        value = _model_attr(name, kwargs["machine"].model)
+        return _kwarg(name, kwargs) if value is _MISSING else value
 
     resolver.__name__ = name
     return resolver
@@ -117,18 +223,46 @@ def cond_variable_hook(name: str) -> Callable:
     """
 
     def resolver(*args, **kwargs):
-        if name not in _event_data_kwargs and name in kwargs:
-            return kwargs[name]
         model = kwargs["machine"].model
-        if _resolvable_model_attr(name, model):
-            value = getattr(model, name)
-            if callable(value):
-                return callable_method(value)(*args, **kwargs)
-            return value
-        raise NameError(f"name '{name}' is not defined")
+        value = _model_attr(name, model)
+        if value is _MISSING:
+            return _kwarg(name, kwargs)
+        if callable(value) and not isinstance(value, type):
+            if not _is_own_method(name, model):
+                raise TypeError(f"'{name}' is not a method of the model class")
+            return callable_method(value)(*args, **kwargs)
+        return value
 
     resolver.__name__ = name
     return resolver
+
+
+class _TrustedNamespace(dict):
+    """``eval`` locals that resolve a bare name the way the restricted evaluator does.
+
+    The model shadows the call kwargs. Instance attributes resolve as before; any other
+    attribute (property, class attribute, slot) resolves through the same boundary as
+    :func:`_model_attr`, unless it is named like a builtin. Methods are left out:
+    the restricted guard dialect calls a bare method name, which ``eval`` cannot reproduce
+    per name.
+    """
+
+    def __init__(self, model, kwargs: dict, **overrides):
+        super().__init__(kwargs)
+        self.update(overrides)
+        self._model = model
+        self._overrides = overrides
+
+    def __getitem__(self, name: str) -> Any:
+        if name not in self._overrides and name not in protected_attrs:
+            instance_attrs = getattr(self._model, "__dict__", {})
+            if name in instance_attrs:
+                return instance_attrs[name]
+            if name not in builtins.__dict__:
+                value = _model_attr(name, self._model)
+                if value is not _MISSING and not isroutine(value):
+                    return value
+        return super().__getitem__(name)
 
 
 def _eval(expr: str, **kwargs) -> Any:
@@ -140,14 +274,8 @@ def _eval(expr: str, **kwargs) -> Any:
         the document is loaded with ``trusted=True``.
     """
     if "machine" in kwargs:
-        kwargs.update(
-            **{
-                k: v
-                for k, v in kwargs["machine"].model.__dict__.items()
-                if k not in protected_attrs
-            }
-        )
-        kwargs["In"] = InState(kwargs["machine"])
+        machine = kwargs["machine"]
+        return eval(expr, {}, _TrustedNamespace(machine.model, kwargs, In=InState(machine)))
     return eval(expr, {}, kwargs)
 
 
@@ -163,7 +291,13 @@ class Evaluator(Protocol):
         ...
 
     def compile_bool(self, expr: str) -> Callable:  # pragma: no cover - structural Protocol
-        """Compile a boolean guard expression (``cond``)."""
+        """Compile a boolean expression (e.g. an ``<if>`` condition)."""
+        ...
+
+    def compile_guard(  # pragma: no cover - structural Protocol
+        self, expr: str, datamodel_names: "Collection[str]" = ()
+    ) -> Callable:
+        """Compile a transition guard (``cond``/``unless``)."""
         ...
 
     def compile_script(self, content: str) -> Callable:  # pragma: no cover - structural Protocol
@@ -185,6 +319,12 @@ class Evaluator(Protocol):
         """
         ...
 
+    def ensure_callback_ref_allowed(  # pragma: no cover - structural Protocol
+        self, ref: str
+    ) -> None:
+        """Guard named callback references in declarative documents."""
+        ...
+
 
 class RestrictedEvaluator:
     """Secure default: AST-allowlist evaluation, no ``eval``/``exec``.
@@ -198,21 +338,39 @@ class RestrictedEvaluator:
         return self._compile(expr, variable_hook)
 
     def compile_bool(self, expr: str) -> Callable:
-        # Guards resolve names with the Python dialect (methods are called); the
-        # result is coerced to bool, awaiting it first when a coroutine (an async
-        # guard method) flows through, so the async engine works too.
         value_fn = self._compile(normalize_cond(expr), cond_variable_hook)
 
         def cond(*args, **kwargs):
+            return bool(value_fn(*args, **kwargs))
+
+        return cond
+
+    def compile_guard(self, expr: str, datamodel_names: "Collection[str]" = ()) -> Callable:
+        names: set[str] = set()
+
+        def hook(name: str) -> Callable:
+            names.add(name)
+            return cond_variable_hook(name)
+
+        value_fn = self._compile(normalize_cond(expr), hook, await_parts=True)
+        model_names = {name for name in names.difference(datamodel_names) if _is_public_name(name)}
+
+        def cond(*args, **kwargs):
             result = value_fn(*args, **kwargs)
-            if isawaitable(result):
+            return result if awaited_in_guard(result) else bool(result)
 
-                async def _coerce():
-                    return bool(await result)
+        if model_names:
 
-                return _coerce()
-            return bool(result)
+            def is_async_for(model, checked: set[str]) -> bool:
+                for name in model_names:
+                    if name in checked:
+                        continue
+                    if _is_async_attr(name, model):
+                        return True
+                    checked.add(name)
+                return False
 
+            cond.is_async_for = is_async_for  # type: ignore[attr-defined]
         return cond
 
     def compile_script(self, content: str) -> Callable:
@@ -233,10 +391,17 @@ class RestrictedEvaluator:
             "trusted=True to enable it, and only for trusted sources."
         )
 
+    def ensure_callback_ref_allowed(self, ref: str) -> None:
+        if ref.startswith("_"):
+            raise InvalidDefinition(
+                f"Private callback reference {ref!r} is not allowed by the restricted "
+                "datamodel. Pass trusted=True to enable it, and only for trusted sources."
+            )
+
     @staticmethod
-    def _compile(expr: str, hook: Callable) -> Callable:
+    def _compile(expr: str, hook: Callable, await_parts: bool = False) -> Callable:
         try:
-            return parse_expr(expr, hook)
+            return parse_expr(expr, hook, await_parts=await_parts)
         except (ValueError, SyntaxError) as exc:
             raise InvalidDefinition(
                 f"Expression {expr!r} is not allowed by the restricted "
@@ -272,6 +437,9 @@ class PythonEvaluator:
 
         return cond
 
+    def compile_guard(self, expr: str, datamodel_names: "Collection[str]" = ()) -> Callable:
+        return self.compile_bool(expr)
+
     def compile_script(self, content: str) -> Callable:
         def script(*args, **kwargs):
             machine = kwargs["machine"]
@@ -289,6 +457,9 @@ class PythonEvaluator:
             return content
 
     def ensure_external_src_allowed(self, descriptor: str) -> None:
+        return None
+
+    def ensure_callback_ref_allowed(self, ref: str) -> None:
         return None
 
 

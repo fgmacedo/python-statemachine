@@ -10,6 +10,7 @@ import logging
 import re
 import types
 from collections.abc import Callable
+from collections.abc import Collection
 from itertools import chain
 from typing import Any
 from urllib.parse import urlparse
@@ -20,6 +21,7 @@ from ..event import Event
 from ..event import raise_delayed_internal
 from ..statemachine import StateChart
 from .evaluators import Evaluator
+from .evaluators import _is_public_name
 from .evaluators import protected_attrs
 from .model import Action
 from .model import AssignAction
@@ -35,6 +37,7 @@ from .model import Param
 from .model import RaiseAction
 from .model import ScriptAction
 from .model import SendAction
+from .system_variables import _once_per_machine
 
 logger = logging.getLogger(__name__)
 _debug = logger.debug if logger.isEnabledFor(logging.DEBUG) else lambda *a, **k: None
@@ -159,9 +162,6 @@ class ParseTime:
 class CallableAction:
     action: Any
 
-    def __init__(self):
-        self.__qualname__ = f"{self.__class__.__module__}.{self.__class__.__name__}"
-
     def __call__(self, *args, **kwargs):
         raise NotImplementedError
 
@@ -174,10 +174,6 @@ class CallableAction:
     @property
     def __name__(self):
         return str(self)
-
-    @property
-    def __code__(self):
-        return self.__call__.__code__
 
 
 class Cond(CallableAction):
@@ -199,6 +195,23 @@ class Cond(CallableAction):
         result = self._cond(*args, **kwargs)
         _debug("Cond %s -> %s", self.action, result)
         return result
+
+
+class Guard(CallableAction):
+    """Transition condition that can report whether it is async for a model."""
+
+    def __init__(self, cond: str, evaluator: Evaluator, datamodel_names: "Collection[str]" = ()):
+        self.action = cond
+        self._cond = evaluator.compile_guard(cond, datamodel_names)
+        self._is_async_for = getattr(self._cond, "is_async_for", None)
+
+    def __call__(self, *args, **kwargs):
+        result = self._cond(*args, **kwargs)
+        _debug("Guard %s -> %s", self.action, result)
+        return result
+
+    def is_async_for(self, model, checked: set[str]) -> bool:
+        return self._is_async_for is not None and bool(self._is_async_for(model, checked))
 
 
 def create_action_callable(action: Action, evaluator: Evaluator) -> Callable:
@@ -362,7 +375,7 @@ def _resolve_event_and_params(action: SendAction, evaluator: Evaluator, **kwargs
     event = action.event or evaluator.compile_value(action.eventexpr)(**kwargs)  # type: ignore[arg-type]
     names = []
     for name in (action.namelist or "").strip().split():
-        if not hasattr(machine.model, name):
+        if not _is_public_name(name) or not hasattr(machine.model, name):
             raise NameError(f"Namelist variable '{name}' not found on model")
         names.append(Param(name=name, expr=name))
     params_values = {}
@@ -559,18 +572,11 @@ def create_datamodel_action_callable(action: DataModel, evaluator: Evaluator) ->
     if not data_elements:
         return None
 
-    initialized = False
-
     def datamodel(*args, **kwargs):
-        nonlocal initialized
-        if initialized:
-            return
-        initialized = True
-
         for act in data_elements:
             act(**kwargs)
 
-    return datamodel
+    return _once_per_machine(datamodel)
 
 
 class ExecuteBlock(CallableAction):

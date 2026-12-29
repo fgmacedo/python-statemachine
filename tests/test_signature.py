@@ -1,4 +1,6 @@
+import functools
 import inspect
+import itertools
 from functools import partial
 
 import pytest
@@ -179,11 +181,11 @@ class TestCachedBindExpected:
         """Named params should not appear in the **kwargs dict on cache hit."""
         wrapped = callable_method(named_and_kwargs)
 
-        # 1st call: cache miss -> _full_bind
+        # 1st call: cache miss
         result1 = wrapped(source="A", target="B", event="go")
         assert result1 == ("A", {"target": "B", "event": "go"})
 
-        # 2nd call: cache hit -> _fast_bind
+        # 2nd call: cache hit
         result2 = wrapped(source="X", target="Y", event="stop")
         assert result2 == ("X", {"target": "Y", "event": "stop"})
 
@@ -290,3 +292,131 @@ class TestCachedBindExpected:
         # 2nd call: cache hit, same behavior
         result2 = wrapped("other", "more", event="ev2", key="b")
         assert result2 == ("ev2", ("more",), {"key": "b"})
+
+    def test_positional_only_ignores_a_keyword_of_the_same_name(self):
+        wrapped = callable_method(lambda event, /, **kwargs: (event, kwargs))
+
+        for _ in range(2):
+            assert wrapped("content", event="go", a=1) == ("content", {"event": "go", "a": 1})
+
+    def test_positional_only_with_default_ignores_same_named_keyword(self):
+        def fn(a=1, event=2, /):
+            return a, event
+
+        wrapped = callable_method(fn)
+        for _ in range(2):
+            assert wrapped(event="go") == (1, 2)
+            assert wrapped(10, event="go") == (10, 2)
+
+        def fn_with_kwargs(a=1, event=2, /, **kwargs):
+            return a, event, kwargs
+
+        wrapped_kw = callable_method(fn_with_kwargs)
+        for _ in range(2):
+            assert wrapped_kw(10, event="go") == (10, 2, {"event": "go"})
+
+
+class TestDirectBinding:
+    @pytest.fixture()
+    def forbid_binding(self, monkeypatch):
+        def fail(*args, **kwargs):
+            raise AssertionError("arguments were bound")
+
+        for name in ("bind_expected", "bind_call"):
+            monkeypatch.setattr(SignatureAdapter, name, fail)
+
+    @pytest.mark.usefixtures("forbid_binding")
+    def test_callback_without_parameters_skips_binding(self):
+        assert callable_method(lambda: "called")("ignored", event="go") == "called"
+
+    @pytest.mark.usefixtures("forbid_binding")
+    async def test_async_callback_without_parameters_skips_binding(self):
+        async def callback():
+            return "called"
+
+        assert await callable_method(callback)("ignored", event="go") == "called"
+
+    def test_repeated_call_does_not_create_bound_arguments(self, monkeypatch):
+        wrapped = callable_method(positional_and_kw_arguments)
+        wrapped(1, 2, event="first")
+        monkeypatch.setattr("statemachine.signature.BoundArguments", None)
+
+        assert wrapped("A", "B", event="second") == ("A", "B", "second")
+
+    @pytest.mark.parametrize("name", ["self", "args", "kwargs", "cache_key"])
+    def test_keyword_named_like_an_adapter_parameter(self, name):
+        wrapped = callable_method(kwargs_param)
+
+        for _ in range(2):
+            assert wrapped(**{name: 1}) == {name: 1}
+
+    def test_wrapper_receives_keywords_in_the_same_order_every_time(self):
+        def callback(*, event, **kwargs):
+            """Only its signature is used."""
+
+        @functools.wraps(callback)
+        def wrapper(*args, **kwargs):
+            return list(kwargs)
+
+        wrapped = callable_method(wrapper)
+
+        for _ in range(2):
+            assert wrapped(x=1, event="go", y=2) == ["event", "x", "y"]
+
+    def test_positional_parameters_mixing_both_sources(self):
+        def fn(a, b, c, *args, d, **kwargs):
+            return a, b, c, args, d, kwargs
+
+        wrapped = callable_method(fn)
+
+        for _ in range(2):
+            result = wrapped(1, 2, 3, 4, b="b", d="d", other="other")
+            assert result == (1, "b", 3, (4,), "d", {"other": "other"})
+
+
+def every_signature():
+    """Lambdas with up to two parameters of each kind, that return what they receive."""
+    for positional_only, regular, keyword_only in itertools.product(range(3), repeat=3):
+        for has_args, has_kwargs, has_defaults in itertools.product((False, True), repeat=3):
+            default = "=None" if has_defaults else ""
+            first = [f"p{i}" for i in range(positional_only)]
+            second = [f"r{i}" for i in range(regular)]
+            last = [f"k{i}" for i in range(keyword_only)]
+            parameters = [f"{name}{default}" for name in first]
+            parameters += ["/"] if first else []
+            parameters += [f"{name}{default}" for name in second]
+            parameters += ["*args"] if has_args else ["*"] if last else []
+            parameters += [f"{name}{default}" for name in last]
+            parameters += ["**kwargs"] if has_kwargs else []
+            yield f"lambda {', '.join(parameters)}: locals()", first + second + last
+
+
+@pytest.mark.parametrize(("source", "names"), list(every_signature()))
+def test_second_call_binds_as_the_first(source, names):
+    def outcome(func, args, kwargs):
+        try:
+            return func(*args, **kwargs)
+        except TypeError as err:
+            return str(err)
+
+    func = eval(source)
+    names = [*names, "args"]
+    for count in range(len(names) + 1):
+        args = tuple(range(count))
+        for size in range(len(names) + 1):
+            for keys in itertools.combinations(names, size):
+                kwargs = {key: f"{key} as keyword" for key in reversed(keys)}
+                SignatureAdapter.from_callable.clear_cache()
+                wrapped = callable_method(func)
+                first = outcome(wrapped, args, kwargs)
+                assert outcome(wrapped, args, kwargs) == first, (source, args, kwargs)
+
+                adapter = SignatureAdapter.from_callable(func)
+                bound = adapter.bind_expected(*args, **kwargs)
+                call_args, call_kwargs = adapter.bind_call(args, dict(kwargs))
+                assert tuple(call_args) == bound.args, (source, args, kwargs)
+                assert list(call_kwargs.items()) == list(bound.kwargs.items()), (
+                    source,
+                    args,
+                    kwargs,
+                )

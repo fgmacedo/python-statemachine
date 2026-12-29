@@ -14,7 +14,6 @@ from concurrent.futures import Future
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from dataclasses import field
-from inspect import iscoroutinefunction
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import runtime_checkable
@@ -24,9 +23,16 @@ try:
 except ImportError:  # pragma: no cover
     from typing_extensions import Protocol  # type: ignore[assignment]
 
+from .event import BoundEvent
+from .signature import returns_coroutine
+from .utils import get_running_loop_or_none
+from .utils import is_sync_context_loop
+from .utils import run_in_loop
+
 if TYPE_CHECKING:
     from .callbacks import CallbackWrapper
     from .engines.base import BaseEngine
+    from .event_data import TriggerData
     from .state import State
     from .statemachine import StateChart
 
@@ -49,49 +55,51 @@ def _stop_child_machine(child: "StateChart | None") -> None:
     child._engine.stop()
 
 
+def _cancel_task(task: "asyncio.Task[Any]") -> None:
+    """Cancel a task from any thread, unless it is the task calling this function.
+
+    A task of a closed event loop never runs again, so there is nothing to cancel.
+    """
+
+    def cancel():
+        if task is not asyncio.current_task():
+            task.cancel()
+
+    run_in_loop(task.get_loop(), cancel)
+
+
 class _InvokeCallableWrapper:
     """Wraps an IInvoke class/instance or StateChart class for the callback system.
 
     The callback resolution system expects plain callables or strings. This wrapper
     makes IInvoke classes, IInvoke instances, and StateChart classes look like regular
-    callables while preserving the original object for the InvokeManager to detect.
-
-    When ``_invoke_handler`` is a **class**, ``run()`` instantiates it on each call
-    so that each StateChart instance gets its own handler — avoiding shared mutable
-    state between machines.
+    callables while preserving the original object for the InvokeManager to resolve.
     """
 
     def __init__(self, handler: Any):
         self._invoke_handler = handler
-        self._is_class = isinstance(handler, type)
-        self._instance: Any = None
-        name = getattr(handler, "__name__", type(handler).__name__)
-        self.__name__ = name
-        self.__qualname__ = getattr(handler, "__qualname__", name)
-        # The callback system inspects __code__ for caching (signature.py)
-        self.__code__ = self.__call__.__code__
+        self._is_async = _is_async_invoke_handler(handler)
+        self.__name__ = getattr(handler, "__name__", type(handler).__name__)
+
+    def is_async_for(self, model: Any, checked: set[str]) -> bool:
+        """Whether the wrapped invoke handler requires the async engine."""
+        return self._is_async
 
     def __call__(self, **kwargs):
         return self._invoke_handler
 
-    def run(self, ctx: "InvokeContext") -> Any:
-        """Create a fresh instance (if class) and delegate to its ``run()``."""
-        handler = self._invoke_handler
-        if self._is_class:
-            handler = handler()
-        self._instance = handler
-        return handler.run(ctx)
 
-    def on_cancel(self):
-        """Delegate to the live instance's ``on_cancel()`` if available."""
-        if self._instance is not None:
-            target = self._instance
-        elif self._is_class:
-            return  # Handler hasn't been instantiated yet — nothing to cancel
-        else:
-            target = self._invoke_handler
-        if hasattr(target, "on_cancel"):
-            target.on_cancel()
+def _is_async_invoke_handler(handler: Any) -> bool:
+    from .statemachine import StateChart
+
+    if isinstance(handler, type) and issubclass(handler, StateChart):
+        return False
+    return returns_coroutine(getattr(handler, "run", None))
+
+
+def normalize_invoke_callback(item: Any) -> Any:
+    """Wrap a single IInvoke instance/class or StateChart subclass for the callback system."""
+    return _InvokeCallableWrapper(item) if _needs_wrapping(item) else item
 
 
 def normalize_invoke_callbacks(invoke: Any) -> Any:
@@ -104,14 +112,7 @@ def normalize_invoke_callbacks(invoke: Any) -> Any:
 
     from .utils import ensure_iterable
 
-    items = ensure_iterable(invoke)
-    result = []
-    for item in items:
-        if _needs_wrapping(item):
-            result.append(_InvokeCallableWrapper(item))
-        else:
-            result.append(item)
-    return result
+    return [normalize_invoke_callback(item) for item in ensure_iterable(invoke)]
 
 
 def _needs_wrapping(item: Any) -> bool:
@@ -133,13 +134,8 @@ def _needs_wrapping(item: Any) -> bool:
 
 
 def _has_async_run(handler: Any) -> bool:
-    """Check if a handler (or its wrapped inner) has an async ``run()`` method."""
-    if iscoroutinefunction(getattr(handler, "run", None)):
-        return True
-    if isinstance(handler, _InvokeCallableWrapper):
-        inner = handler._invoke_handler
-        return iscoroutinefunction(getattr(inner, "run", None))
-    return False
+    """Check if a handler has an async ``run()`` method."""
+    return returns_coroutine(getattr(handler, "run", None))
 
 
 @dataclass
@@ -153,7 +149,10 @@ class InvokeContext:
     """The id of the state that triggered this invocation."""
 
     send: "Callable[..., None]"
-    """``send(event, **data)`` — enqueue an event on the parent machine's external queue."""
+    """``send(event, **data)`` — enqueue an event on the parent machine's external queue.
+
+    A sync handler of the async engine gets ``None`` at once, and the event loop that runs the
+    invocation processes the event. A coroutine handler can ``await`` the result."""
 
     machine: "StateChart"
     """Reference to the parent state machine."""
@@ -218,6 +217,9 @@ class InvokeGroup:
         self._futures: "list[Future[Any]]" = []
         self._executor: "ThreadPoolExecutor | None" = None
 
+    def _spawn_handler(self) -> "InvokeGroup":
+        return InvokeGroup(self._callables)
+
     def run(self, ctx: "InvokeContext") -> "list[Any]":
         results: "list[Any]" = [None] * len(self._callables)
         self._executor = ThreadPoolExecutor(max_workers=len(self._callables))
@@ -281,6 +283,10 @@ class InvokeManager:
         self._engine = engine
         self._active: dict[str, Invocation] = {}
         self._pending: "list[tuple[State, dict]]" = []
+        self._pending_outcomes: "dict[str, Exception | None]" = {}
+        self._pending_error_ids: "dict[int, str]" = {}
+        self._delivery_task: "asyncio.Task[None] | None" = None
+        self._latest_delivery: "asyncio.Future[object] | None" = None
 
     @property
     def _debug(self):
@@ -358,20 +364,29 @@ class InvokeManager:
                 event_kwargs=event_kwargs,
             )
 
+    def _enqueue_error(self, exc: Exception) -> None:
+        trigger_data = BoundEvent("error.execution", _sm=self.sm).build_trigger(
+            machine=self.sm, error=exc
+        )
+        self._engine.put(trigger_data)
+
     def _spawn_one_sync(self, callback: "CallbackWrapper", **kwargs):
         state: "State" = kwargs["state"]
         event_kwargs: dict = kwargs.get("event_kwargs", {})
 
         # Use meta.func to find the original (unwrapped) handler; the callback
         # system wraps everything in a signature_adapter closure.
-        handler = self._resolve_handler(callback.meta.func)
+        try:
+            handler = self._resolve_handler(callback.meta.func)
+        except Exception as e:
+            self._enqueue_error(e)
+            return
 
-        if handler is not None and _has_async_run(handler):
+        if handler is not None and _has_async_run(handler):  # pragma: no cover
             from .exceptions import InvalidDefinition
 
             raise InvalidDefinition(
-                "Cannot use IInvoke with async run() on the sync engine. "
-                "Add an async callback or listener to enable the async engine."
+                "Cannot run an IInvoke handler with async run() on the sync engine."
             )
 
         ctx = self._make_context(state, event_kwargs, handler=handler)
@@ -409,9 +424,11 @@ class InvokeManager:
                 # unrelated macrostep in progress, or stall if no macrostep is
                 # active (the internal queue is only drained within a macrostep).
                 # This matches done.invoke, which also uses the external queue.
+                self._record_outcome(ctx.invokeid, e)
                 self.sm.send("error.execution", error=e)
         else:
             if not ctx.cancelled.is_set():
+                self._record_outcome(ctx.invokeid, None)
                 self.sm.send(f"done.invoke.{ctx.invokeid}", data=result)
         finally:
             invocation.terminated = True
@@ -443,7 +460,11 @@ class InvokeManager:
         state: "State" = kwargs["state"]
         event_kwargs: dict = kwargs.get("event_kwargs", {})
 
-        handler = self._resolve_handler(callback.meta.func)
+        try:
+            handler = self._resolve_handler(callback.meta.func)
+        except Exception as e:
+            self._enqueue_error(e)
+            return
         ctx = self._make_context(state, event_kwargs, handler=handler)
         invocation = Invocation(invokeid=ctx.invokeid, state_id=state.id, ctx=ctx)
 
@@ -454,6 +475,8 @@ class InvokeManager:
         from .engines.base import _processing_step
 
         loop = asyncio.get_running_loop()
+        if not is_sync_context_loop(loop):
+            ctx.send = self._sender_through(loop)
         # Invoke handlers run outside the macrostep that spawned them.
         with _processing_step(None):
             task = loop.create_task(self._run_async_handler(callback, handler, ctx, invocation))
@@ -467,6 +490,9 @@ class InvokeManager:
         invocation: Invocation,
     ):
         try:
+            # A cancellation requested from another thread is queued behind the task's first step.
+            if ctx.cancelled.is_set():
+                return
             if handler is not None and _has_async_run(handler):
                 # Async IInvoke: call run() and await the coroutine directly
                 # on the event loop (no executor needed).
@@ -493,6 +519,7 @@ class InvokeManager:
         except Exception as e:
             if not ctx.cancelled.is_set():
                 # External queue — see comment in _run_sync_handler.
+                self._record_outcome(ctx.invokeid, e)
                 await self.sm.send("error.execution", error=e)
         else:
             if not ctx.cancelled.is_set():
@@ -506,12 +533,93 @@ class InvokeManager:
                 ctx.cancelled.is_set(),
             )
 
+    def _sender_through(self, loop: asyncio.AbstractEventLoop) -> "Callable[..., Any]":
+        """Build a ``ctx.send`` whose events are processed by ``loop``.
+
+        Processed in the executor thread of a sync handler, they would create the tasks of the
+        states they enter on an event loop that stops as soon as ``send`` returns.
+        """
+
+        def send(*args, **kwargs):
+            if get_running_loop_or_none() is None and loop.is_running():
+                return self._send_to_loop(loop, *args, **kwargs)
+            return self.sm.send(*args, **kwargs)
+
+        return send
+
+    def _send_to_loop(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        /,
+        event: str,
+        *args,
+        delay: "float | None" = None,
+        send_id: "str | None" = None,
+        internal: "bool | None" = None,
+        **kwargs,
+    ) -> None:
+        # Enqueue before returning so an event sent by a sync handler stays ahead of the
+        # done.invoke or error.execution queued when the handler returns.
+        try:
+            bound = BoundEvent.for_machine(self.sm, event, delay=delay, internal=internal)
+            trigger = bound.build_trigger(*args, machine=self.sm, send_id=send_id, **kwargs)
+            future: asyncio.Future[object] = loop.create_future()
+            trigger.future = future
+            self.sm._put_nonblocking(trigger, internal=bound.internal)
+        except Exception as e:
+            run_in_loop(loop, self._report_handler_send_error, e)
+            return None
+
+        run_in_loop(loop, self._start_delivery, future)
+        return None
+
+    def _start_delivery(self, caller_future: "asyncio.Future[object]") -> None:
+        caller_future.add_done_callback(self._report_future_error)
+        self._latest_delivery = caller_future
+        if self._delivery_task is None or self._delivery_task.done():
+            self._delivery_task = asyncio.get_running_loop().create_task(self._drain_delivered())
+
+    async def _drain_delivered(self) -> None:
+        while self._latest_delivery is not None:
+            target = self._latest_delivery
+            self._latest_delivery = None
+            try:
+                await self.sm._processing_loop(target)
+            except Exception as e:
+                if not target.done() or target.exception() is not e:
+                    self._report_handler_send_error(e)
+
+    @staticmethod
+    def _report_future_error(future: "asyncio.Future[object]") -> None:
+        if not future.cancelled():
+            exc = future.exception()
+            if exc is not None:
+                InvokeManager._report_handler_send_error(exc)
+
+    @staticmethod
+    def _report_handler_send_error(exc: BaseException) -> None:
+        asyncio.get_running_loop().call_exception_handler(
+            {"message": "Error while processing an event sent by a handler", "exception": exc}
+        )
+
+    def _record_outcome(self, invokeid: str, error: "Exception | None") -> None:
+        self._pending_outcomes[invokeid] = error
+        if error is not None:
+            self._pending_error_ids[id(error)] = invokeid
+
+    def _clear_outcome(self, invokeid: str) -> "Exception | None":
+        error = self._pending_outcomes.pop(invokeid, None)
+        if error is not None:
+            self._pending_error_ids.pop(id(error), None)
+        return error
+
     async def _send_done_async(self, invokeid: str, result: Any):
         """Send ``done.invoke`` and report an error raised while processing it.
 
         The invocation's task drives the macrostep when the machine is idle, and no caller
         awaits that task, so the error goes to the event loop's exception handler.
         """
+        self._record_outcome(invokeid, None)
         try:
             await self.sm.send(f"done.invoke.{invokeid}", data=result)
         except Exception as e:
@@ -539,12 +647,8 @@ class InvokeManager:
                 self._debug("%s Error in on_cancel for %s", self._log_id, invokeid, exc_info=True)
 
         # 3) Cancel the async task (raises CancelledError at next await).
-        if (
-            invocation.task is not None
-            and invocation.task is not asyncio.current_task()
-            and not invocation.task.done()
-        ):
-            invocation.task.cancel()
+        if invocation.task is not None and not invocation.task.done():
+            _cancel_task(invocation.task)
 
         # 4) Wait for the sync thread to actually finish (skip if we ARE
         #    that thread — e.g. done.invoke processed from within the handler).
@@ -554,6 +658,26 @@ class InvokeManager:
             and invocation.thread.is_alive()
         ):
             invocation.thread.join(timeout=2.0)
+
+        # 5) Drop any queued outcome (done.invoke or error.execution) if still pending.
+        self._drop_queued_outcome(invokeid)
+
+    def _drop_queued_outcome(self, invokeid: str) -> None:
+        if invokeid not in self._pending_outcomes:
+            return
+        error = self._clear_outcome(invokeid)
+        done_event = f"done.invoke.{invokeid}"
+
+        def is_outcome(trigger_data: "TriggerData") -> bool:
+            if trigger_data.event == done_event:
+                return True
+            return (
+                error is not None
+                and trigger_data.event == "error.execution"
+                and trigger_data.kwargs.get("error") is error
+            )
+
+        self._engine.external_queue.cancel_where(is_outcome)
 
     def send_to_child(self, invokeid: str, event: str, **data) -> bool:
         """Send an event to an invoked child session by its invokeid.
@@ -587,6 +711,11 @@ class InvokeManager:
         if event_name.startswith("done.invoke."):
             invokeid = event_name[len("done.invoke.") :]
             trigger_data.kwargs.setdefault("_invokeid", invokeid)
+            self._clear_outcome(invokeid)
+        elif event_name == "error.execution":
+            inv_id = self._pending_error_ids.pop(id(trigger_data.kwargs.get("error")), None)
+            if inv_id is not None:
+                self._pending_outcomes.pop(inv_id, None)
 
         for inv in list(self._active.values()):
             handler = inv._handler
@@ -638,21 +767,21 @@ class InvokeManager:
 
     @staticmethod
     def _resolve_handler(underlying: Any) -> "Any | None":
-        """Determine the handler type from the resolved callable."""
+        """Determine and instantiate a per-invocation handler from the resolved callable."""
         from .statemachine import StateChart
 
-        if isinstance(underlying, _InvokeCallableWrapper):
-            inner = underlying._invoke_handler
-            if isinstance(inner, type) and issubclass(inner, StateChart):
-                return StateChartInvoker(inner)
-            # Return the inner handler directly if it's an IInvoke instance
-            # (e.g., SCXMLInvoker) so duck-typed attributes like invoke_id are accessible.
-            # Exclude classes — @runtime_checkable matches classes that define run().
-            if not isinstance(inner, type) and isinstance(inner, IInvoke):
-                return inner
-            return underlying
-        if isinstance(underlying, IInvoke):
-            return underlying
-        if isinstance(underlying, type) and issubclass(underlying, StateChart):
-            return StateChartInvoker(underlying)
+        target = (
+            underlying._invoke_handler
+            if isinstance(underlying, _InvokeCallableWrapper)
+            else underlying
+        )
+        if isinstance(target, type):
+            if issubclass(target, StateChart):
+                return StateChartInvoker(target)
+            if isinstance(target, IInvoke):
+                return target()
+            return None
+        if isinstance(target, IInvoke):
+            spawn = getattr(target, "_spawn_handler", None)
+            return spawn() if callable(spawn) else target
         return None

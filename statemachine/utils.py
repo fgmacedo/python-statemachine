@@ -1,9 +1,7 @@
 import asyncio
-import re
 import threading
+from collections.abc import Callable
 from typing import Any
-
-_SEPARATOR_RE = re.compile(r"[_.]")
 
 _cached_loop = threading.local()
 """Loop that will be used when the SM is running in a synchronous context. One loop per thread."""
@@ -41,7 +39,59 @@ def humanize_id(id: str) -> str:
     >>> humanize_id("error.execution")
     'Error execution'
     """
-    return _SEPARATOR_RE.sub(" ", id).strip().capitalize()
+    return id.replace("_", " ").replace(".", " ").strip().capitalize()
+
+
+def get_running_loop_or_none() -> "asyncio.AbstractEventLoop | None":
+    """The event loop running in the current thread, if any."""
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
+def is_sync_context_loop(loop: asyncio.AbstractEventLoop) -> bool:
+    """Whether ``loop`` is the one :func:`run_async_from_sync` runs in the current thread.
+
+    Such a loop only runs while a call made from synchronous code lasts.
+    """
+    return getattr(_cached_loop, "loop", None) is loop
+
+
+def run_in_loop(
+    loop: asyncio.AbstractEventLoop, callback: "Callable[..., object]", *args: Any
+) -> bool:
+    """Run ``callback`` in the thread of ``loop``: now if it is the running loop, otherwise by
+    waking it up.
+
+    Returns whether the loop took the callback. A closed loop does not, as it never runs again.
+    """
+    if get_running_loop_or_none() is loop:
+        callback(*args)
+        return True
+    try:
+        loop.call_soon_threadsafe(callback, *args)
+    except RuntimeError:
+        return False
+    return True
+
+
+def resolve_future(future: "asyncio.Future[Any] | None", result: Any) -> None:
+    """Resolve a future of any event loop, if present and not yet done."""
+    if future is not None and not future.done():
+        run_in_loop(future.get_loop(), _settle, future, future.set_result, result)
+
+
+def reject_future(future: "asyncio.Future[Any] | None", exc: BaseException) -> bool:
+    """Reject a future of any event loop; returns whether its loop accepted the rejection."""
+    if future is None or future.done():
+        return False
+    return run_in_loop(future.get_loop(), _settle, future, future.set_exception, exc)
+
+
+def _settle(future: "asyncio.Future[Any]", setter: "Callable[[Any], None]", value: Any) -> None:
+    if not future.done():
+        setter(value)
 
 
 def run_async_from_sync(coroutine: "Any") -> "Any":

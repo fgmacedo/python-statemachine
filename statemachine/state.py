@@ -1,28 +1,39 @@
 from collections.abc import Generator
 from collections.abc import Mapping
 from enum import Enum
+from itertools import count
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 from weakref import ref
 
+from ._body_scope import current_body_scope
+from ._body_scope import pop_body_scope
+from ._body_scope import push_body_scope
 from .callbacks import CallbackGroup
 from .callbacks import CallbackPriority
+from .callbacks import CallbackSpec
 from .callbacks import CallbackSpecList
-from .event import Event
-from .event import _expand_event_id
+from .callbacks import SpecListGrouper
 from .exceptions import InvalidDefinition
 from .i18n import _
-from .invoke import normalize_invoke_callbacks
 from .transition import Transition
 from .transition_list import TransitionList
 from .utils import humanize_id
 
 if TYPE_CHECKING:
+    from .blueprint import HistoryBlueprint
+    from .blueprint import StateBlueprint
     from .statemachine import StateChart
 
 
+_state_token_gen = count(1)
+_next_state_token = _state_token_gen.__next__
+
+
 class _TransitionBuilder:
+    __slots__ = ("_state",)
+
     def __init__(self, state: "State"):
         self._state = state
 
@@ -34,31 +45,66 @@ class _TransitionBuilder:
 
 
 class _ToState(_TransitionBuilder):
+    __slots__ = ()
+
     def __call__(self, *states: "State | NestedStateFactory | None", **kwargs):
-        transitions = TransitionList(
-            Transition(self._state, cast("State | None", state), **kwargs) for state in states
-        )
-        self._state.transitions.add_transitions(transitions)
-        return transitions
+        source = self._state
+        transitions = [
+            Transition(source, cast("State | None", state), **kwargs) for state in states
+        ]
+        scope = current_body_scope()
+        if scope is not None:
+            scope.transitions.extend(transitions)
+        elif not source._sealed:
+            source.transitions.transitions.extend(transitions)
+        tl = TransitionList()
+        tl.transitions = transitions
+        return tl
 
 
 class _FromState(_TransitionBuilder):
+    __slots__ = ()
+
     def any(self, **kwargs):
         """Create transitions from all non-final states (reversed)."""
         return self.__call__(AnyState(), **kwargs)
 
     def __call__(self, *states: "State | NestedStateFactory", **kwargs):
-        transitions = TransitionList()
+        target = self._state
+        scope = current_body_scope()
+        transitions: list[Transition] = []
         for origin in states:
             state = cast(State, origin)
-            transition = Transition(state, self._state, **kwargs)
-            state.transitions.add_transitions(transition)
-            transitions.add_transitions(transition)
-        return transitions
+            transition = Transition(state, target, **kwargs)
+            if scope is not None:
+                scope.transitions.append(transition)
+            elif not state._sealed:
+                state.transitions.transitions.append(transition)
+            transitions.append(transition)
+        tl = TransitionList()
+        tl.transitions = transitions
+        return tl
+
+
+def _build_history_stub(bp: "HistoryBlueprint", parent: "State") -> "HistoryState":
+    hist_stub = HistoryState(name=bp.name, value=bp.value, type=bp.type)
+    hist_stub._set_id(bp.id)
+    hist_stub.parent = parent
+    hist_stub._token = bp.token if bp.token is not None else id(hist_stub)
+    hist_stub._sealed = True
+    hist_stub._specs._sealed = True
+    hist_stub._specs._owner = hist_stub
+    return hist_stub
 
 
 class NestedStateFactory(type):
-    def __new__(  # type: ignore [misc]  # noqa: C901
+    @classmethod
+    def __prepare__(mcs, _name, _bases, /, **kwargs):  # type: ignore[override]
+        if not _bases:
+            return {}
+        return push_body_scope()
+
+    def __new__(  # type: ignore [misc]
         cls, classname, bases, attrs, name="", **kwargs
     ) -> "State":
         if not bases:
@@ -66,59 +112,29 @@ class NestedStateFactory(type):
             new_cls._factory_kwargs = kwargs  # type: ignore [attr-defined]
             return new_cls  # type: ignore [return-value]
 
+        from .blueprint import StateBodyOptions
+        from .blueprint import read_body_blueprint
+
+        scope = pop_body_scope(attrs)
+
         # Inherit factory kwargs from base classes (e.g., parallel=True from State.Parallel)
         inherited_kwargs: dict = {}
         for base in bases:
             inherited_kwargs.update(getattr(base, "_factory_kwargs", {}))
         inherited_kwargs.update(kwargs)
 
-        # Lazy import to avoid circular dependency (states.py imports state.py)
-        from .states import States
-
-        states = []
-        history = []
-        callbacks = {}
-        # Order is significant: a ``HistoryState`` is a ``State``, and an ``Event`` is a
-        # callable ``str``, so both would be captured by a later branch.
-        for key, value in attrs.items():
-            if isinstance(value, States):
-                for state_id, state in value.items():
-                    state._set_id(state_id)
-                    states.append(state)
-            elif isinstance(value, HistoryState):
-                value._set_id(key)
-                history.append(value)
-            elif isinstance(value, State):
-                value._set_id(key)
-                states.append(value)
-            elif isinstance(value, TransitionList):
-                for event_id in _expand_event_id(key):
-                    value.add_event(event_id)
-            elif isinstance(value, Event):
-                event_ids = [value.id] if value._has_real_id else _expand_event_id(key)
-                events = [
-                    Event(
-                        id=event_id,
-                        name=value.name,
-                        delay=value.delay,
-                        internal=value.internal,
-                    )
-                    for event_id in event_ids
-                ]
-                if value._transitions is not None:
-                    for event in events:
-                        value._transitions.add_event(event)
-            elif getattr(value, "attr_name", None):
-                if value.is_event:
-                    for event_id in _expand_event_id(key):
-                        value._transitions.add_event(event_id)
-                callbacks[value.attr_name] = value
-            elif callable(value):
-                callbacks[key] = value
-
-        return State(
-            name=name, states=states, history=history, _callbacks=callbacks, **inherited_kwargs
+        shell_token = _next_state_token()
+        blueprint, _ = read_body_blueprint(
+            state_id=classname,
+            attrs=attrs,
+            scope=scope,
+            nested=True,
+            name=name,
+            token=shell_token,
+            options=StateBodyOptions(**inherited_kwargs),
         )
+
+        return _NestedStateShell(blueprint, token=shell_token)
 
     @classmethod
     def to(cls, *args: "State | NestedStateFactory", **kwargs) -> "_ToState":  # pragma: no cover
@@ -137,6 +153,76 @@ class NestedStateFactory(type):
             The actual implementation belongs to the :ref:`State` class.
         """
         return _FromState(State())
+
+
+_STATE_GROUPERS: dict[str, CallbackGroup] = {
+    "enter": CallbackGroup.ENTER,
+    "exit": CallbackGroup.EXIT,
+    "invoke": CallbackGroup.INVOKE,
+}
+
+_STATE_RESERVED_ATTRS: frozenset[str] = frozenset(
+    {
+        "name",
+        "value",
+        "id",
+        "initial",
+        "final",
+        "parallel",
+        "parent",
+        "states",
+        "history",
+        "transitions",
+        "enter",
+        "exit",
+        "invoke",
+        "to",
+        "from_",
+        "ancestors",
+        "is_descendant",
+        "is_compound",
+        "is_history",
+        "is_atomic",
+        "is_active",
+        "document_order",
+    }
+)
+
+
+def validate_donedata_final(final: bool) -> None:
+    """Reject ``donedata`` on any state that is not marked ``final=True``."""
+    if not final:
+        raise InvalidDefinition(_("'donedata' can only be specified on final states."))
+
+
+def _subclass_extra_slot_names(cls: type) -> tuple[str, ...]:
+    """Return custom ``__slots__`` declared on ``State`` subclasses (excluding ``State``'s own)."""
+    slots: list[str] = []
+    mro = cls.__mro__
+    for base in mro[: mro.index(State)]:
+        raw = base.__dict__.get("__slots__", ())
+        if isinstance(raw, str):
+            raw = (raw,)
+        for name in raw:
+            if name not in slots:
+                slots.append(name)
+    return tuple(slots)
+
+
+def extra_state_attrs(state: "State") -> tuple[tuple[str, Any], ...]:
+    """Collect custom attributes from both ``__dict__`` and custom subclass ``__slots__``."""
+    items: list[tuple[str, Any]] = []
+    if state.__dict__:
+        items.extend((k, v) for k, v in state.__dict__.items() if not isinstance(v, State))
+    if type(state) is not State:
+        for slot in _subclass_extra_slot_names(type(state)):
+            try:
+                val = getattr(state, slot)
+            except AttributeError:
+                continue
+            if not isinstance(val, State):
+                items.append((slot, val))
+    return tuple(items)
 
 
 class State:
@@ -230,6 +316,38 @@ class State:
     class Parallel(metaclass=NestedStateFactory, parallel=True):
         "Uses the class namespace to build a :ref:`State` instance of a parallel state"
 
+    __slots__ = (
+        "__dict__",
+        "__weakref__",
+        "name",
+        "value",
+        "_parallel",
+        "states",
+        "history",
+        "is_atomic",
+        "_initial",
+        "_final",
+        "_id",
+        "_parent",
+        "_sealed",
+        "_is_root",
+        "_is_declared_initial",
+        "_blueprint",
+        "_blueprint_path",
+        "_token",
+        "transitions",
+        "_specs",
+        "document_order",
+        "_hash",
+        "enter",
+        "exit",
+        "invoke",
+    )
+
+    enter: SpecListGrouper
+    exit: SpecListGrouper
+    invoke: SpecListGrouper
+
     def __init__(
         self,
         name: str = "",
@@ -243,7 +361,6 @@ class State:
         exit: Any = None,
         invoke: Any = None,
         donedata: Any = None,
-        _callbacks: Any = None,
     ):
         self.name = name
         self.value = value
@@ -253,28 +370,60 @@ class State:
         self.is_atomic = bool(not self.states)
         self._initial = initial
         self._final = final
-        self.is_active = False
         self._id: str = ""
-        self._callbacks = _callbacks
-        self.parent: "State | None" = None
+        self._parent: "State | None" = None
+        self._sealed: bool = False
+        self._is_root: bool = False
+        self._is_declared_initial: bool = initial
+        self._blueprint: "StateBlueprint | None" = None
+        self._blueprint_path: "tuple[str, ...] | None" = None
+        self._token: int = _next_state_token()
         self.transitions = TransitionList()
         self._specs = CallbackSpecList()
-        self.enter = self._specs.grouper(CallbackGroup.ENTER).add(
-            enter, priority=CallbackPriority.INLINE
-        )
-        self.exit = self._specs.grouper(CallbackGroup.EXIT).add(
-            exit, priority=CallbackPriority.INLINE
-        )
-        self.invoke = self._specs.grouper(CallbackGroup.INVOKE).add(
-            normalize_invoke_callbacks(invoke), priority=CallbackPriority.INLINE
-        )
+        if enter is not None:
+            self._specs.add(enter, group=CallbackGroup.ENTER, priority=CallbackPriority.INLINE)
+        if exit is not None:
+            self._specs.add(exit, group=CallbackGroup.EXIT, priority=CallbackPriority.INLINE)
+        if invoke is not None:
+            self._specs.add(invoke, group=CallbackGroup.INVOKE, priority=CallbackPriority.INLINE)
         if donedata is not None:
-            if not final:
-                raise InvalidDefinition(_("'donedata' can only be specified on final states."))
-            self.enter.add(donedata, priority=CallbackPriority.INLINE)
+            validate_donedata_final(final)
+            self._specs.add(donedata, group=CallbackGroup.ENTER, priority=CallbackPriority.INLINE)
         self.document_order = 0
         self._hash = id(self)
-        self._init_states()
+        if self.states or self.history:
+            self._init_states()
+
+    def __copy__(self) -> "State":
+        cls = type(self)
+        copied = object.__new__(cls)
+        State.__init__(
+            copied,
+            name=self.name,
+            value=self.value,
+            initial=self._initial,
+            final=self._final,
+            parallel=self._parallel,
+        )
+        for spec in self._specs.items:
+            copied._specs._add(spec, group=spec.group)
+        if self.__dict__:
+            copied.__dict__.update(self.__dict__)
+        if cls is not State:
+            for slot in _subclass_extra_slot_names(cls):
+                try:
+                    setattr(copied, slot, getattr(self, slot))
+                except AttributeError:
+                    pass
+        return copied
+
+    def __getattr__(self, name: str) -> Any:
+        group = _STATE_GROUPERS.get(name)
+        if group is not None:
+            grouper = self._specs.grouper(group)
+            setattr(self, name, grouper)
+            return grouper
+        raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
 
     def _init_states(self):
         for state in self.states:
@@ -287,6 +436,8 @@ class State:
             setattr(self, history.id, history)
 
     def __eq__(self, other):
+        if self._is_root or (isinstance(other, State) and other._is_root):
+            return self is other
         return (
             isinstance(other, State)
             and self.name == other.name
@@ -298,20 +449,68 @@ class State:
         return self._hash
 
     def _setup(self):
-        self.enter.add("on_enter_state", priority=CallbackPriority.GENERIC, is_convention=True)
-        self.enter.add(f"on_enter_{self.id}", priority=CallbackPriority.NAMING, is_convention=True)
-        self.exit.add("on_exit_state", priority=CallbackPriority.GENERIC, is_convention=True)
-        self.exit.add(f"on_exit_{self.id}", priority=CallbackPriority.NAMING, is_convention=True)
-        self.invoke.add("on_invoke_state", priority=CallbackPriority.GENERIC, is_convention=True)
-        self.invoke.add(
-            f"on_invoke_{self.id}", priority=CallbackPriority.NAMING, is_convention=True
-        )
-
-    def _on_event_defined(self, event: str, transition: Transition, states: list["State"]):
-        """Called by statemachine factory when an event is defined having a transition
-        starting from this state.
-        """
-        pass
+        specs = self._specs
+        sid = self._id
+        enter_name = f"on_enter_{sid}"
+        exit_name = f"on_exit_{sid}"
+        invoke_name = f"on_invoke_{sid}"
+        if not specs.items and sid != "state":
+            specs._add_conventions_unchecked(
+                (
+                    CallbackSpec(
+                        "on_enter_state",
+                        CallbackGroup.ENTER,
+                        is_convention=True,
+                        priority=CallbackPriority.GENERIC,
+                    ),
+                    CallbackSpec(
+                        enter_name,
+                        CallbackGroup.ENTER,
+                        is_convention=True,
+                        priority=CallbackPriority.NAMING,
+                    ),
+                    CallbackSpec(
+                        "on_exit_state",
+                        CallbackGroup.EXIT,
+                        is_convention=True,
+                        priority=CallbackPriority.GENERIC,
+                    ),
+                    CallbackSpec(
+                        exit_name,
+                        CallbackGroup.EXIT,
+                        is_convention=True,
+                        priority=CallbackPriority.NAMING,
+                    ),
+                    CallbackSpec(
+                        "on_invoke_state",
+                        CallbackGroup.INVOKE,
+                        is_convention=True,
+                        priority=CallbackPriority.GENERIC,
+                    ),
+                    CallbackSpec(
+                        invoke_name,
+                        CallbackGroup.INVOKE,
+                        is_convention=True,
+                        priority=CallbackPriority.NAMING,
+                    ),
+                ),
+                (
+                    "on_enter_state",
+                    enter_name,
+                    "on_exit_state",
+                    exit_name,
+                    "on_invoke_state",
+                    invoke_name,
+                ),
+            )
+            return
+        add = specs._add_convention
+        add("on_enter_state", CallbackGroup.ENTER, CallbackPriority.GENERIC)
+        add(enter_name, CallbackGroup.ENTER, CallbackPriority.NAMING)
+        add("on_exit_state", CallbackGroup.EXIT, CallbackPriority.GENERIC)
+        add(exit_name, CallbackGroup.EXIT, CallbackPriority.NAMING)
+        add("on_invoke_state", CallbackGroup.INVOKE, CallbackPriority.GENERIC)
+        add(invoke_name, CallbackGroup.INVOKE, CallbackPriority.NAMING)
 
     def __repr__(self):
         return (
@@ -362,20 +561,130 @@ class State:
     def is_compound(self):
         return bool(self.states) and not self.parallel
 
+    is_history: bool = False
+    is_active: bool = False
+
     @property
-    def is_history(self):
-        return isinstance(self, HistoryState)
+    def parent(self) -> "State | None":
+        """Enclosing compound or parallel state, or ``None`` for top-level states."""
+        if self._parent is None or self._parent._is_root:
+            return None
+        return self._parent
+
+    @parent.setter
+    def parent(self, value: "State | None") -> None:
+        self._parent = value
 
     def ancestors(self, parent: "State | None" = None) -> Generator["State", None, None]:  # noqa: UP043
-        selected = self.parent
-        while selected:
-            if parent and selected == parent:
+        """Yield enclosing compound/parallel states from innermost to outermost.
+
+        Stops before ``parent`` (if given) and before the internal machine root, so
+        top-level states yield no ancestors.
+        """
+        selected = self._parent
+        while selected is not None and not selected._is_root:
+            if parent is not None and selected == parent:
                 break
             yield selected
-            selected = selected.parent
+            selected = selected._parent
 
     def is_descendant(self, state: "State") -> bool:
-        return state in self.ancestors()
+        selected = self._parent
+        while selected is not None:
+            if selected == state:
+                return True
+            selected = selected._parent
+        return False
+
+
+class _NestedStateShell(State):
+    """Sealed declaration proxy for a ``State.Compound`` / ``State.Parallel`` body.
+
+    Child stubs are materialized lazily on attribute access (e.g. ``process.h``,
+    ``shire.bag_end``) or when ``states`` / ``history`` are inspected directly,
+    avoiding eager O(depth * N) ``State`` allocations during nested class bodies.
+    """
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        bp: "StateBlueprint",
+        *,
+        parent: "State | None" = None,
+        token: "int | None" = None,
+    ) -> None:
+        self.name = bp.name
+        self.value = bp.value
+        self._parallel = bp.parallel
+        self.is_atomic = not bool(bp.states)
+        self._initial = bp.initial
+        self._final = bp.final
+        self._id = ""
+        self._parent = parent
+        self._sealed = True
+        self._is_root = False
+        self._is_declared_initial = bp.initial
+        self._blueprint: "StateBlueprint | None" = bp
+        self._blueprint_path = None
+        if token is None:
+            token = bp.token if bp.token is not None else id(self)
+        self._token = token
+        self.transitions = TransitionList()
+        self._specs = CallbackSpecList()
+        self._specs._sealed = True
+        self._specs._owner = self
+        self.document_order = 0
+        self._hash = id(self)
+        if parent is not None:
+            self._set_id(bp.id)
+
+    def __copy__(self) -> "_NestedStateShell":
+        assert self._blueprint is not None
+        return _NestedStateShell(
+            self._blueprint,
+            parent=self._parent,
+            token=_next_state_token(),
+        )
+
+    def _get_child_stub(self, child_bp: "StateBlueprint") -> "State":
+        existing = self.__dict__.get(child_bp.id)
+        if existing is not None:
+            return cast(State, existing)
+        stub = _NestedStateShell(child_bp, parent=self)
+        self.__dict__[child_bp.id] = stub
+        return stub
+
+    def _get_history_stub(self, hist_bp: "HistoryBlueprint") -> "HistoryState":
+        existing = self.__dict__.get(hist_bp.id)
+        if existing is not None:
+            return cast(HistoryState, existing)
+        stub = _build_history_stub(hist_bp, parent=self)
+        self.__dict__[hist_bp.id] = stub
+        return stub
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "_blueprint" or (name.startswith("__") and name.endswith("__")):
+            raise AttributeError(name)
+        bp = self._blueprint
+        assert bp is not None
+        if name == "states":
+            result = [self._get_child_stub(child_bp) for child_bp in bp.states]
+            self.states = result
+            return result
+        if name == "history":
+            h_result = [self._get_history_stub(hist_bp) for hist_bp in bp.history]
+            self.history = h_result
+            return h_result
+        if name in _STATE_GROUPERS:
+            return super().__getattr__(name)
+        for child_bp in bp.states:
+            if child_bp.id == name:
+                return self._get_child_stub(child_bp)
+        for hist_bp in bp.history:
+            if hist_bp.id == name:
+                return self._get_history_stub(hist_bp)
+        return super().__getattr__(name)
 
 
 class InstanceState(State):
@@ -385,6 +694,8 @@ class InstanceState(State):
     transitions, etc.) and explicit property overrides for attributes that access private
     fields or have custom logic (id, initial, final, parallel, is_active).
     """
+
+    __slots__ = ("_state", "_machine", "_instance_states")
 
     def __init__(
         self,
@@ -399,10 +710,12 @@ class InstanceState(State):
         # No _init_states(): it would rebind the shared children's ``parent`` to this proxy.
 
     def __getattr__(self, name: str):
+        if name == "_state" or (name.startswith("__") and name.endswith("__")):
+            raise AttributeError(name)
         value = getattr(self._state, name)
         if isinstance(value, State):
             value = self._instance_states.get(value.value, value)
-        self.__dict__[name] = value
+        setattr(self, name, value)
         return value
 
     def __eq__(self, other):
@@ -413,6 +726,14 @@ class InstanceState(State):
 
     def __repr__(self):
         return repr(self._state)
+
+    def __copy__(self) -> "InstanceState":
+        copied = object.__new__(type(self))
+        copied._state = self._state
+        copied._machine = self._machine
+        copied._instance_states = self._instance_states
+        copied._hash = self._hash
+        return copied
 
     @property
     def id(self) -> str:
@@ -431,6 +752,10 @@ class InstanceState(State):
         return self._state._parallel
 
     @property
+    def is_history(self) -> bool:  # type: ignore[override]
+        return self._state.is_history
+
+    @property
     def is_active(self):
         machine = self._machine()
         assert machine is not None
@@ -438,30 +763,10 @@ class InstanceState(State):
 
 
 class AnyState(State):
-    """A special state that works as a "ANY" placeholder.
+    """A special state that works as an "ANY" placeholder.
 
-    It is used as the "From" state of a transtion,
-    until the state machine class is evaluated.
+    Used as the source of ``from_.any()`` transitions until the blueprint is compiled.
     """
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._copies: dict[tuple[int, int], Transition] = {}
-        """Transition copied onto each state, keyed by ``(id(transition), id(state))``, so an
-        attribute that declares several ids adds them all to one copy."""
-
-    def _on_event_defined(self, event: str, transition: Transition, states: list[State]):
-        for state in states:
-            if state.final:
-                continue
-            key = (id(transition), id(state))
-            copy = self._copies.get(key)
-            if copy is None:
-                copy = transition._copy_with_args(source=state, event=event)
-                self._copies[key] = copy
-                state.transitions.add_transitions(copy)
-            else:
-                copy.add_event(event)
 
 
 class HistoryType(str, Enum):
@@ -481,9 +786,12 @@ class HistoryType(str, Enum):
 
 
 class HistoryState(State):
+    __slots__ = ("type",)
+
+    is_history: bool = True
+
     def __init__(
         self, name: str = "", value: Any = None, type: "str | HistoryType" = HistoryType.SHALLOW
     ):
         super().__init__(name=name, value=value)
         self.type = HistoryType(type)
-        self.is_active = False

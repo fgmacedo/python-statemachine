@@ -1,37 +1,142 @@
 import re
+import warnings
 from typing import Any
+from typing import Generic
 
 from . import registry
+from ._body_scope import is_statechart_declaration
+from .blueprint import StateBlueprint
+from .blueprint import StateChartBlueprint
+from .blueprint import has_statechart_declarations
+from .blueprint import iter_blueprint_declarations
+from .blueprint import merge_mro_blueprints
+from .blueprint import pop_body_scope
+from .blueprint import push_body_scope
+from .blueprint import read_body_blueprint
+from .callback_names import check_callback_names
+from .callback_names import is_convention_callable
+from .callback_names import scoped_ambiguous_callback_names
 from .callbacks import CallbackGroup
 from .callbacks import CallbackPriority
 from .callbacks import CallbackSpecList
-from .callbacks import SpecReference
-from .callbacks import is_unbounded_reference
+from .compiler import CompiledStateChart
+from .compiler import compile_blueprint
 from .event import Event
-from .event import _expand_event_id
 from .exceptions import InvalidDefinition
-from .graph import disconnected_states
-from .graph import iterate_states
-from .graph import iterate_states_and_transitions
-from .graph import states_without_path_to_final_states
+from .exceptions import NameClashWarning
+from .graph import iterate_root_states_and_transitions
 from .i18n import _
-from .spec_parser import names_in_boolean_expr
 from .state import State
-from .states import States
-from .transition import Transition
-from .transition_list import TransitionList
+
+_INTERNAL_METADATA_ATTRS: frozenset[str] = frozenset(
+    {
+        "__blueprint__",
+        "__own_blueprint__",
+        "_root_state",
+        "states",
+        "states_map",
+        "_state_aliases",
+        "_events",
+        "_protected_attrs",
+        "_specs",
+        "_abstract",
+        "initial_state",
+        "final_states",
+        "_class_listeners",
+        "_scoped_specs",
+        "_ambiguous_callback_names",
+    }
+)
+
+_CALLBACK_SKIP_ATTRS: frozenset[str] = _INTERNAL_METADATA_ATTRS | {
+    "model",
+    "state_field",
+    "start_value",
+    "send",
+}
+
+_PROTECTED_API_ATTRS: frozenset[str] = _CALLBACK_SKIP_ATTRS | {
+    "name",
+    "id",
+    "start_configuration_values",
+    "history_values",
+    "TransitionNotAllowed",
+    "events",
+    "allowed_events",
+    "enabled_events",
+    "configuration",
+    "configuration_values",
+    "current_state",
+    "current_state_value",
+    "is_terminated",
+    "raise_",
+    "cancel_event",
+    "activate_initial_state",
+    "add_listener",
+    "active_listeners",
+    "bind_events_to",
+    "listeners",
+    "listeners_inherit",
+}
+
+_MISSING = object()
+
+_REBUILT_INTERNAL_KEYS: frozenset[str] = _INTERNAL_METADATA_ATTRS
 
 
-def _same_callable(func: Any, other: Any) -> bool:
-    return type(func) is type(other) and func == other
+def root_state(cls: "StateMachineMetaclass") -> State:
+    """Return the internal root compound state owning the top-level states of ``cls``."""
+    return cls._root_state
 
 
-def _can_store_apart(existing: Any, owners: list[tuple[State, Any]]) -> bool:
-    """Only callbacks held by object can move to a key of their own: a name is still
-    reachable through ``self.<name>``, so it must not lose a plain method or attribute."""
-    return all(is_unbounded_reference(func) for _, func in owners) and (
-        existing is None or isinstance(existing, Event) or is_unbounded_reference(existing)
-    )
+def _extract_rebuilt_attrs(
+    attrs: dict[str, Any],
+) -> tuple[dict[str, Any], "StateChartBlueprint | None", "StateBlueprint | None"]:
+    """Handle class decorators like ``@dataclass(slots=True)`` that rebuild a class from
+    its ``__dict__``, stripping compiled metadata so it is recompiled cleanly."""
+    rebuilt_bp = attrs.get("__blueprint__")
+    rebuilt_own = attrs.get("__own_blueprint__")
+    if isinstance(rebuilt_bp, StateChartBlueprint):
+        cleaned = {
+            k: v
+            for k, v in attrs.items()
+            if k not in _REBUILT_INTERNAL_KEYS and not getattr(v, "_is_root", False)
+        }
+        return cleaned, rebuilt_bp, rebuilt_own
+    return attrs, None, None
+
+
+def _collect_mro_ancestors(cls: type) -> list[tuple[type, StateBlueprint]]:
+    """Collect ``(ancestor_cls, own_blueprint)`` pairs along ``reversed(cls.__mro__[1:])``.
+
+    Each ancestor appears at most once (diamond-safe). Plain Python mixins that declare
+    ``State``/``Event``/``Transition`` objects are read via the same blueprint reader.
+    """
+    ancestors: list[tuple[type, StateBlueprint]] = []
+    for base in reversed(cls.__mro__[1:]):
+        if base in (object, Generic):
+            continue
+        own_bp = base.__dict__.get("__own_blueprint__")
+        if isinstance(own_bp, StateBlueprint):
+            if (
+                own_bp.states
+                or own_bp.history
+                or own_bp.transitions
+                or own_bp.events
+                or own_bp.state_callbacks
+                or own_bp.event_callbacks
+            ):
+                ancestors.append((base, own_bp))
+        elif has_statechart_declarations(base.__dict__):
+            mixin_bp, _ = read_body_blueprint(
+                state_id="__root__",
+                attrs=base.__dict__,
+                scope=None,
+                nested=False,
+                name=base.__name__,
+            )
+            ancestors.append((base, mixin_bp))
+    return ancestors
 
 
 class StateMachineMetaclass(type):
@@ -47,63 +152,302 @@ class StateMachineMetaclass(type):
     """If ``True`` and final states exist, non-final states without a path to any final
     state raise ``InvalidDefinition``."""
 
+    validate_callback_name_conflicts: bool = True
+    """If ``True``, a method that the machine, its model or a listener defines under a name
+    bound both to an event (``on_<event>``) and to a state (``on_enter_<state>``,
+    ``on_exit_<state>``, ``on_invoke_<state>``, ``on_init_<state>``) is reported:
+    ``on_init_<state>`` raises ``InvalidDefinition``, the others emit a
+    ``DeprecationWarning``."""
+
+    @classmethod
+    def __prepare__(mcs, _name, _bases, /, **kwargs):  # type: ignore[override]
+        return push_body_scope()
+
+    def __new__(
+        mcs,
+        name: str,
+        bases: tuple[type],
+        attrs: dict[str, Any],
+        *,
+        register: bool = True,
+    ):
+        shadowed = _PROTECTED_API_ATTRS & attrs.keys()
+        if shadowed:
+            class_attrs = {
+                k: v
+                for k, v in attrs.items()
+                if not (k in shadowed and is_statechart_declaration(v))
+            }
+            return super().__new__(mcs, name, bases, class_attrs)
+        return super().__new__(mcs, name, bases, attrs)
+
     def __init__(
         cls,
         name: str,
         bases: tuple[type],
         attrs: dict[str, Any],
+        *,
+        register: bool = True,
     ) -> None:
+        scope = pop_body_scope(attrs)
+        cleaned_attrs, rebuilt_bp, rebuilt_own = _extract_rebuilt_attrs(attrs)
         super().__init__(name, bases, attrs)
-        registry.register(cls)
+        if register:
+            registry.register(cls)
+
+        cls._specs = CallbackSpecList()
+        cls._specs._add_convention(
+            "prepare_event", CallbackGroup.PREPARE, CallbackPriority.GENERIC
+        )
+        cls._warn_deprecated_attributes(bases, cleaned_attrs)
+        cls._collect_class_listeners(cleaned_attrs, bases)
+
+        blueprint, own_root, history_default_attrs, clash_blueprints = cls._resolve_blueprint(
+            cleaned_attrs, scope, rebuilt_bp, rebuilt_own
+        )
+        cls._apply_compiled_blueprint(
+            blueprint,
+            own_root,
+            cleaned_attrs,
+            history_default_attrs,
+            check_names=rebuilt_bp is None,
+        )
+        if clash_blueprints:
+            cls._warn_name_clashes(clash_blueprints)
+
+    def _resolve_blueprint(
+        cls,
+        cleaned_attrs: dict[str, Any],
+        scope: Any,
+        rebuilt_bp: "StateChartBlueprint | None",
+        rebuilt_own: "StateBlueprint | None",
+    ) -> tuple[StateChartBlueprint, StateBlueprint, list[str], list[StateBlueprint]]:
+        if rebuilt_bp is not None:
+            return rebuilt_bp, rebuilt_own or rebuilt_bp.root, [], []
+
+        pre_blueprint: "StateChartBlueprint | None" = cleaned_attrs.pop("_pre_blueprint", None)
+        if pre_blueprint is not None:
+            delattr(cls, "_pre_blueprint")
+            return pre_blueprint, pre_blueprint.root, [], []
+
+        own_root, history_default_attrs = read_body_blueprint(
+            state_id="__root__",
+            attrs=cleaned_attrs,
+            scope=scope,
+            nested=False,
+            name=cls.__name__,
+        )
+        ancestors = _collect_mro_ancestors(cls)
+        blueprint = merge_mro_blueprints(
+            ancestors,
+            cls,
+            own_root,
+            name=cls.__name__,
+            start_configuration_values=tuple(getattr(cls, "start_configuration_values", ())),
+            validate_disconnected_states=cls.validate_disconnected_states,
+            validate_trap_states=cls.validate_trap_states,
+            validate_final_reachability=cls.validate_final_reachability,
+            validate_callback_name_conflicts=cls.validate_callback_name_conflicts,
+        )
+        clash_blueprints = [
+            *_direct_plain_mixin_blueprints(cls, ancestors),
+            own_root,
+        ]
+        return blueprint, own_root, history_default_attrs, clash_blueprints
+
+    def _apply_compiled_blueprint(
+        cls,
+        blueprint: StateChartBlueprint,
+        own_root: StateBlueprint,
+        attrs: dict[str, Any],
+        history_default_attrs: list[str],
+        *,
+        check_names: bool = True,
+    ) -> None:
+        compiled = compile_blueprint(blueprint, owner_cls=cls)
+
+        # Strip user-declared shadows of protected library API names and history-default attrs
+        # BEFORE binding compiled metadata onto `cls` (prevents deleting freshly set metadata).
+        cls._strip_shadowed_body_attrs(history_default_attrs)
+
         cls.name = cls.__name__
         cls.id = cls.name.lower()
-        # TODO: Experiment with the IDEA of a root state
-        # cls.root = State(id=cls.id, name=cls.name)
-        cls.states: States = States()
-        cls.states_map: dict[Any, State] = {}
-        """Map of ``state.value`` to the corresponding :ref:`state`."""
+        cls.__blueprint__ = blueprint
+        cls.__own_blueprint__ = own_root
+        cls._root_state = compiled.root
+        cls.states = compiled.states
+        cls.states_map = compiled.states_map
+        cls._state_aliases = compiled.state_aliases
+        cls._events = compiled.events
+        cls.initial_state = compiled.initial_state
+        cls.final_states = compiled.final_states
+        cls._abstract = compiled.abstract
+        cls._scoped_specs: dict[int, tuple[str, dict[str, Any]]] = {}
+        cls._ambiguous_callback_names = compiled.ambiguous_callback_names
 
-        cls._abstract = True
-        cls._events: dict[Event, None] = {}  # used Dict to preserve order and avoid duplicates
-        cls._protected_attrs: set = set()
-        cls._events_to_update: dict[Event, list[Event]] = {}
-        cls._specs = CallbackSpecList()
-        cls.prepare = cls._specs.grouper(CallbackGroup.PREPARE).add(
-            "prepare_event", priority=CallbackPriority.GENERIC, is_convention=True
-        )
-        cls.add_inherited(bases)
-        cls.add_from_attributes(attrs)
-        cls._collect_class_listeners(attrs, bases)
-        cls._update_event_references()
+        cls._publish_states(compiled)
+        cls._publish_events(compiled, attrs)
 
-        if not cls.states:
+        if compiled.abstract:
+            cls._protected_attrs = _CALLBACK_SKIP_ATTRS
             return
 
-        cls._initials_by_document_order(list(cls.states), parent=None)
+        cls._protected_attrs = _CALLBACK_SKIP_ATTRS | cls.states._states.keys()
 
-        initials = [s for s in cls.states if s.initial]
-        parallels = [s.id for s in cls.states if s.parallel]
-        root_only_has_parallels = len(cls.states) == len(parallels)
+        if compiled.nested_methods:
+            all_state_ids = {s.id for s in compiled.states_map.values()}
+            scoped_by_state = cls._unpack_nested_methods(compiled.nested_methods, all_state_ids)
+            if scoped_by_state:
+                cls._scoped_specs = _build_scoped_specs(
+                    compiled.root, compiled.transition_owners, scoped_by_state
+                )
+        if check_names and cls._ambiguous_callback_names:
+            defined = {
+                name
+                for name in cls._ambiguous_callback_names
+                if is_convention_callable(getattr(cls, name, None))
+            }
+            if cls._scoped_specs:
+                defined |= scoped_ambiguous_callback_names(compiled.root, cls._scoped_specs)
+            check_callback_names(cls.__name__, defined, stacklevel=3)
+        cls._expand_docstring()
 
-        if len(initials) != 1 and not root_only_has_parallels:
+    def _strip_shadowed_body_attrs(cls, history_default_attrs: list[str]) -> None:
+        for attr_name in history_default_attrs:
+            if attr_name in cls.__dict__:
+                delattr(cls, attr_name)
+
+    def _publish_states(cls, compiled: CompiledStateChart) -> None:
+        for state in compiled.states:
+            if state.id not in _PROTECTED_API_ATTRS:
+                setattr(cls, state.id, state)
+        if compiled.root.history:
+            for hist in compiled.root.history:
+                if hist.id not in _PROTECTED_API_ATTRS:
+                    setattr(cls, hist.id, hist)
+        if compiled.state_aliases:
+            for alias, state in compiled.state_aliases.items():
+                if alias not in _PROTECTED_API_ATTRS:
+                    setattr(cls, alias, state)
+
+    def _validate_nested_event_alias(
+        cls, alias: str, top_state_ids: "set[str] | tuple[str, ...]", attrs: dict[str, Any]
+    ) -> None:
+        existing = cls.__dict__.get(alias)
+        if alias in top_state_ids or (
+            existing is not None and not isinstance(existing, Event) and alias in attrs
+        ):
             raise InvalidDefinition(
                 _(
-                    "There should be one and only one initial state. "
-                    "Your currently have these: {0}"
-                ).format(", ".join(s.id for s in initials))
+                    "Event alias '{}' in a nested state clashes with '{}' in '{}'. "
+                    "Rename one of them."
+                ).format(alias, alias, cls.__name__)
             )
 
-        if initials:
-            cls.initial_state = initials[0]
-        else:  # pragma: no cover
-            cls.initial_state = None
+    def _publish_events(cls, compiled: CompiledStateChart, attrs: dict[str, Any]) -> None:
+        for event_id, event in compiled.events.items():
+            if event_id not in _PROTECTED_API_ATTRS:
+                setattr(cls, event_id, event)
 
-        cls.final_states: list[State] = [state for state in cls.states if state.final]
+        if not compiled.event_aliases:
+            return
 
-        cls._check()
-        cls._setup()
-        cls._unpack_builders_callbacks(attrs)
-        cls._expand_docstring()
+        top_state_ids: "set[str] | tuple[str, ...]" = (
+            (compiled.states._states.keys() | {h.id for h in compiled.root.history})
+            if compiled.nested_event_aliases
+            else ()
+        )
+
+        for alias, event in compiled.event_aliases.items():
+            if alias in _PROTECTED_API_ATTRS or alias in compiled.events:
+                continue
+            if alias in compiled.nested_event_aliases:
+                cls._validate_nested_event_alias(alias, top_state_ids, attrs)
+            setattr(cls, alias, event)
+
+    def _unpack_nested_methods(
+        cls,
+        nested_methods: list[tuple[State, str, Any]],
+        all_state_ids: set[str],
+    ) -> dict[int, dict[str, Any]]:
+        grouped: dict[str, list[tuple[State, Any]]] = {}
+        for state, attr_name, func in nested_methods:
+            grouped.setdefault(attr_name, []).append((state, func))
+
+        scoped_by_state: dict[int, dict[str, Any]] = {}
+        for attr_name, entries in grouped.items():
+            mro_winner, winner_val = _mro_owner(cls, attr_name)
+            own_existing = cls.__dict__.get(attr_name, _MISSING)
+            attr_blocked = attr_name in _PROTECTED_API_ATTRS or attr_name in all_state_ids
+
+            unpacked_ancestors = False
+            remaining: list[tuple[State, Any]] = []
+            for state, func in entries:
+                if own_existing is not _MISSING and same_callable(func, own_existing):
+                    continue
+                origin = _ancestor_unpack_owner(cls, attr_name, func)
+                if (
+                    origin is not None
+                    and not attr_blocked
+                    and mro_winner is not None
+                    and issubclass(mro_winner, origin)
+                    and not is_statechart_declaration(winner_val)
+                ):
+                    unpacked_ancestors = True
+                    continue
+                remaining.append((state, func))
+
+            if not remaining:
+                continue
+
+            collides = (
+                attr_blocked
+                or own_existing is not _MISSING
+                or unpacked_ancestors
+                or _has_ancestor_statechart_attr(cls, attr_name)
+                or not all(same_callable(f, remaining[0][1]) for _, f in remaining[1:])
+            )
+            if collides:
+                for state, func in remaining:
+                    scoped_by_state.setdefault(id(state), {})[attr_name] = func
+            else:
+                setattr(cls, attr_name, remaining[0][1])
+
+        return scoped_by_state
+
+    def _warn_name_clashes(cls, blueprints: list[StateBlueprint]) -> None:
+        state_aliases = cls._state_aliases
+        for kind, attr_name, target_id in _collect_protected_clashes(blueprints):
+            if kind == "Event":
+                hint = f"trigger it via `sm.send({target_id!r})`"
+            elif kind == "State":
+                hint = f"access it via `sm.states[{target_id!r}]`"
+            elif kind == "State alias" and attr_name in state_aliases:
+                resolved_id = state_aliases[attr_name].id
+                kind = "State"
+                hint = f"access it via `sm.states[{resolved_id!r}]`"
+            else:
+                hint = "rename it or reference it directly"
+            warnings.warn(
+                _(
+                    "{kind} '{attr}' in '{cls_name}' shares a name with a protected "
+                    "StateChart API attribute and will not overwrite it; {hint} (or rename it)."
+                ).format(kind=kind, attr=attr_name, cls_name=cls.__name__, hint=hint),
+                NameClashWarning,
+                stacklevel=3,
+            )
+
+    @staticmethod
+    def _warn_deprecated_attributes(bases: tuple[type], attrs: dict[str, Any]) -> None:
+        if "enable_self_transition_entries" in attrs and any(
+            isinstance(base, StateMachineMetaclass) for base in bases
+        ):
+            warnings.warn(
+                "`enable_self_transition_entries` is deprecated and has no effect since 3.3.0. "
+                "Use `internal=True` for a self-transition that skips exit and entry actions.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
 
     _STATECHART_RE = re.compile(r"\{statechart:(\w+)\}")
 
@@ -119,7 +463,6 @@ class StateMachineMetaclass(type):
             fmt = match.group(1)
             rendered = formatter.render(cls, fmt)  # type: ignore[arg-type]
 
-            # Respect the indentation of the placeholder line.
             line_start = doc.rfind("\n", 0, match.start())
             if line_start == -1:
                 indent = ""
@@ -140,231 +483,6 @@ class StateMachineMetaclass(type):
 
         return formatter.render(cls, fmt)  # type: ignore[arg-type]
 
-    def _initials_by_document_order(  # noqa: C901
-        cls, states: list[State], parent: "State | None" = None, order: int = 1
-    ):
-        """Set initial state by document order if no explicit initial state is set"""
-        initials: list[State] = []
-        for s in states:
-            s.document_order = order
-            order += 1
-            if s.states:
-                cls._initials_by_document_order(s.states, s, order)
-            if s.initial:
-                initials.append(s)
-
-        if not initials and states:
-            initial = states[0]
-            initial._initial = True
-            initials.append(initial)
-
-        if not parent:
-            return
-
-        # If parent already has a multi-target initial transition (e.g., from SCXML initial
-        # attribute targeting multiple parallel regions), don't create default initial transitions.
-        if any(t for t in parent.transitions if t.initial and len(t.targets) > 1):
-            return
-
-        for initial in initials:
-            if not any(t for t in parent.transitions if t.initial and t.target == initial):
-                parent.to(initial, initial=True)
-
-        if not parent.parallel:
-            return
-
-        for state in states:
-            state._initial = True
-            if not any(t for t in parent.transitions if t.initial and t.target == state):
-                parent.to(state, initial=True)  # pragma: no cover
-
-    def _unpack_builders_callbacks(cls, attrs: dict[str, Any]):
-        names_resolved_by_name = cls._names_resolved_by_name()
-        relocated: dict[Any, str] = {}
-        for attr_name, owners in cls._nested_callbacks().items():
-            existing = cls.__dict__.get(attr_name)
-            owners = [(s, f) for s, f in owners if not _same_callable(f, existing)]
-            if not owners:
-                continue
-            if existing is None and len(owners) == 1:
-                setattr(cls, attr_name, owners[0][1])
-                continue
-            if attr_name in names_resolved_by_name or not _can_store_apart(existing, owners):
-                cls._raise_callback_collision(attr_name, existing, owners, attrs)
-            for state, func in owners:
-                relocated[func] = f"{state.id}:{attr_name}"
-                setattr(cls, relocated[func], func)
-        own_states = [value for value in attrs.values() if isinstance(value, State)]
-        cls._update_lookup_names(relocated, own_states)
-
-    def _nested_callbacks(cls) -> dict[str, list[tuple[State, Any]]]:
-        """Distinct callables declared under each name, with the state body declaring them."""
-        claims: dict[str, list[tuple[State, Any]]] = {}
-        for state in iterate_states(cls.states):
-            if state._callbacks:
-                for attr_name, func in state._callbacks.items():
-                    owners = claims.setdefault(attr_name, [])
-                    if not any(_same_callable(func, other) for _, other in owners):
-                        owners.append((state, func))
-                state._callbacks = None
-        return claims
-
-    def _update_lookup_names(cls, relocated: dict[Any, str], own_states: list[State]):
-        """Inherited states share their specs with the base class, which must keep its own."""
-        if not relocated:
-            return
-        for visited in iterate_states_and_transitions(own_states):
-            for spec in visited._specs:
-                if spec.reference is SpecReference.CALLABLE and spec.func in relocated:
-                    spec.lookup_name = relocated[spec.func]
-
-    def _all_specs(cls):
-        yield cls._specs
-        for visited in iterate_states_and_transitions(cls.states):
-            yield visited._specs
-
-    def _names_resolved_by_name(cls) -> set[str]:
-        names: set[str] = set()
-        for specs in cls._all_specs():
-            for spec in specs:
-                if spec.may_contain_boolean_expression:
-                    names.update(names_in_boolean_expr(spec.attr_name))
-                elif spec.reference is SpecReference.NAME:
-                    names.add(spec.attr_name)
-        return names
-
-    def _raise_callback_collision(
-        cls,
-        attr_name: str,
-        existing: Any,
-        owners: list[tuple[State, Any]],
-        attrs: dict[str, Any],
-    ):
-        class_body_names = set(attrs)
-        class_body_names.update(
-            value.attr_name for value in attrs.values() if getattr(value, "attr_name", None)
-        )
-        state, func = owners[0]
-        if existing is None:
-            conflict = _("is declared in both the '{}' and the '{}' state bodies").format(
-                state.id, owners[1][0].id
-            )
-        elif isinstance(existing, Event):
-            conflict = _("in the '{}' state body clashes with the event '{}'").format(
-                state.id, existing.id
-            )
-        elif attr_name in class_body_names:
-            conflict = _("is declared in both the '{}' state body and the '{}' class body").format(
-                state.id, cls.__name__
-            )
-        else:
-            conflict = _("in the '{}' state body clashes with the '{}' attribute of '{}'").format(
-                state.id, attr_name, cls.__name__
-            )
-        name = func.__name__ if getattr(func, "is_event", False) else attr_name
-        raise InvalidDefinition(
-            _(
-                "Callback '{}' {}. Nested state bodies share the class namespace. "
-                "Rename one of them."
-            ).format(name, conflict)
-        )
-
-    def _check(cls):
-        has_states = bool(cls.states)
-        cls._abstract = not has_states
-
-        # do not validate the base abstract classes
-        if cls._abstract:  # pragma: no cover
-            return
-
-        cls._check_initial_state()
-        cls._check_final_states()
-        cls._check_disconnected_state()
-        cls._check_trap_states()
-        cls._check_reachable_final_states()
-
-    def _check_initial_state(cls):
-        initials = [s for s in cls.states if s.initial]
-        if len(initials) != 1:  # pragma: no cover
-            raise InvalidDefinition(
-                _(
-                    "There should be one and only one initial state. "
-                    "You currently have these: {!r}"
-                ).format([s.id for s in initials])
-            )
-        # TODO: Check if this is still needed
-        # if not initials[0].transitions.transitions:
-        #     raise InvalidDefinition(_("There are no transitions."))
-
-    def _check_final_states(cls):
-        final_state_with_invalid_transitions = [
-            state for state in cls.final_states if state.transitions
-        ]
-
-        if final_state_with_invalid_transitions:
-            raise InvalidDefinition(
-                _("Cannot declare transitions from final state. Invalid state(s): {}").format(
-                    [s.id for s in final_state_with_invalid_transitions]
-                )
-            )
-
-    def _check_trap_states(cls):
-        if not cls.validate_trap_states:
-            return
-        trap_states = [s for s in cls.states if not s.final and not s.transitions]
-        if trap_states:
-            raise InvalidDefinition(
-                _(
-                    "All non-final states should have at least one outgoing transition. "
-                    "These states have no outgoing transition: {!r}"
-                ).format([s.id for s in trap_states])
-            )
-
-    def _check_reachable_final_states(cls):
-        if not cls.validate_final_reachability:
-            return
-        if not any(s.final for s in cls.states):
-            return  # No need to check final reachability
-        disconnected_states = list(states_without_path_to_final_states(cls.states))
-        if disconnected_states:
-            raise InvalidDefinition(
-                _(
-                    "All non-final states should have at least one path to a final state. "
-                    "These states have no path to a final state: {!r}"
-                ).format([s.id for s in disconnected_states])
-            )
-
-    def _check_disconnected_state(cls):
-        if not cls.validate_disconnected_states:
-            return
-        assert cls.initial_state
-        states = disconnected_states(cls.initial_state, set(cls.states_map.values()))
-        if states:
-            raise InvalidDefinition(
-                _(
-                    "There are unreachable states. "
-                    "The statemachine graph should have a single component. "
-                    "Disconnected states: {}"
-                ).format([s.id for s in states])
-            )
-
-    def _setup(cls):
-        for visited in iterate_states_and_transitions(cls.states):
-            visited._setup()
-
-        cls._protected_attrs = {
-            "_abstract",
-            "model",
-            "state_field",
-            "start_value",
-            "initial_state",
-            "final_states",
-            "states",
-            "_events",
-            "states_map",
-            "send",
-        } | {s.id for s in cls.states}
-
     def _collect_class_listeners(cls, attrs: dict[str, Any], bases: tuple[type]):
         """Collect class-level listener declarations from attrs and MRO.
 
@@ -372,118 +490,124 @@ class StateMachineMetaclass(type):
         unless the child sets ``listeners_inherit = False``.
         """
         class_listeners: list[Any] = []
-        if attrs.get("listeners_inherit", True):
+        raw_inherit = attrs.get("listeners_inherit", True)
+        inherit = True if is_statechart_declaration(raw_inherit) else raw_inherit
+        if inherit:
             for base in reversed(bases):
-                class_listeners.extend(getattr(base, "_class_listeners", []))
-        for entry in attrs.get("listeners", []):
-            if entry is None or isinstance(entry, (str, int, float, bool)):
-                raise InvalidDefinition(
-                    _(
-                        "Invalid entry in 'listeners': {!r}. "
-                        "Expected a class, callable, or listener instance."
-                    ).format(entry)
-                )
-            class_listeners.append(entry)
-        cls._class_listeners: list[Any] = class_listeners
-
-    def add_inherited(cls, bases):
-        for base in bases:
-            for state in getattr(base, "states", []):
-                cls.add_state(state.id, state)
-
-            events = getattr(base, "_events", {})
-            for event in events:
-                cls.add_event(event=Event(id=event.id, name=event.name))
-
-    def add_from_attributes(cls, attrs):  # noqa: C901
-        for key, value in attrs.items():
-            if isinstance(value, States):
-                cls._add_states_from_dict(value)
-            if isinstance(value, State):
-                cls.add_state(key, value)
-            elif isinstance(value, (Transition, TransitionList)):
-                for event_id in _expand_event_id(key):
-                    cls.add_event(event=Event(transitions=value, id=event_id))
-            elif isinstance(value, (Event,)):
-                event_ids = [value.id] if value._has_real_id else _expand_event_id(key)
-                for event_id in event_ids:
-                    new_event = Event(
-                        transitions=value._transitions,
-                        id=event_id,
-                        name=value.name,
-                        delay=value.delay,
-                        internal=value.internal,
+                base_listeners = getattr(base, "_class_listeners", None)
+                if base_listeners:
+                    class_listeners.extend(base_listeners)
+        listeners = attrs.get("listeners")
+        if listeners and not is_statechart_declaration(listeners):
+            for entry in listeners:
+                if entry is None or isinstance(entry, (str, int, float, bool)):
+                    raise InvalidDefinition(
+                        _(
+                            "Invalid entry in 'listeners': {!r}. "
+                            "Expected a class, callable, or listener instance."
+                        ).format(entry)
                     )
-                    cls.add_event(event=new_event, old_event=value)
-                # Ensure the event is accessible by the Python attribute name
-                if key not in event_ids:
-                    setattr(cls, key, new_event)
-            elif getattr(value, "attr_name", None):
-                cls._add_unbounded_callback(key, value)
-
-    def _add_states_from_dict(cls, states):
-        for state_id, state in states.items():
-            cls.add_state(state_id, state)
-
-    def _add_unbounded_callback(cls, attr_name, func):
-        # if func is an event, the `attr_name` will be replaced by an event trigger,
-        # so we'll also give the ``func`` a new unique name to be used by the callback
-        # machinery that is stored at ``func.attr_name``
-        setattr(cls, func.attr_name, func)
-        if func.is_event:
-            for event_id in _expand_event_id(attr_name):
-                cls.add_event(event=Event(func._transitions, id=event_id))
-
-    def add_state(cls, id, state: State):
-        state._set_id(id)
-        cls.states_map[state.value] = state
-        if not state.parent:
-            cls.states.append(state)
-            if not hasattr(cls, id):
-                setattr(cls, id, state)
-
-        # also register all events associated directly with transitions
-        for event in state.transitions.unique_events:
-            cls.add_event(event)
-
-        for substate in state.states:
-            cls.add_state(substate.id, substate)
-
-    def add_event(
-        cls,
-        event: Event,
-        old_event: "Event | None" = None,
-    ):
-        if not event._has_real_id:
-            cls._events_to_update.setdefault(event, [])
-            return
-
-        transitions = event._transitions
-        if transitions is not None:
-            transitions._on_event_defined(event=event, states=list(cls.states))
-
-        if event not in cls._events:
-            cls._events[event] = None
-            setattr(cls, event.id, event)
-
-        if old_event is not None:
-            cls._events_to_update.setdefault(old_event, []).append(event)
-
-        return cls._events[event]
-
-    def _update_event_references(cls):
-        for old_event, new_events in cls._events_to_update.items():
-            for state in cls.states:
-                for transition in state.transitions:
-                    if old_event in transition._events:
-                        if not new_events:
-                            raise InvalidDefinition(
-                                _("An event in the '{}' has no id.").format(transition)
-                            )
-                        transition.events._replace(old_event, new_events)
-
-        cls._events_to_update = {}
+                class_listeners.append(entry)
+        cls._class_listeners: list[Any] = class_listeners
 
     @property
     def events(self):
-        return list(self._events)
+        return list(self._events.values())
+
+
+def _merge_scope_methods(
+    state: State, scoped_by_state: dict[int, dict[str, Any]]
+) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    cur: "State | None" = state
+    while cur is not None and not cur._is_root:
+        own = scoped_by_state.get(id(cur))
+        if own:
+            for name, func in own.items():
+                merged.setdefault(name, func)
+        cur = cur._parent
+    return merged
+
+
+def _build_scoped_specs(
+    root: State,
+    transition_owners: dict[int, State],
+    scoped_by_state: dict[int, dict[str, Any]],
+) -> dict[int, tuple[str, dict[str, Any]]]:
+    merged_cache: dict[int, tuple[str, dict[str, Any]]] = {}
+
+    def _scope_for(state: "State | None") -> "tuple[str, dict[str, Any]] | None":
+        while state is not None and not state._is_root:
+            if id(state) in scoped_by_state:
+                break
+            state = state._parent
+        if state is None or state._is_root:
+            return None
+
+        sid = id(state)
+        if sid not in merged_cache:
+            merged_cache[sid] = (str(sid), _merge_scope_methods(state, scoped_by_state))
+        return merged_cache[sid]
+
+    result: dict[int, tuple[str, dict[str, Any]]] = {}
+    for visited in iterate_root_states_and_transitions(root):
+        spec_id = id(visited._specs)
+        owner = visited if isinstance(visited, State) else transition_owners.get(spec_id)
+        scope = _scope_for(owner)
+        if scope is not None:
+            result[spec_id] = scope
+    return result
+
+
+def same_callable(func: Any, other: Any) -> bool:
+    return type(func) is type(other) and func == other
+
+
+def _mro_owner(cls: type, attr_name: str) -> tuple["type | None", Any]:
+    for base in cls.__mro__:
+        if attr_name in base.__dict__:
+            return base, base.__dict__[attr_name]
+    return None, _MISSING
+
+
+def _ancestor_unpack_owner(cls: type, attr_name: str, func: Any) -> "type | None":
+    for base in cls.__mro__[1:]:
+        if isinstance(base, StateMachineMetaclass) and same_callable(
+            func, base.__dict__.get(attr_name)
+        ):
+            return base
+    return None
+
+
+def _has_ancestor_statechart_attr(cls: type, attr_name: str) -> bool:
+    return any(
+        attr_name in base.__dict__
+        for base in cls.__mro__[1:]
+        if isinstance(base, StateMachineMetaclass)
+    )
+
+
+def _direct_plain_mixin_blueprints(
+    cls: type, ancestors: list[tuple[type, StateBlueprint]]
+) -> list[StateBlueprint]:
+    sc_bases = [b for b in cls.__mro__[1:] if isinstance(b, StateMachineMetaclass)]
+    return [
+        bp
+        for base, bp in ancestors
+        if not isinstance(base, StateMachineMetaclass)
+        and not any(issubclass(sc_base, base) for sc_base in sc_bases)
+    ]
+
+
+def _collect_protected_clashes(
+    blueprints: list[StateBlueprint],
+) -> list[tuple[str, str, "str | None"]]:
+    clashes: list[tuple[str, str, str | None]] = []
+    seen: set[tuple[str, str]] = set()
+    for bp in blueprints:
+        for kind, attr_name, target_id in iter_blueprint_declarations(bp):
+            key = (kind, attr_name)
+            if attr_name in _PROTECTED_API_ATTRS and key not in seen:
+                seen.add(key)
+                clashes.append((kind, attr_name, target_id))
+    return clashes

@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from collections.abc import Iterable
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import partial
 from functools import reduce
@@ -14,6 +15,7 @@ from .event import Event
 from .exceptions import InvalidDefinition
 from .i18n import _
 from .signature import SignatureAdapter
+from .signature import returns_coroutine
 from .spec_parser import UnsupportedExpression
 from .spec_parser import custom_and
 from .spec_parser import operator_mapping
@@ -37,6 +39,7 @@ class Listener:
     obj: object
     all_attrs: set[str]
     resolver_id: str
+    overrides: "Mapping[str, Any] | None" = None
 
     @classmethod
     def from_obj(cls, obj, skip_attrs=None) -> "Listener":
@@ -47,6 +50,17 @@ class Listener:
                 skip_attrs = set()
             all_attrs = set(dir(obj)) - skip_attrs
             return cls(obj, all_attrs, str(id(obj)))
+
+    def with_overrides(self, overrides: "Mapping[str, Any]", scope_id: str) -> "Listener":
+        return Listener(
+            obj=self.obj,
+            all_attrs=self.all_attrs | overrides.keys(),
+            resolver_id=f"{self.resolver_id}:{scope_id}",
+            overrides=overrides,
+        )
+
+    def bind_override(self, raw: Any) -> Any:
+        return raw.__get__(self.obj, type(self.obj)) if hasattr(raw, "__get__") else raw
 
     def build_key(self, attr_name) -> str:
         return f"{attr_name}@{self.resolver_id}"
@@ -85,7 +99,7 @@ class Listeners:
 
     def _take_callback(self, name: str, names_not_found_handler: Callable) -> Callable:
         callbacks: list[Callable] = []
-        for key, builder in self.search_name(name):
+        for key, builder in self.search_name(name, allow_events=False):
             callback = builder()
             callback.unique_key = key  # type: ignore[attr-defined]
             callbacks.append(callback)
@@ -134,7 +148,13 @@ class Listeners:
 
     def search(self, spec: "CallbackSpec"):
         if spec.reference is SpecReference.NAME:
-            yield from self.search_name(spec.attr_name)
+            allow_events = not spec.is_convention
+            allow_non_callable = not spec.is_convention
+            yield from self.search_name(
+                spec.attr_name,
+                allow_events=allow_events,
+                allow_non_callable=allow_non_callable,
+            )
         elif spec.reference is SpecReference.CALLABLE:
             yield from self._search_callable(spec)
         elif spec.reference is SpecReference.PROPERTY:
@@ -149,20 +169,30 @@ class Listeners:
         if attr_name not in self.all_attrs:
             return
         for listener in self.items:
-            func = getattr(type(listener.obj), attr_name, None)
+            func = _class_attr(type(listener.obj), attr_name)
             if func is not None and func is spec.func:
                 yield (
                     listener.build_key(attr_name),
-                    partial(attr_method, attr_name, listener.obj),
+                    partial(
+                        attr_method,
+                        attr_name,
+                        listener.obj,
+                        is_coroutine=returns_coroutine(func.fget),
+                    ),
                 )
                 return
 
     def _search_callable(self, spec):
-        # if the attr is an unbounded method, we'll try to find the bounded method
-        # on the self
-        if not spec.is_bounded:
-            attr_name = spec.lookup_name
+        # Objects without __get__ (e.g. Guard, callable instances) are never unbound methods.
+        if not spec.is_bounded and hasattr(type(spec.func), "__get__"):
+            attr_name = spec.attr_name
             for listener in self.items:
+                if listener.overrides is not None and attr_name in listener.overrides:
+                    raw = listener.overrides[attr_name]
+                    if raw is spec.func:
+                        bound = listener.bind_override(raw)
+                        yield listener.build_key(attr_name), partial(callable_method, bound)
+                        return
                 func = getattr(listener.obj, attr_name, None)
                 # ``getattr`` may return a non-method that happens to share the name
                 # (e.g. a model attribute named like a compiled guard); it is not the
@@ -172,42 +202,98 @@ class Listeners:
                     yield listener.build_key(attr_name), partial(callable_method, func)
                     return
 
+            if spec.bind_to_machine and self.items:
+                machine_listener = self.items[0]
+                bound = spec.func.__get__(machine_listener.obj, type(machine_listener.obj))
+                yield (
+                    f"{spec.attr_name}-{id(spec.func)}@{machine_listener.resolver_id}",
+                    partial(callable_method, bound),
+                )
+                return
+
         yield f"{spec.attr_name}-{id(spec.func)}@None", partial(callable_method, spec.func)
 
-    def search_name(self, name):
-        for listener in self.items:
-            if name not in listener.all_attrs:
-                continue
-
-            key = listener.build_key(name)
+    @staticmethod
+    def _classify_listener_attr(
+        listener: Listener,
+        name: str,
+        *,
+        allow_events: bool,
+        allow_non_callable: bool,
+        callable_matches: list[tuple[str, Callable]],
+        event_matches: list[tuple[str, Callable]],
+        attr_matches: list[tuple[str, Callable]],
+    ) -> None:
+        key = listener.build_key(name)
+        if listener.overrides is not None and name in listener.overrides:
+            func = listener.bind_override(listener.overrides[name])
+        else:
+            if is_async_property(listener.obj, name):
+                if allow_non_callable:
+                    attr_matches.append(
+                        (key, partial(attr_method, name, listener.obj, is_coroutine=True))
+                    )
+                return
             func = getattr(listener.obj, name)
-            if not callable(func):
-                yield key, partial(attr_method, name, listener.obj)
-                continue
+        if not callable(func):
+            if allow_non_callable:
+                attr_matches.append((key, partial(attr_method, name, listener.obj)))
+        elif isinstance(func, Event):
+            if allow_events and func.id == name:
+                event_matches.append((key, partial(event_method, func)))
+        else:
+            callable_matches.append((key, partial(callable_method, func)))
 
-            if isinstance(func, Event):
-                yield key, partial(event_method, func)
-                continue
+    def search_name(self, name, *, allow_events: bool = True, allow_non_callable: bool = True):
+        if name not in self.all_attrs:
+            return
+        callable_matches: list[tuple[str, Callable]] = []
+        event_matches: list[tuple[str, Callable]] = []
+        attr_matches: list[tuple[str, Callable]] = []
 
-            yield key, partial(callable_method, func)
+        for listener in self.items:
+            if name in listener.all_attrs:
+                self._classify_listener_attr(
+                    listener,
+                    name,
+                    allow_events=allow_events,
+                    allow_non_callable=allow_non_callable,
+                    callable_matches=callable_matches,
+                    event_matches=event_matches,
+                    attr_matches=attr_matches,
+                )
+
+        yield from callable_matches
+        yield from event_matches
+        if callable_matches or not event_matches:
+            yield from attr_matches
 
 
 def callable_method(a_callable) -> Callable:
     sig = SignatureAdapter.from_callable(a_callable)
-    sig_bind_expected = sig.bind_expected
+    bind_call = sig.bind_call
 
     metadata_to_copy = a_callable.func if isinstance(a_callable, partial) else a_callable
 
     if sig.is_coroutine:
+        if sig.parameters:
 
-        async def signature_adapter(*args: Any, **kwargs: Any) -> Any:  # pyright: ignore[reportRedeclaration]
-            ba = sig_bind_expected(*args, **kwargs)
-            return await a_callable(*ba.args, **ba.kwargs)
+            async def signature_adapter(*args: Any, **kwargs: Any) -> Any:  # pyright: ignore[reportRedeclaration]
+                call_args, call_kwargs = bind_call(args, kwargs)
+                return await a_callable(*call_args, **call_kwargs)
+        else:
+
+            async def signature_adapter(*args: Any, **kwargs: Any) -> Any:  # pyright: ignore[reportRedeclaration]
+                return await a_callable()
+    elif sig.parameters:
+
+        def signature_adapter(*args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
+            call_args, call_kwargs = bind_call(args, kwargs)
+            return a_callable(*call_args, **call_kwargs)
     else:
 
         def signature_adapter(*args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
-            ba = sig_bind_expected(*args, **kwargs)
-            return a_callable(*ba.args, **ba.kwargs)
+            return a_callable()
 
     signature_adapter.__name__ = metadata_to_copy.__name__
     signature_adapter.__doc__ = metadata_to_copy.__doc__
@@ -216,13 +302,28 @@ def callable_method(a_callable) -> Callable:
     return signature_adapter
 
 
-def attr_method(attribute, obj) -> Callable:
+def _class_attr(cls: type, name: str) -> Any:
+    for base in cls.__mro__:
+        attrs = base.__dict__
+        if name in attrs:
+            return attrs[name]
+    return None
+
+
+def is_async_property(obj, name: str) -> bool:
+    """Whether ``name`` is a property of ``obj`` whose getter returns a coroutine."""
+    declared = _class_attr(type(obj), name)
+    return isinstance(declared, property) and returns_coroutine(declared.fget)
+
+
+def attr_method(attribute, obj, is_coroutine: bool = False) -> Callable:
     getter = attrgetter(attribute)
 
     def method(*args, **kwargs):
         return getter(obj)
 
     method.__name__ = attribute
+    method.is_coroutine = is_coroutine  # type: ignore[attr-defined]
     return method
 
 

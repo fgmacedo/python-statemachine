@@ -34,6 +34,7 @@ def _determine_state_type(state: "State") -> StateType:
 
 
 def _actions_getter(machine: "MachineRef"):
+    from statemachine.callback_names import is_convention_callable
     from statemachine.statemachine import StateChart
 
     if isinstance(machine, StateChart):
@@ -41,10 +42,24 @@ def _actions_getter(machine: "MachineRef"):
         def getter(grouper):  # pyright: ignore[reportRedeclaration]
             return machine._callbacks.str(grouper.key)
     else:
+        scoped_specs = getattr(machine, "_scoped_specs", {})
+        protected: frozenset[str] = getattr(machine, "_protected_attrs", frozenset())
+
+        def _has_convention(name: str, scoped_methods: "dict | None") -> bool:
+            if scoped_methods is not None and name in scoped_methods:
+                return True
+            if name in protected:
+                return False
+            return is_convention_callable(getattr(machine, name, None))
 
         def getter(grouper):
-            all_names = set(dir(machine))
-            return ", ".join(str(c) for c in grouper if not c.is_convention or c.func in all_names)
+            entry = scoped_specs.get(id(grouper.list))
+            scoped_methods = entry[1] if entry is not None else None
+            return ", ".join(
+                str(c)
+                for c in grouper
+                if not c.is_convention or _has_convention(c.func, scoped_methods)
+            )
 
     return getter
 
@@ -61,7 +76,7 @@ def _extract_state_actions(state: "State", getter) -> list[DiagramAction]:
         actions.append(DiagramAction(type=ActionType.EXIT, body=exit_))
 
     for transition in state.transitions:
-        if transition.internal:
+        if transition.is_atomic_internal_self:
             on_text = str(getter(transition.on))
             if on_text:
                 actions.append(
@@ -130,7 +145,7 @@ def _format_event_names(transition: "Transition") -> str:
     return " ".join(display)
 
 
-def _extract_transitions_from_state(state: "State") -> list[DiagramTransition]:
+def _extract_transitions_from_state(state: "State", getter) -> list[DiagramTransition]:
     """Extract transitions from a single state (non-recursive)."""
     result: list[DiagramTransition] = []
     for transition in state.transitions:
@@ -138,6 +153,11 @@ def _extract_transitions_from_state(state: "State") -> list[DiagramTransition]:
         target_ids = [t.id for t in targets]
 
         cond_strs = [str(c) for c in transition.cond]
+        actions: list[str] = []
+        if transition.initial:
+            on_text = str(getter(transition.on))
+            if on_text:
+                actions = [on_text]
 
         result.append(
             DiagramTransition(
@@ -145,23 +165,25 @@ def _extract_transitions_from_state(state: "State") -> list[DiagramTransition]:
                 targets=target_ids,
                 event=_format_event_names(transition),
                 guards=cond_strs,
-                is_internal=transition.internal,
+                actions=actions,
+                is_internal=transition.is_atomic_internal_self,
+                is_initial=transition.initial,
             )
         )
     return result
 
 
-def _extract_all_transitions(states) -> list[DiagramTransition]:
+def _extract_all_transitions(states, getter) -> list[DiagramTransition]:
     """Recursively extract transitions from all states."""
     result: list[DiagramTransition] = []
     for state in states:
-        result.extend(_extract_transitions_from_state(state))
+        result.extend(_extract_transitions_from_state(state, getter))
         if state.states:
-            result.extend(_extract_all_transitions(state.states))
+            result.extend(_extract_all_transitions(state.states, getter))
         for history_state in getattr(state, "history", []):
-            result.extend(_extract_transitions_from_state(history_state))
+            result.extend(_extract_transitions_from_state(history_state, getter))
             if history_state.states:  # pragma: no cover
-                result.extend(_extract_all_transitions(history_state.states))
+                result.extend(_extract_all_transitions(history_state.states, getter))
     return result
 
 
@@ -185,8 +207,7 @@ def _collect_bidirectional_compound_ids(
     for t in transitions:
         if t.is_internal:
             continue
-        # Skip implicit initial transitions
-        if t.source in compound_ids and not t.event and t.targets:
+        if t.is_initial:
             continue
         if t.source in compound_ids:
             outgoing.add(t.source)
@@ -196,28 +217,18 @@ def _collect_bidirectional_compound_ids(
     return outgoing & incoming
 
 
-def _mark_initial_transitions(
-    transitions: list[DiagramTransition],
-    compound_ids: set[str],
+def _resolve_initial_states(
+    states: list[DiagramState],
+    initial_transitions: "dict[str, DiagramTransition] | None" = None,
+    owner_id: "str | None" = None,
 ) -> None:
-    """Mark implicit initial transitions (compound state → child, no event)."""
-    for t in transitions:
-        if t.source in compound_ids and not t.event and t.targets and not t.is_internal:
-            t.is_initial = True
+    """Ensure initial markers match explicit initial transitions or document order.
 
-
-def _resolve_initial_states(states: list[DiagramState]) -> None:
-    """Ensure exactly one state per level has is_initial=True.
-
-    Skips parallel areas and history states. Falls back to document order
-    (first non-history, non-parallel-area state) when no explicit initial exists.
-    Recurses into children.
-
-    Parallel areas (children of a parallel state) have their is_initial flag
-    cleared: all regions are auto-activated, so no initial arrow is needed.
+    Skips parallel areas and history states. When ``owner_id`` has an explicit
+    initial transition, only a direct non-history child target is marked
+    ``is_initial=True`` (deep, history, or multi-target initials are rendered
+    directly from the initial transition). Otherwise falls back to document order.
     """
-    # Clear is_initial on parallel areas — all children of a parallel state
-    # are simultaneously active; initial arrows would be misleading.
     for s in states:
         if s.is_parallel_area:
             s.is_initial = False
@@ -229,13 +240,19 @@ def _resolve_initial_states(states: list[DiagramState]) -> None:
         and not s.is_parallel_area
     ]
 
-    has_explicit_initial = any(s.is_initial for s in candidates)
-    if not has_explicit_initial and candidates:
-        candidates[0].is_initial = True
+    explicit = initial_transitions.get(owner_id) if (initial_transitions and owner_id) else None
+    if explicit is not None:
+        target_id = explicit.targets[0] if len(explicit.targets) == 1 else None
+        for s in candidates:
+            s.is_initial = s.id == target_id
+    else:
+        has_explicit_initial = any(s.is_initial for s in candidates)
+        if not has_explicit_initial and candidates:
+            candidates[0].is_initial = True
 
     for state in states:
         if state.children:
-            _resolve_initial_states(state.children)
+            _resolve_initial_states(state.children, initial_transitions, owner_id=state.id)
 
 
 def extract(machine_or_class: "MachineRef") -> DiagramGraph:
@@ -271,12 +288,18 @@ def extract(machine_or_class: "MachineRef") -> DiagramGraph:
     for state in machine.states:
         states.append(_extract_state(state, machine, getter, active_values))
 
-    transitions = _extract_all_transitions(machine.states)
+    transitions = _extract_all_transitions(machine.states, getter)
+
+    root = getattr(machine, "_root_state", None)
+    if root is not None and root.history:
+        for hist in root.history:
+            states.append(_extract_state(hist, machine, getter, active_values))
+            transitions.extend(_extract_transitions_from_state(hist, getter))
 
     compound_ids = _collect_compound_ids(states)
     bidir_ids = _collect_bidirectional_compound_ids(transitions, compound_ids)
-    _mark_initial_transitions(transitions, compound_ids)
-    _resolve_initial_states(states)
+    initial_transitions = {t.source: t for t in transitions if t.is_initial}
+    _resolve_initial_states(states, initial_transitions)
 
     return DiagramGraph(
         name=str(machine.name),

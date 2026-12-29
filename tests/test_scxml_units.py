@@ -1,6 +1,7 @@
 """Unit tests for SCXML parser, actions, and schema modules."""
 
 import logging
+import threading
 import xml.etree.ElementTree as ET
 from unittest.mock import Mock
 
@@ -413,7 +414,7 @@ class TestSCXMLInvoker:
             content="<scxml/>",
         )
         invoker = _make_invoker(definition=defn)
-        ctx = Mock()
+        ctx = Mock(cancelled=threading.Event())
         model = Mock(spec=[])
         ctx.machine = Mock(model=model)
 
@@ -430,7 +431,7 @@ class TestSCXMLInvoker:
         """
         defn = InvokeDefinition(content="<scxml/>", idlocation=bad_idlocation)
         invoker = _make_invoker(definition=defn)
-        ctx = Mock()
+        ctx = Mock(cancelled=threading.Event())
         model = Mock(spec=[])
         ctx.machine = Mock(model=model)
         ctx.invokeid = "inv1"
@@ -442,7 +443,7 @@ class TestSCXMLInvoker:
         """run() raises ValueError when no src/content/srcexpr is provided."""
         defn = InvokeDefinition()  # no content, src, or srcexpr
         invoker = _make_invoker(definition=defn)
-        ctx = Mock()
+        ctx = Mock(cancelled=threading.Event())
         model = Mock(spec=[])
         ctx.machine = Mock(model=model)
 
@@ -1087,25 +1088,6 @@ class TestInvokeInitMachineNone:
         callback()
 
 
-class TestInvokeCallableWrapperRunInstance:
-    def test_run_with_instance_not_class(self):
-        """_InvokeCallableWrapper.run() works with an instance (not a class)."""
-        from statemachine.invoke import _InvokeCallableWrapper
-
-        class Handler:
-            def run(self, ctx):
-                return "result"
-
-        handler_instance = Handler()
-        wrapper = _InvokeCallableWrapper(handler_instance)
-        assert not wrapper._is_class
-
-        ctx = Mock()
-        result = wrapper.run(ctx)
-        assert result == "result"
-        assert wrapper._instance is handler_instance
-
-
 class TestInvokeSessionSendToParentAsync:
     async def test_send_to_parent_awaitable(self):
         """send_to_parent schedules the awaitable and keeps a strong ref until it finishes."""
@@ -1115,9 +1097,7 @@ class TestInvokeSessionSendToParentAsync:
             """Stub for parent.send that returns a coroutine (awaitable result)."""
             return None
 
-        parent = Mock()
-        parent.send = async_send
-        session = _InvokeSession(parent, invokeid="inv1")
+        session = _InvokeSession(async_send, invokeid="inv1")
         # Should not raise — the coroutine is scheduled via ensure_future
         session.send_to_parent("child.done", key="value")
 

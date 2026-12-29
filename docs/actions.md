@@ -52,7 +52,13 @@ sequence of **groups**. Each group runs to completion before the next one starts
 *   - Enter
     - `on_enter_state()`, `on_enter_<state>()`
     - entering state
-    - Runs once per state being entered, from ancestor to child.
+    - Runs once per state being entered, from ancestor to child. A compound entered
+      by default then runs its initial transition: its `on` action, then
+      `on_init_<state>()`, before any child is entered (with `state` and `source`
+      bound to the compound, `target` to the initial target, and `transition` to
+      the initial transition). Initial transitions do not fire `on_transition()`
+      and their return values are not included in `send()`. Errors there follow
+      the transition `on` rules. See {ref}`explicit-initial-transition`.
 *   - Invoke
     - `on_invoke_state()`, `on_invoke_<state>()`
     - `target`
@@ -360,6 +366,12 @@ session started
 session started
 
 ```
+
+In a subclass, you can also decorate inherited states (`@Base.state.enter`,
+`@Base.state.exit`) or inherited events (`@Base.event.on`, `@Base.event.before`,
+`@Base.event.after`). The decorator attaches only to the subclass without mutating
+the base class. Decorating a compiled state outside a class body raises
+`InvalidDefinition`.
 
 States also support `invoke` callbacks — background work that is spawned when
 the state is entered and automatically cancelled when the state is exited.

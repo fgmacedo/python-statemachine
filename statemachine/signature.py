@@ -1,55 +1,200 @@
 from __future__ import annotations
 
+import functools
+import sys
+import threading
+from collections.abc import Callable
 from functools import partial
+from functools import partialmethod
 from inspect import BoundArguments
 from inspect import Parameter
 from inspect import Signature
 from inspect import iscoroutinefunction
-from itertools import chain
+from types import FunctionType
 from types import MethodType
+from types import MethodWrapperType
 from typing import Any
+from typing import NamedTuple
+from weakref import WeakKeyDictionary
 
-BindCacheKey = tuple[int, frozenset[str]]
-BindTemplate = tuple[tuple[str, ...], str | None, str | None]  # noqa: UP007
+BindCacheKey = tuple[int, tuple[str, ...]]
 
 
-def _make_key(method):
-    method = method.func if isinstance(method, partial) else method
-    if isinstance(method, property):  # pragma: no cover
-        assert method.fget is not None
-        method = method.fget
-    if isinstance(method, MethodType):
-        return hash(
-            (
-                method.__qualname__,
-                method.__self__.__class__.__name__,
-                method.__code__.co_varnames,
-            )
+class BindTemplate(NamedTuple):
+    """Where each argument comes from, for calls with the same number of positional arguments
+    and the same keywords.
+    """
+
+    call_args: tuple[int | str, ...]
+    """The position or the keyword of each value to pass by position."""
+
+    call_kwargs: tuple[str, ...]
+
+
+_PARTIALMETHOD_ATTR = "__partialmethod__" if sys.version_info >= (3, 13) else "_partialmethod"
+
+_PLACEHOLDER = getattr(functools, "Placeholder", None)
+_partial_args_key: Callable[[tuple[Any, ...]], Any]
+if _PLACEHOLDER is not None:  # pragma: no cover
+
+    def _placeholder_key(args: tuple[Any, ...]) -> Any:
+        return tuple(arg is _PLACEHOLDER for arg in args)
+
+    _partial_args_key = _placeholder_key
+else:  # pragma: no cover
+    _partial_args_key = len
+
+
+def _raw_call(kind: type):
+    for cls in kind.__mro__:
+        if "__call__" in cls.__dict__:
+            return cls.__dict__["__call__"]
+    return None
+
+
+def _cache_key(method) -> "tuple[Any, Any] | None":
+    """The object that defines how to call `method`, and how `method` derives from it.
+
+    Bound methods, and most partials, are new objects on every access, so they are identified
+    by their function. The first item is always compared by identity: a user-defined ``__eq__``
+    could equate callables that have different signatures.
+
+    Returns:
+        ``None`` if the callable cannot be cached.
+    """
+    kind = type(method)
+    if kind is FunctionType:
+        return method, "function"
+
+    if kind is MethodType:
+        func = method.__func__
+        return (func, "method") if type(func) in (FunctionType, partial) else None
+
+    if kind is partial:
+        attrs = method.__dict__
+        source = (
+            None
+            if attrs and (len(attrs) > 1 or "__self__" not in attrs)
+            else _cache_key(method.func)
         )
-    else:
-        return hash((method.__qualname__, method.__code__.co_varnames))
+        if source is None:
+            return method, "function"
+        return source[0], (source[1], _partial_args_key(method.args), tuple(method.keywords))
+
+    if isinstance(method, (type, partial)) or hasattr(kind, "__get__"):
+        return None
+
+    if _has_own_call_attrs(method):
+        return None
+
+    call = _raw_call(kind)
+    return (call, "instance") if type(call) is FunctionType else None
+
+
+def _has_own_call_attrs(method) -> bool:
+    """If the object has an attribute that `inspect` reads before looking at its ``__call__``."""
+    return (
+        hasattr(method, "__signature__")
+        or hasattr(method, "__wrapped__")
+        or hasattr(method, "__defaults__")
+        or hasattr(method, _PARTIALMETHOD_ATTR)
+        or hasattr(method, "_is_coroutine_marker")
+    )
+
+
+def returns_coroutine(method) -> bool:  # noqa: C901
+    """If calling `method` returns a coroutine.
+
+    `inspect.iscoroutinefunction` answers it for functions, but not for an object whose type
+    has an ``async def __call__``.
+    """
+    seen: set[int] | None = None
+    while True:
+        while type(method) in (MethodType, partial):
+            method = method.__func__ if type(method) is MethodType else method.func
+        if iscoroutinefunction(method):
+            return True
+        source = getattr(method, _PARTIALMETHOD_ATTR, None)
+        if isinstance(source, partialmethod):
+            next_method: Any = source.func
+        elif type(method) is FunctionType:
+            return False
+        else:
+            call = _call_method(method)
+            if call is None:
+                return False
+            if isinstance(call, MethodWrapperType):
+                if isinstance(method, partial):
+                    next_method = method.func
+                elif isinstance(method, type):
+                    return False
+                else:
+                    next_method = getattr(method, "__wrapped__", None)
+                    if next_method is None:
+                        return False
+            else:
+                next_method = call
+        if seen is None:
+            seen = {id(method)}
+        elif id(method) in seen:
+            return False
+        else:
+            seen.add(id(method))
+        method = next_method
+
+
+def _call_method(obj):
+    """What Python calls for ``obj()``: ``__call__`` of the type, ignoring one set on `obj`."""
+    kind = type(obj)
+    call = _raw_call(kind)
+    getter = getattr(type(call), "__get__", None)
+    return getter(call, obj, kind) if getter else call
 
 
 def signature_cache(user_function):
-    cache = {}
-    cache_get = cache.get
+    """Caches the adapter of each function, for as long as the function is alive."""
+    cache: WeakKeyDictionary[Any, dict[Any, Any]] = WeakKeyDictionary()
+    lock = threading.Lock()
 
     def cached_function(cls, method):
-        key = _make_key(method)
-        sig = cache_get(key)
-        if sig is None:
-            sig = user_function(cls, method)
-            cache[key] = sig
+        key = _cache_key(method)
+        if key is None:
+            return user_function(cls, method)
 
-        return sig
+        func, derivation = key
+        # Hot reload tools replace the code of a function in place. A new signature behind a
+        # `functools.wraps` wrapper is not noticed: the wrapper keeps its own code.
+        code = (
+            func.__code__ if type(func) is FunctionType else getattr(func.func, "__code__", None)
+        )
 
-    cached_function.clear_cache = cache.clear
-    cached_function.make_key = _make_key
+        entries = cache.get(func)
+        if entries is not None:
+            entry = entries.get(derivation)
+            if entry is not None and entry[0] is code:
+                return entry[1]
+
+        adapter = user_function(cls, method)
+        with lock:
+            cache.setdefault(func, {})[derivation] = (code, adapter)
+        return adapter
+
+    def clear_cache():
+        with lock:
+            cache.clear()
+
+    cached_function.clear_cache = clear_cache
 
     return cached_function
 
 
 class SignatureAdapter(Signature):
+    """How to call a callable: the names and kinds of its parameters.
+
+    Default values and annotations are left out. Binding does not use them, and they may refer
+    to the callable or to its class, which a cached adapter would then keep alive.
+    """
+
     is_coroutine: bool = False
     _bind_cache: dict[BindCacheKey, BindTemplate]
 
@@ -60,67 +205,38 @@ class SignatureAdapter(Signature):
     @classmethod
     @signature_cache
     def from_callable(cls, method):
-        if hasattr(method, "__signature__"):
-            sig = method.__signature__
-            adapter = SignatureAdapter(
-                sig.parameters.values(),
-                return_annotation=sig.return_annotation,
-            )
-        else:
-            adapter = super().from_callable(method)
-
-        adapter.is_coroutine = iscoroutinefunction(method)
+        sig = Signature.from_callable(method)
+        adapter = SignatureAdapter([Parameter(p.name, p.kind) for p in sig.parameters.values()])
+        adapter.is_coroutine = returns_coroutine(method)
         return adapter
 
-    def bind_expected(self, *args: Any, **kwargs: Any) -> BoundArguments:
-        cache_key: BindCacheKey = (len(args), frozenset(kwargs.keys()))
+    def bind_call(
+        self, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> tuple[list[Any], dict[str, Any]]:
+        """The ``args`` and ``kwargs`` of `bind_expected`, bound only once for all the calls with
+        the same number of positional arguments and the same keywords.
+        """
+        cache_key: BindCacheKey = (len(args), tuple(kwargs))
         template = self._bind_cache.get(cache_key)
+        if template is None:
+            template = self._bind_cache[cache_key] = self._bind_template(*cache_key)
 
-        if template is not None:
-            return self._fast_bind(args, kwargs, template)
+        arg_sources, kwarg_names = template
+        return (
+            [args[s] if isinstance(s, int) else kwargs[s] for s in arg_sources],
+            {name: kwargs[name] for name in kwarg_names},
+        )
 
-        result = self._full_bind(cache_key, *args, **kwargs)
-        return result
+    def _bind_template(self, args_count: int, keywords: tuple[str, ...]) -> BindTemplate:
+        """Bind the positions and the keywords themselves, to see where each one ends up."""
+        bound = self._bind(tuple(range(args_count)), {name: name for name in keywords})
+        return BindTemplate(bound.args, tuple(bound.kwargs))
 
-    def _fast_bind(
-        self,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-        template: BindTemplate,
-    ) -> BoundArguments:
-        param_names, kwargs_param_name, var_positional_name = template
-        arguments: dict[str, Any] = {}
-        past_var_positional = False
+    def bind_expected(self, *args: Any, **kwargs: Any) -> BoundArguments:
+        return self._bind(args, kwargs)
 
-        for i, name in enumerate(param_names):
-            if name == var_positional_name:
-                # Collect all remaining positional args into a tuple
-                arguments[name] = args[i:]
-                past_var_positional = True
-            elif past_var_positional:
-                # After *args, remaining params are keyword-only
-                arguments[name] = kwargs.get(name)
-            elif i < len(args):
-                # Match _full_bind: if param is also in kwargs, kwargs wins
-                # (POSITIONAL_OR_KEYWORD params prefer kwargs over positional args)
-                if name in kwargs:
-                    arguments[name] = kwargs[name]
-                else:
-                    arguments[name] = args[i]
-            else:
-                arguments[name] = kwargs.get(name)
-
-        if kwargs_param_name is not None:
-            matched = set(param_names)
-            arguments[kwargs_param_name] = {k: v for k, v in kwargs.items() if k not in matched}
-
-        return BoundArguments(self, arguments)  # type: ignore[arg-type]
-
-    def _full_bind(  # noqa: C901
-        self,
-        cache_key: BindCacheKey,
-        *args: Any,
-        **kwargs: Any,
+    def _bind(  # noqa: C901
+        self, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> BoundArguments:
         """Get a BoundArguments object, that maps the passed `args`
         and `kwargs` to the function's signature.  It avoids to raise `TypeError`
@@ -129,128 +245,56 @@ class SignatureAdapter(Signature):
         Adapted from the internal `inspect.Signature._bind`.
         """
         arguments: dict[str, Any] = {}
-        param_names_used: list[str] = []
 
         parameters = iter(self.parameters.values())
-        arg_vals = iter(args)
-        parameters_ex: Any = ()
+        arg_vals = iter(enumerate(args))
         kwargs_param = None
-        kwargs_param_name: str | None = None
-        var_positional_name: str | None = None
 
         while True:
-            # Let's iterate through the positional arguments and corresponding
-            # parameters
             try:
-                arg_val = next(arg_vals)
+                index, arg_val = next(arg_vals)
             except StopIteration:
-                # No more positional arguments
-                try:
-                    param = next(parameters)
-                except StopIteration:
-                    # No more parameters. That's it. Just need to check that
-                    # we have no `kwargs` after this while loop
-                    break
-                else:
-                    if param.kind == Parameter.VAR_POSITIONAL:
-                        # That's OK, just empty *args.  Let's start parsing
-                        # kwargs
-                        break
-                    elif param.name in kwargs:
-                        if param.kind == Parameter.POSITIONAL_ONLY:
-                            msg = (
-                                "{arg!r} parameter is positional only, but was passed as a keyword"
-                            )
-                            msg = msg.format(arg=param.name)
-                            raise TypeError(msg) from None
-                        parameters_ex = (param,)
-                        break
-                    elif (
-                        param.kind == Parameter.VAR_KEYWORD or param.default is not Parameter.empty
-                    ):
-                        # That's fine too - we have a default value for this
-                        # parameter.  So, lets start parsing `kwargs`, starting
-                        # with the current parameter
-                        parameters_ex = (param,)
-                        break
-                    else:
-                        # No default, not VAR_KEYWORD, not VAR_POSITIONAL,
-                        # not in `kwargs`
-                        parameters_ex = (param,)
-                        break
+                break
             else:
-                # We have a positional argument to process
                 try:
                     param = next(parameters)
                 except StopIteration:
-                    # raise TypeError('too many positional arguments') from None
                     break
                 else:
                     if param.kind == Parameter.VAR_KEYWORD:
-                        # Memorize that we have a '**kwargs'-like parameter
                         kwargs_param = param
                         break
 
                     if param.kind == Parameter.KEYWORD_ONLY:
-                        # Looks like we have no parameter for this positional
-                        # argument
-                        # 'too many positional arguments' forgiven
                         break
 
                     if param.kind == Parameter.VAR_POSITIONAL:
-                        # We have an '*args'-like argument, let's fill it with
-                        # all positional arguments we have left and move on to
-                        # the next phase
-                        values = [arg_val]
-                        values.extend(arg_vals)
-                        arguments[param.name] = tuple(values)
-                        param_names_used.append(param.name)
-                        var_positional_name = param.name
+                        arguments[param.name] = args[index:]
                         break
 
                     if param.name in kwargs and param.kind != Parameter.POSITIONAL_ONLY:
                         arguments[param.name] = kwargs.pop(param.name)
                     else:
                         arguments[param.name] = arg_val
-                    param_names_used.append(param.name)
 
-        # Now, we iterate through the remaining parameters to process
-        # keyword arguments
-        for param in chain(parameters_ex, parameters):
+        for param in parameters:
             if param.kind == Parameter.VAR_KEYWORD:
-                # Memorize that we have a '**kwargs'-like parameter
                 kwargs_param = param
                 continue
 
-            if param.kind == Parameter.VAR_POSITIONAL:
-                # Named arguments don't refer to '*args'-like parameters.
-                # We only arrive here if the positional arguments ended
-                # before reaching the last parameter before *args.
+            if param.kind in (Parameter.VAR_POSITIONAL, Parameter.POSITIONAL_ONLY):
                 continue
 
             param_name = param.name
             try:
                 arg_val = kwargs.pop(param_name)
             except KeyError:
-                # We have no value for this parameter.  It's fine though,
-                # if it has a default value, or it is an '*args'-like
-                # parameter, left alone by the processing of positional
-                # arguments.
                 pass
             else:
                 arguments[param_name] = arg_val
-                param_names_used.append(param_name)
 
         if kwargs:
             if kwargs_param is not None:
-                # Process our '**kwargs'-like parameter
                 arguments[kwargs_param.name] = kwargs  # type: ignore[assignment]
-                kwargs_param_name = kwargs_param.name
-            else:
-                # 'ignoring we got an unexpected keyword argument'
-                pass
-
-        template: BindTemplate = (tuple(param_names_used), kwargs_param_name, var_positional_name)
-        self._bind_cache[cache_key] = template
 
         return BoundArguments(self, arguments)  # type: ignore[arg-type]

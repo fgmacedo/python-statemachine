@@ -307,8 +307,6 @@ class TestInternalTransition:
         calls = []
 
         class TestStateMachine(StateChart):
-            enable_self_transition_entries = False
-
             initial = State(initial=True)
 
             loop = initial.to.itself(internal=True)
@@ -455,3 +453,35 @@ def test_initial_transition_with_event_raises():
     s2 = State("s2")
     with pytest.raises(InvalidDefinition, match="Initial transitions"):
         Transition(s1, s2, initial=True, event="some_event")
+
+
+class TestTransitionDocumentOrder:
+    """Document-order priority holds across bare/named and nested/outer transitions."""
+
+    async def test_bare_transition_before_named_transition_takes_priority(self, sm_runner):
+        class Priority(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            c = State(final=True)
+
+            a.to(b, event="go")
+            go = a.to(c)
+
+        sm = await sm_runner.start(Priority)
+        await sm_runner.send(sm, "go")
+        assert set(sm.configuration_values) == {"b"}
+
+    async def test_inner_transition_before_outer_transition_on_same_child(self, sm_runner):
+        class InnerFirst(StateChart):
+            class box(State.Compound, initial=True):
+                x = State(initial=True)
+                y = State(final=True)
+                z = State(final=True)
+
+                go = x.to(y)
+
+            box.x.to(box.z, event="go")
+
+        sm = await sm_runner.start(InnerFirst)
+        await sm_runner.send(sm, "go")
+        assert set(sm.configuration_values) == {"box", "y"}

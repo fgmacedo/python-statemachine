@@ -11,7 +11,6 @@ from enum import Enum
 from enum import auto
 
 import pytest
-from statemachine.exceptions import InvalidDefinition
 from statemachine.states import States
 
 from statemachine import Event
@@ -424,8 +423,8 @@ class TestEventClassInsideCompound:
         await sm_runner.send(sm, "victory")
         assert {"war", "quest", "end", "battle", "won"} == set(sm.configuration_values)
 
-    def test_transition_less_event_declares_nothing(self):
-        """A nested ``Event`` carries only its id, so with no transitions it is dropped."""
+    def test_transition_less_event_is_declared(self):
+        """A nested ``Event`` with no transitions is declared and accessible, as at top level."""
 
         class Placeholder(StateChart):
             class shire(State.Compound):
@@ -435,8 +434,8 @@ class TestEventClassInsideCompound:
                 visit_pub = bag_end.to(green_dragon)
                 knock = Event(name="Knock on the door")
 
-        assert [event.id for event in Placeholder.events] == ["visit_pub"]
-        assert not hasattr(Placeholder, "knock")
+        assert [event.id for event in Placeholder.events] == ["visit_pub", "knock"]
+        assert Placeholder.knock.name == "Knock on the door"
 
 
 @pytest.mark.timeout(5)
@@ -574,29 +573,30 @@ class TestCallbackNameCollision:
         assert "end" in sm.configuration_values
         assert "fighting" in sm.configuration_values
 
-    def test_decorated_callback_named_as_a_class_body_method(self):
-        with pytest.raises(InvalidDefinition) as exc_info:
+    async def test_decorated_callback_named_as_a_class_body_method(self, sm_runner):
+        log: list[str] = []
 
-            class Journey(StateChart):
-                class shire(State.Compound):
-                    bag_end = State(initial=True)
-                    green_dragon = State(final=True)
-                    visit_pub = bag_end.to(green_dragon)
+        class Journey(StateChart):
+            class shire(State.Compound):
+                bag_end = State(initial=True)
+                green_dragon = State(final=True)
+                visit_pub = bag_end.to(green_dragon)
 
-                    @bag_end.exit
-                    def ready(self):
-                        return "shire"
-
-                road = State(final=True)
-                leave = shire.to(road)
-
+                @bag_end.exit
                 def ready(self):
-                    return "class"
+                    log.append("shire")
 
-        assert str(exc_info.value) == (
-            "Callback 'ready' is declared in both the 'shire' state body and the 'Journey' "
-            "class body. Nested state bodies share the class namespace. Rename one of them."
-        )
+            road = State(final=True)
+            leave = shire.to(road, on="ready")
+
+            def ready(self):
+                log.append("class")
+
+        sm = await sm_runner.start(Journey)
+        await sm_runner.send(sm, "visit_pub")
+        assert log == ["shire"]
+        await sm_runner.send(sm, "leave")
+        assert log == ["shire", "class"]
 
     @pytest.mark.parametrize("decorated", [False, True])
     async def test_nested_callback_overrides_an_inherited_method(self, sm_runner, decorated):
@@ -684,93 +684,109 @@ class TestCallbackNameCollision:
         await sm_runner.send(sm, "go")
         assert sorted(log) == ["battle", "quest"]
 
-    def test_plain_callback_named_as_a_class_body_event(self):
-        with pytest.raises(InvalidDefinition) as exc_info:
+    async def test_plain_callback_named_as_a_class_body_event(self, sm_runner):
+        class Gate(StateChart):
+            class gate(State.Compound):
+                closed = State(initial=True)
+                opened = State(final=True)
+                push = closed.to(opened, cond="kick")
 
-            class Gate(StateChart):
-                class gate(State.Compound):
-                    closed = State(initial=True)
-                    opened = State(final=True)
-                    push = closed.to(opened)
+                def kick(self):
+                    return True
 
-                    def kick(self):
+            broken = State(final=True)
+            kick = gate.to(broken)
+
+        sm = await sm_runner.start(Gate)
+        await sm_runner.send(sm, "push")
+        assert "opened" in sm.configuration_values
+        await sm_runner.send(sm, "kick")
+        assert set(sm.configuration_values) == {"broken"}
+
+    async def test_decorated_callback_beside_a_plain_helper_of_the_same_name(self, sm_runner):
+        class War(StateChart):
+            class war(State.Parallel):
+                class quest(State.Compound):
+                    start = State(initial=True)
+                    end = State(final=True)
+
+                    def limit(self):
+                        return 10
+
+                    go = start.to(end, cond=limit)
+
+                class battle(State.Compound):
+                    fighting = State(initial=True)
+                    won = State(final=True)
+                    victory = fighting.to(won, on="limit")
+
+                    def limit(self):
+                        return 0
+
+        assert not hasattr(War, "limit")
+        sm = await sm_runner.start(War)
+        await sm_runner.send(sm, "go")
+        assert "end" in sm.configuration_values
+        assert await sm_runner.send(sm, "victory") == 0
+
+    async def test_decorated_callback_whose_name_is_used_by_a_string_reference(self, sm_runner):
+        log: list[str] = []
+
+        class War(StateChart):
+            class war(State.Parallel):
+                class quest(State.Compound):
+                    start = State(initial=True)
+                    end = State(final=True)
+                    go = start.to(end, cond="ok")
+
+                    @start.enter
+                    def ok(self):
+                        log.append("quest_ok")
                         return True
 
-                broken = State(final=True)
-                kick = gate.to(broken)
+                class battle(State.Compound):
+                    fighting = State(initial=True)
+                    won = State(final=True)
+                    victory = fighting.to(won, cond="ok")
 
-        assert str(exc_info.value) == (
-            "Callback 'kick' in the 'gate' state body clashes with the event 'kick'. "
-            "Nested state bodies share the class namespace. Rename one of them."
-        )
+                    @fighting.enter
+                    def ok(self):
+                        log.append("battle_ok")
+                        return False
 
-    def test_decorated_callback_beside_a_plain_helper_of_the_same_name(self):
-        with pytest.raises(InvalidDefinition, match="Callback 'limit' is declared in both"):
+        sm = await sm_runner.start(War)
+        assert sorted(log) == ["battle_ok", "quest_ok"]
+        await sm_runner.send(sm, "go")
+        await sm_runner.send(sm, "victory")
+        assert "end" in sm.configuration_values
+        assert "fighting" in sm.configuration_values
 
-            class War(StateChart):
-                class war(State.Parallel):
-                    class quest(State.Compound):
-                        start = State(initial=True)
-                        end = State(final=True)
+    async def test_decorated_callbacks_named_by_a_naming_convention(self, sm_runner):
+        log: list[str] = []
 
-                        def limit(self):
-                            return 10
+        class War(StateChart):
+            class war(State.Parallel):
+                class battle(State.Compound):
+                    fighting = State(initial=True)
+                    won = State(final=True)
+                    go = fighting.to(won)
 
-                        go = start.to(end, cond=limit)
+                    @won.enter
+                    def on_enter_end(self):
+                        log.append("battle")
 
-                    class battle(State.Compound):
-                        fighting = State(initial=True)
-                        won = State(final=True)
-                        victory = fighting.to(won)
+                class quest(State.Compound):
+                    start = State(initial=True)
+                    end = State(final=True)
+                    go = start.to(end)
 
-                        def limit(self):
-                            return 0
+                    @end.enter
+                    def on_enter_end(self):
+                        log.append("quest")
 
-    def test_decorated_callback_whose_name_is_used_by_a_string_reference(self):
-        with pytest.raises(InvalidDefinition, match="Callback 'ok' is declared in both"):
-
-            class War(StateChart):
-                class war(State.Parallel):
-                    class quest(State.Compound):
-                        start = State(initial=True)
-                        end = State(final=True)
-                        go = start.to(end, cond="ok")
-
-                        @start.enter
-                        def ok(self):
-                            return True
-
-                    class battle(State.Compound):
-                        fighting = State(initial=True)
-                        won = State(final=True)
-                        victory = fighting.to(won)
-
-                        @fighting.enter
-                        def ok(self):
-                            return False
-
-    def test_decorated_callbacks_named_by_a_naming_convention(self):
-        with pytest.raises(InvalidDefinition, match="Callback 'on_enter_end' is declared in both"):
-
-            class War(StateChart):
-                class war(State.Parallel):
-                    class battle(State.Compound):
-                        fighting = State(initial=True)
-                        won = State(final=True)
-                        go = fighting.to(won)
-
-                        @won.enter
-                        def on_enter_end(self):
-                            return "battle"
-
-                    class quest(State.Compound):
-                        start = State(initial=True)
-                        end = State(final=True)
-                        go = start.to(end)
-
-                        @end.enter
-                        def on_enter_end(self):
-                            return "quest"
+        sm = await sm_runner.start(War)
+        await sm_runner.send(sm, "go")
+        assert sorted(log) == ["battle", "quest"]
 
     async def test_subclass_runs_callbacks_stored_apart(self, sm_runner):
         log = []
@@ -858,68 +874,77 @@ class TestCallbackNameCollision:
         await sm_runner.send(sm, "step")
         assert log == ["quest"]
 
-    def test_plain_callback_in_sibling_regions(self):
-        with pytest.raises(InvalidDefinition, match="Callback 'on_enter_end' is declared in both"):
+    async def test_plain_callback_in_sibling_regions(self, sm_runner):
+        log: list[str] = []
 
-            class War(StateChart):
-                class war(State.Parallel):
-                    class quest(State.Compound):
-                        start = State(initial=True)
-                        end = State(final=True)
-                        go = start.to(end)
+        class War(StateChart):
+            class war(State.Parallel):
+                class quest(State.Compound):
+                    start = State(initial=True)
+                    end = State(final=True)
+                    go = start.to(end)
 
-                        def on_enter_end(self):
-                            return "quest"
+                    def on_enter_end(self):
+                        log.append("quest")
 
-                    class battle(State.Compound):
-                        fighting = State(initial=True)
-                        won = State(final=True)
-                        victory = fighting.to(won)
+                class battle(State.Compound):
+                    fighting = State(initial=True)
+                    won = State(final=True)
+                    victory = fighting.to(won)
 
-                        def on_enter_end(self):
-                            return "battle"
+                    def on_enter_end(self):
+                        log.append("battle")
 
-    def test_callback_in_parent_and_child_bodies(self):
-        with pytest.raises(InvalidDefinition) as exc_info:
+        assert not hasattr(War, "on_enter_end")
+        sm = await sm_runner.start(War)
+        await sm_runner.send(sm, "go")
+        assert log == ["quest"]
 
-            class Journey(StateChart):
-                class moria(State.Compound):
-                    class halls(State.Compound, initial=True):
-                        entrance = State(initial=True)
-                        bridge = State(final=True)
-                        cross = entrance.to(bridge)
+    async def test_callback_in_parent_and_child_bodies(self, sm_runner):
+        log: list[str] = []
 
-                        def on_enter_bridge(self):
-                            return "halls"
-
-                    daylight = State(final=True)
-                    escape = halls.to(daylight)
+        class Journey(StateChart):
+            class moria(State.Compound):
+                class halls(State.Compound, initial=True):
+                    entrance = State(initial=True)
+                    bridge = State(final=True)
+                    cross = entrance.to(bridge)
 
                     def on_enter_bridge(self):
-                        return "moria"
+                        log.append("halls")
 
-        assert "'moria' and the 'halls' state bodies" in str(exc_info.value)
+                daylight = State(final=True)
+                escape = halls.to(daylight, on="on_enter_bridge")
 
-    def test_callback_in_state_body_and_class_body(self):
-        with pytest.raises(InvalidDefinition) as exc_info:
+                def on_enter_bridge(self):
+                    log.append("moria")
 
-            class Journey(StateChart):
-                class shire(State.Compound):
-                    bag_end = State(initial=True)
-                    green_dragon = State(final=True)
-                    visit_pub = bag_end.to(green_dragon)
+        sm = await sm_runner.start(Journey)
+        await sm_runner.send(sm, "cross")
+        assert log == ["halls"]
+        await sm_runner.send(sm, "escape")
+        assert log == ["halls", "moria"]
 
-                    def on_enter_green_dragon(self):
-                        return "shire"
+    async def test_callback_in_state_body_and_class_body(self, sm_runner):
+        log: list[str] = []
+
+        class Journey(StateChart):
+            class shire(State.Compound):
+                bag_end = State(initial=True)
+                green_dragon = State(final=True)
+                visit_pub = bag_end.to(green_dragon)
 
                 def on_enter_green_dragon(self):
-                    return "class"
+                    log.append("shire")
 
-        assert str(exc_info.value) == (
-            "Callback 'on_enter_green_dragon' is declared in both the 'shire' state body and "
-            "the 'Journey' class body. Nested state bodies share the class namespace. "
-            "Rename one of them."
-        )
+            def on_enter_green_dragon(self):
+                log.append("class")
+
+        sm = await sm_runner.start(Journey)
+        await sm_runner.send(sm, "visit_pub")
+        assert log == ["shire"]
+        assert sm.on_enter_green_dragon() is None
+        assert log == ["shire", "class"]
 
     async def test_decorator_event_in_state_body_and_class_body(self, sm_runner):
         log = []
@@ -1047,51 +1072,47 @@ class TestCallbackNameCollision:
         await sm_runner.send(sm, "go")
         assert chronicle.log == ["arrived"]
 
-    def test_callback_named_as_an_event_of_a_sibling_region(self):
-        with pytest.raises(InvalidDefinition) as exc_info:
+    async def test_callback_named_as_an_event_of_a_sibling_region(self, sm_runner):
+        class War(StateChart):
+            class war(State.Parallel):
+                class quest(State.Compound):
+                    start = State(initial=True)
+                    end = State(final=True)
+                    step = start.to(end, cond="go")
 
-            class War(StateChart):
-                class war(State.Parallel):
-                    class quest(State.Compound):
-                        start = State(initial=True)
-                        end = State(final=True)
-                        step = start.to(end, cond="go")
+                    def go(self):
+                        return True
 
-                        def go(self):
-                            return True
+                class battle(State.Compound):
+                    fighting = State(initial=True)
+                    won = State(final=True)
+                    go = fighting.to(won)
 
-                    class battle(State.Compound):
-                        fighting = State(initial=True)
-                        won = State(final=True)
-                        go = fighting.to(won)
-
-        assert str(exc_info.value) == (
-            "Callback 'go' in the 'quest' state body clashes with the event 'go'. "
-            "Nested state bodies share the class namespace. Rename one of them."
-        )
+        sm = await sm_runner.start(War)
+        await sm_runner.send(sm, "step")
+        assert "end" in sm.configuration_values
+        await sm_runner.send(sm, "go")
+        assert "won" in sm.configuration_values
 
     @pytest.mark.parametrize("attribute", ["name", "states"])
-    def test_callback_named_as_a_class_attribute(self, attribute):
+    async def test_callback_named_as_a_class_attribute(self, sm_runner, attribute):
         def callback(self):
             return "Frodo"
 
         callback.__name__ = attribute
 
-        with pytest.raises(InvalidDefinition) as exc_info:
+        class Journey(StateChart):
+            class shire(State.Compound):
+                bag_end = State(initial=True)
+                green_dragon = State(final=True)
+                visit_pub = bag_end.to(green_dragon, on=attribute)
 
-            class Journey(StateChart):
-                class shire(State.Compound):
-                    bag_end = State(initial=True)
-                    green_dragon = State(final=True)
-                    visit_pub = bag_end.to(green_dragon, on=attribute)
+                locals()[attribute] = callback
 
-                    locals()[attribute] = callback
-
-        assert str(exc_info.value) == (
-            f"Callback '{attribute}' in the 'shire' state body clashes with the "
-            f"'{attribute}' attribute of 'Journey'. Nested state bodies share the class "
-            "namespace. Rename one of them."
-        )
+        assert Journey.name == "Journey"
+        assert len(Journey.states) == 1
+        sm = await sm_runner.start(Journey)
+        assert await sm_runner.send(sm, "visit_pub") == "Frodo"
 
     async def test_distinct_names_in_sibling_regions_both_run(self, sm_runner):
         log = []
@@ -1183,7 +1204,8 @@ class TestSubclassingCompoundWithCallbacks:
         class Child(Journey):
             pass
 
-        assert Child.shire is Journey.shire
+        assert Child.shire == Journey.shire
+        assert Child.shire is not Journey.shire
 
         sm = await sm_runner.start(Child)
         await sm_runner.send(sm, "visit_pub")
@@ -1292,3 +1314,213 @@ class TestSubclassingCompoundWithCallbacks:
         sm = await sm_runner.start(Child)
         await sm_runner.send(sm, "kindle")
         assert log == ["base"]
+
+
+class TestCompoundShellAndBodyIsolation:
+    """Nested compound shell APIs, reserved child names, and body scope isolation."""
+
+    async def test_spec_list_grouper_add_on_nested_compound_shell(self, sm_runner):
+        log: list[str] = []
+
+        class Outer(StateChart):
+            class box(State.Compound, initial=True):
+                a = State(initial=True)
+                b = State(final=True)
+                go = a.to(b)
+
+            box.enter.add(lambda: log.append("entered_box"))
+
+        sm = await sm_runner.start(Outer)
+        assert log == ["entered_box"]
+        await sm_runner.send(sm, "go")
+        assert "b" in sm.configuration_values
+
+    async def test_nested_child_named_parent_and_enter_do_not_clobber_state_api(self, sm_runner):
+        from statemachine import HistoryState
+
+        log: list[str] = []
+
+        class WeirdNames(StateChart):
+            class room(State.Compound, initial=True):
+                parent = State(initial=True)
+                enter = State()
+                states = HistoryState()
+                states.to(parent)
+                go = parent.to(enter)
+                back = enter.to(states)
+
+            room.enter.add(lambda: log.append("room_entered"))
+
+        assert WeirdNames.room.parent is None
+        assert len(WeirdNames.room.states) == 2
+        sm = await sm_runner.start(WeirdNames)
+        assert log == ["room_entered"]
+        assert {"room", "parent"} <= set(sm.configuration_values)
+        await sm_runner.send(sm, "go")
+        assert {"room", "enter"} <= set(sm.configuration_values)
+
+    async def test_compound_kwargs_accept_any_iterable(self, sm_runner):
+        log: list[str] = []
+
+        class IterKwargs(StateChart):
+            class box(State.Compound, enter={lambda: log.append("entered")}):
+                a = State(initial=True)
+                b = State(final=True)
+                go = a.to(b)
+
+        await sm_runner.start(IterKwargs)
+        assert log == ["entered"]
+
+    async def test_body_scope_does_not_leak_when_exception_caught_in_class_body(self, sm_runner):
+        class Base(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+        caught = []
+
+        class Outer(Base):
+            c = State(final=True)
+            try:
+
+                class bad(State.Compound):
+                    x = State(initial=True)
+                    raise ValueError("oops")
+            except ValueError as err:
+                caught.append(err)
+                c.from_.any(event="abort")
+
+        assert len(caught) == 1
+        sm = await sm_runner.start(Outer)
+        await sm_runner.send(sm, "abort")
+        assert set(sm.configuration_values) == {"c"}
+
+    async def test_helper_creating_child_chart_in_invoke_does_not_leak_bare_transitions(
+        self, sm_runner
+    ):
+        def make_child_chart():
+            c1 = State(initial=True)
+            c2 = State(final=True)
+            return type("Child", (StateChart,), {"c1": c1, "c2": c2, "go": c1.to(c2)})
+
+        class Parent(StateChart):
+            class active(State.Compound, initial=True, invoke=make_child_chart()):
+                p1 = State(initial=True)
+                p2 = State(final=True)
+                step = p1.to(p2)
+
+            done = State(final=True)
+            finish = active.to(done)
+
+        sm = await sm_runner.start(Parent)
+        assert {"active", "p1"} <= set(sm.configuration_values)
+        await sm_runner.send(sm, "step")
+        assert {"active", "p2"} <= set(sm.configuration_values)
+
+    async def test_subclass_nested_decorator_does_not_hijack_inherited_method_or_protected_api(
+        self, sm_runner
+    ):
+        calls: list[str] = []
+
+        class Base(StateChart):
+            a = State(initial=True)
+            b = State()
+            go = a.to(b, on="log")
+            back = b.to(a)
+
+            def log(self):
+                calls.append("base_top_log")
+
+        class Sub(Base):
+            class box(State.Compound):
+                c = State(initial=True)
+                d = State(final=True)
+
+                @c.enter
+                def log(self):
+                    calls.append("sub_box_enter_c")
+
+                @c.enter
+                def send(self):
+                    calls.append("sub_box_enter_send")
+
+                finish = c.to(d)
+
+            enter_box = Base.b.to(box)
+            leave_box = box.to(Base.a)
+
+        sm = await sm_runner.start(Sub)
+        await sm_runner.send(sm, "go")
+        assert calls == ["base_top_log"]
+        await sm_runner.send(sm, "enter_box")
+        assert calls == ["base_top_log", "sub_box_enter_c", "sub_box_enter_send"]
+        await sm_runner.send(sm, "finish")
+        assert {"box", "d"} <= set(sm.configuration_values)
+
+        class ScopedProtectedMethod(StateChart):
+            class box(State.Compound, initial=True):
+                a = State(initial=True)
+                b = State(final=True)
+                go = a.to(b, on="send")
+
+                def send(self):
+                    return "scoped_send"
+
+        sm2 = await sm_runner.start(ScopedProtectedMethod)
+        assert await sm_runner.send(sm2, "go") == "scoped_send"
+        assert set(sm2.configuration_values) == {"box", "b"}
+
+    async def test_programmatic_compound_state_preserves_child_and_history_transitions(
+        self, sm_runner
+    ):
+        from statemachine import HistoryState
+
+        a = State(initial=True)._set_id("a")
+        b = State(final=True)._set_id("b")
+        h = HistoryState()._set_id("h")
+        h2 = HistoryState()._set_id("h2")
+        h.to(a)
+        h2_default = h2.to(a)
+        a.to(b, event="finish")
+        shared_t = a.to(b)
+        comp = State(initial=True, states=[a, b], history=[h, h2])
+
+        class ProgChart(StateChart):
+            active = comp
+            done = State(final=True)
+            manual = shared_t
+            h2_def = h2_default
+            end = active.to(done)
+
+        sm = await sm_runner.start(ProgChart)
+        await sm_runner.send(sm, "finish")
+        assert {"active", "b"} <= set(sm.configuration_values)
+
+    async def test_nested_child_state_aliases_bind_to_compiled_state_and_instance_state(
+        self, sm_runner
+    ):
+        class Base(StateChart):
+            class shire(State.Compound, initial=True):
+                bag_end = State(initial=True)
+                pub = State(final=True)
+                walk = bag_end.to(pub)
+
+            home = shire.bag_end
+            done = State(final=True)
+            leave = shire.to(done)
+
+        class Sub(Base):
+            tavern = Base.shire.pub
+            send = Base.shire.bag_end
+
+        assert Base.home is Base.shire.bag_end
+        assert len(Base.home.transitions) == 1
+        assert Sub.home is Sub.shire.bag_end
+        assert Sub.tavern is Sub.shire.pub
+        assert callable(Sub.send)
+
+        sm = await sm_runner.start(Sub)
+        assert sm.home is sm.shire.bag_end
+        assert sm.home.is_active is True
+        await sm_runner.send(sm, "walk")
+        assert sm.tavern.is_active is True

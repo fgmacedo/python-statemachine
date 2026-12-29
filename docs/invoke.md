@@ -239,6 +239,26 @@ True
 
 ```
 
+## Sending events from a handler
+
+`ctx.send()` puts an event on the external queue of the parent machine, so a long-running
+handler can report progress or leave its own state. Who processes the event depends on the
+engine and the handler:
+
+| Engine | Handler | `ctx.send()` |
+|---|---|---|
+| Sync | Any | Processes the event in the handler's thread, or leaves it to the thread already processing |
+| Async | Coroutine | Returns an awaitable with the event's result |
+| Async | Sync | Returns `None` at once; the event loop that runs the invocation processes the event |
+
+In the last case nobody awaits the event, so an exception it raises goes to the
+[exception handler](https://docs.python.org/3/library/asyncio-eventloop.html#asyncio.loop.set_exception_handler)
+of the event loop. Use `ctx.send()` rather than `ctx.machine.send()` from a sync handler: the
+latter processes the event in the handler's thread, where a coroutine invoke of the state it enters cannot run to its end.
+
+When an async machine is used [from synchronous code](async.md#using-from-synchronous-code), no
+event loop runs between calls, so the handler's thread processes the event.
+
 ## Cancellation
 
 When a state with active invoke handlers is exited:
@@ -310,9 +330,8 @@ True
 
 ```
 
-The `IInvoke` protocol also supports `async def run()`. Since `IInvoke` handlers
-are wrapped internally, you need at least one async callback in the machine to
-trigger the async engine (e.g., an `async def` action or listener):
+The `IInvoke` protocol also supports `async def run()`, which automatically
+selects the async engine:
 
 ```py
 >>> class AsyncFetcher:
@@ -325,7 +344,7 @@ trigger the async engine (e.g., an `async def` action or listener):
 ...     ready = State(final=True)
 ...     done_invoke_loading = loading.to(ready)
 ...
-...     async def on_enter_ready(self, data=None, **kwargs):
+...     def on_enter_ready(self, data=None, **kwargs):
 ...         self.result = data
 
 >>> async def run_fetcher():
@@ -349,8 +368,8 @@ raises `CancelledError` at the next `await` point, giving proper async cancellat
 semantics without cooperative polling.
 
 ```{note}
-Coroutine functions automatically select the async engine. Using an `IInvoke` with
-`async def run()` on the sync engine raises `InvalidDefinition`.
+Both coroutine functions and `IInvoke` handlers with `async def run()` automatically
+select the async engine.
 ```
 
 ## Event data propagation

@@ -1,38 +1,60 @@
 from collections import deque
 from collections.abc import Iterable
-from collections.abc import MutableSet
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .state import State
 
 
-def visit_connected_states(state: "State"):
-    visit = deque["State"]()
-    already_visited = set()
-    visit.append(state)
-    while visit:
-        state = visit.popleft()
-        if state in already_visited:
-            continue
-        already_visited.add(state)
-        yield state
-        visit.extend(t.target for t in state.transitions if t.target)
-        # Traverse the state hierarchy: entering a compound/parallel state
-        # implicitly enters its initial children (all children for parallel).
-        for child in state.states:
-            if child.initial:
+def _enqueue_adjacent(current: "State", visit: "deque[State]") -> None:
+    transitions = current.transitions.transitions
+    if transitions:
+        for t in transitions:
+            visit.extend(t._targets)
+    elif current.is_history and current._parent is not None:
+        for child in current._parent.states:
+            if child._initial:
                 visit.append(child)
-        for child in state.history:
+    for child in current.states:
+        if child._initial:
             visit.append(child)
-        # Being in a child state implies being in all ancestor states.
-        if state.parent:
-            visit.append(state.parent)
+    visit.extend(current.history)
+    parent = current._parent
+    if parent is not None and not parent._is_root:
+        visit.append(parent)
 
 
-def disconnected_states(starting_state: "State", all_states: MutableSet["State"]):
-    visitable_states = set(visit_connected_states(starting_state))
-    return all_states - visitable_states
+def _reachable_state_ids(state: "State") -> "set[int]":
+    visit = deque["State"]((state,))
+    already_visited: set[int] = set()
+    add_visited = already_visited.add
+    while visit:
+        current = visit.popleft()
+        cid = id(current)
+        if cid in already_visited:
+            continue
+        add_visited(cid)
+        _enqueue_adjacent(current, visit)
+    return already_visited
+
+
+def visit_connected_states(state: "State"):
+    visit = deque["State"]((state,))
+    already_visited: set[int] = set()
+    add_visited = already_visited.add
+    while visit:
+        current = visit.popleft()
+        cid = id(current)
+        if cid in already_visited:
+            continue
+        add_visited(cid)
+        yield current
+        _enqueue_adjacent(current, visit)
+
+
+def disconnected_states(starting_state: "State", all_states: Iterable["State"]):
+    reachable_ids = _reachable_state_ids(starting_state)
+    return {s for s in all_states if id(s) not in reachable_ids}
 
 
 def iterate_states_and_transitions(states: Iterable["State"]):
@@ -45,6 +67,13 @@ def iterate_states_and_transitions(states: Iterable["State"]):
             yield from iterate_states_and_transitions(state.history)
 
 
+def iterate_root_states_and_transitions(root: "State"):
+    """Yield every state, history state, and transition below ``root``."""
+    yield from iterate_states_and_transitions(root.states)
+    if root.history:
+        yield from iterate_states_and_transitions(root.history)
+
+
 def iterate_states(states: Iterable["State"]):
     for state in states:
         yield state
@@ -55,8 +84,35 @@ def iterate_states(states: Iterable["State"]):
 
 
 def states_without_path_to_final_states(states: Iterable["State"]):
-    return (
-        state
-        for state in states
-        if not state.final and not any(s.final for s in visit_connected_states(state))
-    )
+    top_states = list(states)
+    all_node_ids: set[int] = set()
+    discover: deque[State] = deque(iterate_states(top_states))
+    reverse: dict[int, list[int]] = {}
+    finals: deque[int] = deque()
+    adj: deque[State] = deque()
+
+    while discover:
+        node = discover.popleft()
+        nid = id(node)
+        if nid in all_node_ids:
+            continue
+        all_node_ids.add(nid)
+        if node.final:
+            finals.append(nid)
+        adj.clear()
+        _enqueue_adjacent(node, adj)
+        for nxt in adj:
+            nxt_id = id(nxt)
+            reverse.setdefault(nxt_id, []).append(nid)
+            if nxt_id not in all_node_ids:
+                discover.append(nxt)
+
+    can_reach_final: set[int] = set(finals)
+    while finals:
+        current_id = finals.popleft()
+        for prev_id in reverse.get(current_id, ()):
+            if prev_id not in can_reach_final:
+                can_reach_final.add(prev_id)
+                finals.append(prev_id)
+
+    return (state for state in top_states if not state.final and id(state) not in can_reach_final)

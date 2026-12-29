@@ -9,6 +9,8 @@ T = TypeVar("T", bound=Callable)
 
 
 class AddCallbacksMixin:
+    __slots__ = ()
+
     def _add_callback(self, callback: T, grouper: CallbackGroup, is_event=False, **kwargs) -> T:
         raise NotImplementedError
 

@@ -8,6 +8,7 @@ from enum import IntFlag
 from enum import auto
 from functools import partial
 from inspect import isawaitable
+from inspect import iscoroutine
 from inspect import isfunction
 from typing import Any
 
@@ -55,7 +56,10 @@ class CallbackGroup(IntEnum):
     COND = auto()
 
     def build_key(self, specs: "CallbackSpecList") -> str:
-        return f"{self.name}@{id(specs)}"
+        return f"{_GROUP_NAMES[self]}@{id(specs)}"
+
+
+_GROUP_NAMES: dict[int, str] = {group: group.name for group in CallbackGroup}
 
 
 class CallbackSpec:
@@ -67,19 +71,37 @@ class CallbackSpec:
     before any real call is performed.
     """
 
-    names_not_found: "set[str] | None" = None
-    """List of names that were not found on the model or statemachine"""
+    __slots__ = (
+        "func",
+        "group",
+        "is_convention",
+        "is_event",
+        "cond",
+        "expected_value",
+        "priority",
+        "reference",
+        "attr_name",
+        "is_bounded",
+        "may_contain_boolean_expression",
+        "bind_to_machine",
+        "names_not_found",
+    )
 
     def __init__(
         self,
         func,
         group: CallbackGroup,
-        is_convention=False,
+        is_convention: bool = False,
         is_event: bool = False,
         cond=None,
         priority: CallbackPriority = CallbackPriority.NAMING,
         expected_value=None,
     ):
+        if group == CallbackGroup.INVOKE and not is_convention:
+            from .invoke import normalize_invoke_callback
+
+            func = normalize_invoke_callback(func)
+
         self.func = func
         self.group = group
         self.is_convention = is_convention
@@ -87,32 +109,30 @@ class CallbackSpec:
         self.cond = cond
         self.expected_value = expected_value
         self.priority = priority
+        self.names_not_found: "set[str] | None" = None
+        self.bind_to_machine: bool = False
 
-        if isinstance(func, property):
-            self.reference = SpecReference.PROPERTY
-            self.attr_name: str = func and func.fget and func.fget.__name__ or ""
-        elif callable(func):
-            self.reference = SpecReference.CALLABLE
-            is_partial = isinstance(func, partial)
-            self.is_bounded = is_partial or hasattr(func, "__self__")
-            name = func.func.__name__ if is_partial else func.__name__
-            self.attr_name = name if not self.is_event or self.is_bounded else f"_{name}_"
-            if not self.is_bounded:
-                func.attr_name = self.attr_name  # type: ignore[union-attr]
-                func.is_event = is_event  # type: ignore[union-attr]
-        else:
+        if type(func) is str or not (callable(func) or isinstance(func, property)):
             self.reference = SpecReference.NAME
-            self.attr_name = func
+            self.attr_name: str = func
+            self.may_contain_boolean_expression = not is_convention and group == CallbackGroup.COND
+        elif isinstance(func, property):
+            self.reference = SpecReference.PROPERTY
+            self.attr_name = func.fget.__name__ if func.fget is not None else ""
+            self.may_contain_boolean_expression = False
+        else:
+            self._init_callable_reference(func, is_event)
 
-        self.may_contain_boolean_expression = (
-            not self.is_convention
-            and self.group == CallbackGroup.COND
-            and self.reference == SpecReference.NAME
-        )
-
-        self.lookup_name: str = self.attr_name
-        """Attribute of the machine holding an unbounded callable. Differs from `attr_name`
-        when nested state bodies share the name and each function is stored apart."""
+    def _init_callable_reference(self, func, is_event: bool) -> None:
+        self.reference = SpecReference.CALLABLE
+        is_partial = isinstance(func, partial)
+        self.is_bounded = is_partial or hasattr(func, "__self__")
+        name = func.func.__name__ if is_partial else func.__name__
+        self.attr_name = name if not is_event or self.is_bounded else f"_{name}_"
+        if not self.is_bounded:
+            func.attr_name = self.attr_name  # type: ignore[union-attr]
+            func.is_event = is_event  # type: ignore[union-attr]
+        self.may_contain_boolean_expression = False
 
     def __repr__(self):
         return f"{type(self).__name__}({self.func!r}, is_convention={self.is_convention!r})"
@@ -131,16 +151,64 @@ class CallbackSpec:
 
 
 class SpecListGrouper:
+    __slots__ = ("list", "group", "key")
+
     def __init__(self, list: "CallbackSpecList", group: CallbackGroup) -> None:
         self.list = list
         self.group = group
         self.key = group.build_key(list)
 
     def add(self, callbacks, **kwargs):
+        if self.list._sealed:
+            if callbacks is None:
+                return self
+            from ._body_scope import CallbackAttachment
+            from ._body_scope import current_body_scope
+
+            scope = current_body_scope()
+            if scope is None or self.list._owner is None:
+                from .exceptions import InvalidDefinition
+
+                raise InvalidDefinition(
+                    _("Cannot attach callback to a sealed state outside a class body.")
+                )
+            priority = kwargs.get("priority", CallbackPriority.INLINE)
+            expected_value = kwargs.get("expected_value")
+            for callback in ensure_iterable(callbacks):
+                scope.record_callback(
+                    CallbackAttachment(
+                        target=self.list._owner,
+                        group=self.group,
+                        func=callback,
+                        priority=priority,
+                        expected_value=expected_value,
+                    )
+                )
+            return self
         self.list.add(callbacks, group=self.group, **kwargs)
         return self
 
     def __call__(self, callback):
+        if self.list._sealed:
+            from ._body_scope import CallbackAttachment
+            from ._body_scope import current_body_scope
+
+            scope = current_body_scope()
+            if scope is None or self.list._owner is None:
+                from .exceptions import InvalidDefinition
+
+                raise InvalidDefinition(
+                    _("Cannot attach decorator callback to a sealed state outside a class body.")
+                )
+            scope.record_callback(
+                CallbackAttachment(
+                    target=self.list._owner,
+                    group=self.group,
+                    func=callback,
+                    priority=CallbackPriority.DECORATOR,
+                )
+            )
+            return callback
         return self.list._add_unbounded_callback(callback, group=self.group)
 
     def _add_unbounded_callback(self, func, is_event=False, transitions=None, **kwargs):
@@ -159,11 +227,15 @@ class SpecListGrouper:
 class CallbackSpecList:
     """List of {ref}`CallbackSpec` instances"""
 
+    __slots__ = ("items", "conventional_specs", "_groupers", "factory", "_sealed", "_owner")
+
     def __init__(self, factory=CallbackSpec):
         self.items: list[CallbackSpec] = []
-        self.conventional_specs = set()
+        self.conventional_specs: set[str] = set()
         self._groupers: dict[CallbackGroup, SpecListGrouper] = {}
         self.factory = factory
+        self._sealed: bool = False
+        self._owner: Any = None
 
     def __repr__(self):
         return f"{type(self).__name__}({self.items!r}, factory={self.factory!r})"
@@ -221,6 +293,38 @@ class CallbackSpecList:
             self.conventional_specs.add(spec.func)
         return spec
 
+    def _add_convention(
+        self,
+        func: str,
+        group: CallbackGroup,
+        priority: CallbackPriority,
+        cond: Any = None,
+    ) -> None:
+        """Fast path for adding a single convention callback spec (always a string name)."""
+        items = self.items
+        if items:
+            for item in items:
+                if item.func == func and item.group == group:
+                    return
+        spec = CallbackSpec(
+            func,
+            group,
+            is_convention=True,
+            cond=cond,
+            priority=priority,
+        )
+        items.append(spec)
+        self.conventional_specs.add(func)
+
+    def _add_conventions_unchecked(
+        self,
+        specs: tuple[CallbackSpec, ...],
+        names: tuple[str, ...],
+    ) -> None:
+        """Append pre-validated distinct convention specs when ``self.items`` is empty."""
+        self.items.extend(specs)
+        self.conventional_specs.update(names)
+
     def add(self, callbacks, group: CallbackGroup, **kwargs):
         if callbacks is None:
             return self
@@ -258,7 +362,7 @@ class CallbackWrapper:
 
     async def __call__(self, *args, **kwargs):
         value = self._callback(*args, **kwargs)
-        if isawaitable(value):
+        if iscoroutine(value) if self.meta.group == CallbackGroup.COND else isawaitable(value):
             value = await value
 
         if self.expected_value is not None:
@@ -414,10 +518,18 @@ class CallbacksRegistry:
                 _("Did not found name '{}' from model or statemachine").format(meta.func)
             )
 
-    def async_or_sync(self):
-        self.has_async_callbacks = any(
-            callback._iscoro for executor in self._registry.values() for callback in executor
-        )
+    def async_or_sync(self, model: Any):
+        checked: set[str] = set()
+        for executor in self._registry.values():
+            for callback in executor.items:
+                if callback._iscoro:
+                    self.has_async_callbacks = True
+                    return
+                is_async_for = getattr(type(callback.meta.func), "is_async_for", None)
+                if is_async_for is not None and is_async_for(callback.meta.func, model, checked):
+                    self.has_async_callbacks = True
+                    return
+        self.has_async_callbacks = False
 
     def call(
         self,

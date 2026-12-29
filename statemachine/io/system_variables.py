@@ -12,8 +12,12 @@ injects them on every event via :func:`build_system_variables`:
 - ``_ioprocessors``: the session's :class:`IOProcessor`.
 """
 
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import wraps
 from typing import Any
+from weakref import WeakSet
 
 
 @dataclass
@@ -98,9 +102,10 @@ class EventDataWrapper:
 
     @property
     def name(self):
-        if self._event_data is not None:
-            return self._event_data.event
-        return str(self._trigger_data.event) if self._trigger_data.event else None
+        event = (
+            self._event_data.event if self._event_data is not None else self._trigger_data.event
+        )
+        return str(event) if event else None
 
     @property
     def data(self):
@@ -123,22 +128,19 @@ class IOProcessor:
     and ``location`` is the machine name.
     """
 
-    def __init__(self, interpreter, machine):
-        # Stored under private (``_``-prefixed) names so a restricted expression cannot
-        # reach the interpreter/machine via ``_ioprocessors.interpreter`` /
-        # ``_ioprocessors.machine`` and mutate the process-shared engine
-        # (GHSA-v3qq-3xvg-m77g). Only the SCXML-visible ``location`` stays public.
-        self._interpreter = interpreter
-        self._machine = machine
+    def __init__(self, location: str):
+        self._location = location
 
     def __getitem__(self, name: str):
         return self
 
     @property
     def location(self):
-        return self._machine.name
+        return self._location
 
     def get(self, name: str):
+        if name.startswith("_"):
+            raise AttributeError(f"Attribute access to '{name}' is not allowed")
         return getattr(self, name)
 
 
@@ -146,12 +148,9 @@ class IOProcessor:
 class SessionData:
     """Per-machine runtime session state held by the interpreter."""
 
-    machine: Any
     processor: IOProcessor
+    session_id: str
     first_event_raised: bool = False
-
-    def __post_init__(self):
-        self.session_id = f"{self.machine.name}:{id(self.machine)}"
 
 
 def build_system_variables(machine, session_data: SessionData, event, event_data) -> dict:
@@ -175,6 +174,25 @@ def build_system_variables(machine, session_data: SessionData, event, event_data
     }
 
 
+def _once_per_machine(fn: Callable[..., Any]) -> Callable[..., None]:
+    """Wrap ``fn`` so it runs at most once per machine instance."""
+    initialized: WeakSet[Any] = WeakSet()
+    lock = threading.Lock()
+
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        machine = kwargs.get("machine")
+        if machine is None or machine in initialized:
+            return
+        with lock:
+            if machine in initialized:  # pragma: no cover
+                return
+            initialized.add(machine)
+        fn(*args, **kwargs)
+
+    return wrapper
+
+
 def create_invoke_init_callable():
     """Create a callback that extracts invoke-specific kwargs and stores them on the machine.
 
@@ -182,18 +200,12 @@ def create_invoke_init_callable():
     ``_invoke_session`` and ``_invoke_params`` are handled before any other callbacks run,
     even for machines without a datamodel.
     """
-    initialized = False
 
     def invoke_init(*args, **kwargs):
-        nonlocal initialized
-        if initialized:
-            return
-        initialized = True
-        machine = kwargs.get("machine")
-        if machine is not None:
-            # Use get() not pop(): each callback receives a copy of kwargs
-            # (via EventData.extended_kwargs), so pop would be misleading.
-            machine._invoke_params = kwargs.get("_invoke_params")
-            machine._invoke_session = kwargs.get("_invoke_session")
+        machine = kwargs["machine"]
+        # Use get() not pop(): each callback receives a copy of kwargs
+        # (via EventData.extended_kwargs), so pop would be misleading.
+        machine._invoke_params = kwargs.get("_invoke_params")
+        machine._invoke_session = kwargs.get("_invoke_session")
 
-    return invoke_init
+    return _once_per_machine(invoke_init)

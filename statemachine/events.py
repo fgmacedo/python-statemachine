@@ -5,6 +5,8 @@ from .utils import ensure_iterable
 class Events:
     """A collection of event names."""
 
+    __slots__ = ("_items",)
+
     def __init__(self):
         self._items: list[Event] = []
 
@@ -18,9 +20,6 @@ class Events:
     def __iter__(self):
         return iter(self._items)
 
-    def __contains__(self, event):
-        return event in self._items
-
     def add(self, events):
         if events is None:
             return self
@@ -28,7 +27,7 @@ class Events:
         unprepared = ensure_iterable(events)
         for events in unprepared:
             for event in events.split(" "):
-                if event in self._items:
+                if not event or event in self._items:
                     continue
                 if isinstance(event, Event):
                     self._items.append(event)
@@ -41,10 +40,6 @@ class Events:
         if event is None:
             return self.is_empty
         return any(e.match(event) for e in self)
-
-    def _replace(self, old, new_events):
-        self._items.remove(old)
-        self.add(new_events)
 
     @property
     def is_empty(self):

@@ -48,7 +48,8 @@ There should be one and only one initial state. Your currently have these: a, b
 
 ### No transitions from final states
 
-Final states represent completion — outgoing transitions are not allowed:
+Final states represent completion — outgoing transitions are not allowed at any nesting
+level (top-level or inside `State.Compound` / `State.Parallel`):
 
 ```py
 >>> try:
@@ -62,6 +63,47 @@ Final states represent completion — outgoing transitions are not allowed:
 Cannot declare transitions from final state. Invalid state(s): ['closed']
 
 ```
+
+### Unique state values and bindings
+
+Every state in a machine must have a unique `value`, each `HistoryState` must have a
+unique `value`, the same `State` object cannot be bound to two different names, and a
+subclass cannot redeclare a state or history state inherited from a base class:
+
+```py
+>>> try:
+...     class Bad(StateChart):
+...         a = State(value=1, initial=True)
+...         b = State(value=1, final=True)
+...         go = a.to(b)
+... except InvalidDefinition as e:
+...     assert "Duplicate state value" in str(e)
+
+```
+
+### Non-callable attributes in nested state bodies
+
+Inside `State.Compound` and `State.Parallel` bodies, only states, history states,
+transitions, events, and callbacks/methods are allowed. Data attributes and `property`
+descriptors raise `InvalidDefinition` — declare them on the `StateChart` class instead:
+
+```py
+>>> try:
+...     class Bad(StateChart):
+...         class active(State.Compound, initial=True):
+...             count = 0
+...             idle = State(initial=True)
+...             done = State(final=True)
+...             finish = idle.to(done)
+... except InvalidDefinition as e:
+...     assert "cannot be declared inside nested state" in str(e)
+
+```
+
+### Conflicting explicit `Event` metadata
+
+Declaring the same event id multiple times with contradictory explicit `name`, `delay`,
+or `internal` settings raises `InvalidDefinition`.
 
 (unreachable-states)=
 
@@ -144,6 +186,41 @@ All non-final states should have at least one path to a final state. These state
 Disable with `validate_final_reachability = False`.
 
 
+(callback-name-conflicts)=
+
+### Callback names bound to an event and to a state
+
+A method name can match two naming conventions at once: `on_init_payment` is the action
+of an event `init_payment` and also the {ref}`initial action <explicit-initial-transition>`
+of a compound state `payment`. Such a method would run for both. When the class, its
+model or a listener defines one, an `on_init_<state>` name raises `InvalidDefinition`:
+
+```py
+>>> try:
+...     class Checkout(StateChart):
+...         cart = State(initial=True)
+...         class payment(State.Compound):
+...             choosing = State()
+...             paid = State(final=True)
+...             pay = choosing.to(paid)
+...         init_payment = cart.to(payment)
+...
+...         def on_init_payment(self):
+...             pass
+... except InvalidDefinition as e:
+...     print(e)
+Checkout defines on_init_payment, bound both to an event and to the initial transition of a compound state. Rename the event or the method.
+
+```
+
+The same overlap with `on_enter_<state>`, `on_exit_<state>` or `on_invoke_<state>` (an
+event `enter_x` and a state `x`, for instance) emits a `DeprecationWarning` and will raise
+in 4.0. Listeners are checked when they are attached, by the constructor or by
+`add_listener()`.
+
+Disable with `validate_callback_name_conflicts = False`; the method then runs for both.
+
+
 ### Internal transition targets
 
 Internal transitions must target the same state (self) or a descendant —
@@ -160,10 +237,32 @@ they cannot cross to external states:
 
 ```
 
-### Initial transitions have no conditions
+### Initial transition rules
 
-Initial transitions (automatically generated for the initial state) cannot
-carry conditions or events — they always fire unconditionally.
+An explicit initial transition (`parent.to(target, initial=True)`) follows SCXML and UML
+constraints:
+
+- Its source must be a non-parallel compound state (not atomic, final, or parallel).
+- It must specify at least one target, and every target must be a proper descendant of the
+  compound state (a child, a deeper descendant, or a child `HistoryState`).
+- It cannot carry events (declare it as a bare statement without assignment), conditions,
+  validators, `before`/`after` callbacks, or `internal=True`.
+- A compound state accepts at most one initial transition and cannot combine an explicit
+  initial transition with a child marked `State(initial=True)`.
+
+```py
+>>> try:
+...     class Bad(StateChart):
+...         class d(State.Compound):
+...             a = State()
+...         outside = State(initial=True)
+...         d.to(outside, initial=True)
+...         go = outside.to(d)
+... except InvalidDefinition as e:
+...     print(e)
+Initial transition of 'd' must target a proper descendant of 'd', got 'outside'.
+
+```
 
 
 ### `donedata` on final states only
@@ -185,44 +284,28 @@ The `donedata` parameter can only be used on states marked as `final=True`:
 
 (callback-name-collision)=
 
-### Callback names across nested state bodies
+### Accidental rebinding and nested callback scoping
 
-Callbacks declared inside a `State.Compound` or `State.Parallel` body are attached to the
-statechart class under their own names, so nested bodies share one namespace with each other
-and with the class body. A name reached by name (a naming convention such as
-`on_enter_<state>`, a string reference such as `cond="ready"`, or a plain method called as
-`self.ready()`) declared twice would keep only the last body:
+Silently overwriting a state, event, transition, or referenced callback inside the same
+class body raises `InvalidDefinition`:
 
 ```py
 >>> try:
 ...     class Bad(StateChart):
-...         class war(State.Parallel):
-...             class quest(State.Compound):
-...                 start = State(initial=True)
-...                 end = State(final=True)
-...                 go = start.to(end)
+...         a = State(initial=True)
+...         b = State(final=True)
+...         go = a.to(b)
 ...
-...                 def on_enter_end(self):
-...                     print("quest")
-...
-...             class battle(State.Compound):
-...                 fighting = State(initial=True)
-...                 won = State(final=True)
-...                 go = fighting.to(won)
-...
-...                 def on_enter_end(self):
-...                     print("battle")
+...         def go(self):
+...             return "overwritten"
 ... except InvalidDefinition as e:
-...     print(e)
-Callback 'on_enter_end' is declared in both the 'quest' and the 'battle' state bodies. Nested state bodies share the class namespace. Rename one of them.
+...     assert "already bound" in str(e)
 
 ```
 
-The same callable assigned under one name in several bodies is not a collision, and a nested
-body may override a method inherited from a base class. A plain method named like an event or
-another attribute of the class is also rejected. Callbacks attached through a decorator, or by
-passing the function itself, may share a name, even with an event: each runs in the body that
-declares it, as long as no naming convention, string reference or plain method uses that name.
+Methods declared inside sibling `State.Compound` / `State.Parallel` bodies that share a
+name (or match a top-level attribute, state, event, or protected API name) are scoped to
+their own nested body instead of colliding. See {ref}`names` for the full rules.
 
 ### Invalid listener entries
 
@@ -314,11 +397,15 @@ Expressions support `and`, `or`, `not`, and parentheses. See
 |-----------------------------------|-----------------|----------------------------|
 | Exactly one initial state         | Class definition| No                         |
 | No transitions from final states  | Class definition| No                         |
+| Unique state/history values       | Class definition| No                         |
+| No data attrs in nested bodies    | Class definition| No                         |
+| Consistent explicit Event options | Class definition| No                         |
 | Unreachable states                | Class definition| `validate_disconnected_states` |
 | Trap states                       | Class definition| `validate_trap_states`     |
 | Final state reachability          | Class definition| `validate_final_reachability` |
+| Callback names bound twice        | Class definition, instance, listeners | `validate_callback_name_conflicts` |
 | Internal transition targets       | Class definition| No                         |
-| Initial transitions have no cond  | Class definition| No                         |
+| Initial transition rules          | Class definition| No                         |
 | `donedata` on final states only   | Class definition| No                         |
 | Invalid listener entries          | Class definition| No                         |
 | Callback names in nested bodies   | Class definition| No                         |

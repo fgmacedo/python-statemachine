@@ -12,6 +12,8 @@ from ..exceptions import TransitionNotAllowed
 from ..i18n import _
 from ..orderedset import OrderedSet
 from ..state import State
+from ..utils import reject_future
+from ..utils import resolve_future
 from .base import _ERROR_EXECUTION
 from .base import BaseEngine
 from .base import _processing_step
@@ -32,16 +34,13 @@ class _MacrostepCaller:
         self.result: object = None
 
     def answer(self):
-        AsyncEngine._resolve_future(self.future, self.result)
+        resolve_future(self.future, self.result)
         self.future = None
         self.result = None
 
     def reject(self, exc: Exception) -> bool:
         """Reject the caller with ``exc``; returns whether a caller was still waiting."""
-        if self.future is None or self.future.done():
-            return False
-        self.future.set_exception(exc)
-        return True
+        return reject_future(self.future, exc)
 
     def interrupt(self):
         self.reject(
@@ -83,12 +82,6 @@ class AsyncEngine(BaseEngine):
                 pass  # No running loop — sync caller
         super().put(trigger_data, internal=internal)
 
-    @staticmethod
-    def _resolve_future(future: "asyncio.Future[object] | None", result):
-        """Resolve a future with the given result, if present and not yet done."""
-        if future is not None and not future.done():
-            future.set_result(result)
-
     def _reject_pending_futures(self, exc: Exception):
         """Reject all unresolved futures in the external queue."""
         self.external_queue.reject_futures(exc)
@@ -120,7 +113,7 @@ class AsyncEngine(BaseEngine):
 
         args, kwargs = event_data.args, event_data.extended_kwargs
 
-        result = await self.sm._callbacks.async_call(self.sm.prepare.key, *args, **kwargs)
+        result = await self.sm._callbacks.async_call(self._prepare_key, *args, **kwargs)
         for new_kwargs in result:
             kwargs.update(new_kwargs)
 
@@ -197,6 +190,15 @@ class AsyncEngine(BaseEngine):
 
         return result
 
+    async def _execute_default_history_content(  # type: ignore[override]
+        self, parent, default_history_content, trigger_data, **kwargs
+    ):
+        infos = default_history_content.get(parent)
+        if infos:
+            await self._execute_transition_content(
+                [info.transition for info in infos], trigger_data, lambda t: t.on.key, **kwargs
+            )
+
     async def _exit_states(
         self, enabled_transitions: "list[Transition]", trigger_data: TriggerData
     ) -> "OrderedSet[State]":
@@ -237,13 +239,11 @@ class AsyncEngine(BaseEngine):
         # must propagate to microstep() where _send_error_execution's guard
         # prevents infinite loops (per SCXML spec: errors during error event
         # processing are ignored).
-        on_error_transition = on_error
-        if (
-            on_error is not None
-            and trigger_data.event
-            and str(trigger_data.event) == _ERROR_EXECUTION
-        ):
-            on_error_transition = None
+        is_error_execution = bool(
+            trigger_data.event and str(trigger_data.event) == _ERROR_EXECUTION
+        )
+        on_error_transition = None if is_error_execution else on_error
+        on_error_initial = self._on_error_initial_handler(on_error, is_error_execution)
 
         result = await self._execute_transition_content(
             enabled_transitions,
@@ -257,7 +257,17 @@ class AsyncEngine(BaseEngine):
         if self.sm.atomic_configuration_update:
             self.sm.configuration = new_configuration
 
-        initial_transitions = {i.state.id: i.transition for i in states_for_default_entry}
+        # The root is never entered, so its default history content runs before its children.
+        if default_history_content:
+            await self._execute_default_history_content(
+                self._root,
+                default_history_content,
+                trigger_data,
+                previous_configuration=previous_configuration,
+                new_configuration=new_configuration,
+            )
+
+        initial_transitions = {i.state: i.transition for i in states_for_default_entry}
         for info in ordered_states:
             target = info.state
             transition = info.transition
@@ -274,21 +284,23 @@ class AsyncEngine(BaseEngine):
                 target.enter.key, *args, on_error=on_error, **kwargs
             )
 
-            initial_transition = initial_transitions.get(target.id)
-            if initial_transition is not None:
-                result += await self.sm._callbacks.async_call(
-                    initial_transition.on.key, *args, **kwargs
+            initial_transition = initial_transitions.get(target)
+            if initial_transition is not None and initial_transition.on.key in self.sm._callbacks:
+                init_args, init_kwargs = await self._get_args_kwargs(
+                    initial_transition, trigger_data
+                )
+                await self.sm._callbacks.async_call(
+                    initial_transition.on.key,
+                    *init_args,
+                    on_error=on_error_initial,
+                    **init_kwargs,
                 )
 
-            # Handle default history states
-            default_history_transitions = [
-                i.transition for i in default_history_content.get(target.id, [])
-            ]
-            if default_history_transitions:
-                await self._execute_transition_content(
-                    default_history_transitions,
+            if default_history_content:
+                await self._execute_default_history_content(
+                    target,
+                    default_history_content,
                     trigger_data,
-                    lambda t: t.on.key,
                     previous_configuration=previous_configuration,
                     new_configuration=new_configuration,
                 )
@@ -395,6 +407,9 @@ class AsyncEngine(BaseEngine):
         """
         released = caller_future.get_loop().create_future()
         self._lock_waiters.add(released)
+        if not self._processing.locked():
+            # Another thread released it before it could see this waiter.
+            resolve_future(released, None)
         try:
             await asyncio.wait((caller_future, released), return_when=asyncio.FIRST_COMPLETED)
         except BaseException:
@@ -404,8 +419,8 @@ class AsyncEngine(BaseEngine):
             self._lock_waiters.discard(released)
 
     def _wake_lock_waiters(self):
-        for released in self._lock_waiters:
-            self._resolve_future(released, None)
+        for released in list(self._lock_waiters):
+            resolve_future(released, None)
 
     async def _run_processing_loop(self, caller_future: "asyncio.Future[object] | None"):
         self._debug("%s Processing loop started: %s", self._log_id, self.sm.current_state_value)
@@ -438,7 +453,9 @@ class AsyncEngine(BaseEngine):
             answered = caller_future is None or caller_future.done()
             self._reject_pending_futures(exc)
             self.clear()
-            if not macrostep.reject(exc) and answered:
+            if not macrostep.reject(exc) and (
+                answered or (caller_future is not None and not caller_future.done())
+            ):
                 raise
         except BaseException:
             self.internal_queue.clear()
@@ -450,8 +467,11 @@ class AsyncEngine(BaseEngine):
         self._debug("%s Processing loop ended", self._log_id)
         result = first_result if first_result is not self._sentinel else None
         if caller_future is not None:
-            # Resolve the future if it wasn't processed (e.g. machine terminated).
-            self._resolve_future(caller_future, result)
+            if not caller_future.done():
+                # Let a cross-thread ``_settle`` already queued on this loop run before
+                # falling back to ``result`` (e.g. when the machine terminated).
+                await asyncio.sleep(0)
+            resolve_future(caller_future, result)
             return await caller_future
         return result
 
@@ -554,7 +574,7 @@ class AsyncEngine(BaseEngine):
                         {
                             "machine": sm,
                             "model": sm.model,
-                            "event": getattr(sm, event),
+                            "event": sm._bind_event(event),
                             "source": transition.source,
                             "target": transition.target,
                             "state": state,
@@ -565,7 +585,7 @@ class AsyncEngine(BaseEngine):
                         if await sm._callbacks.async_all(
                             transition.cond.key, *args, **extended_kwargs
                         ):
-                            enabled[event] = getattr(sm, event)
+                            enabled[event] = sm._bind_event(event)
                     except Exception:
-                        enabled[event] = getattr(sm, event)
+                        enabled[event] = sm._bind_event(event)
         return list(enabled.values())

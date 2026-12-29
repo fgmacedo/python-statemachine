@@ -163,9 +163,7 @@ class StateMachineDiagram(SphinxDirective):
             ]
 
         try:
-            from sphinxcontrib.mermaid import (  # type: ignore[import-untyped]
-                mermaid as MermaidNode,
-            )
+            from sphinxcontrib.mermaid import mermaid as MermaidNode  # type: ignore[import-untyped]
         except ImportError:
             # Fallback: emit a raw code block if sphinxcontrib-mermaid is not installed
             code_node = nodes.literal_block(mermaid_src, mermaid_src)

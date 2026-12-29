@@ -31,6 +31,7 @@ project_root = os.path.dirname(cwd)
 # version is used.
 sys.path.insert(0, project_root)
 
+from statemachine.factory import _PROTECTED_API_ATTRS  # noqa: E402
 from tests.scrape_images import MachineScraper  # noqa: E402
 
 import statemachine  # noqa: E402
@@ -260,9 +261,27 @@ napoleon_attr_annotations = True
 myst_heading_anchors = 3
 myst_enable_extensions = ["deflist", "substitution"]
 
+
+def _format_reserved_names() -> tuple[str, str]:
+    public_names = sorted(n for n in _PROTECTED_API_ATTRS if not n.startswith("_"))
+    methods: list[str] = []
+    attributes: list[str] = []
+    for name in public_names:
+        member = getattr(statemachine.StateChart, name, None)
+        if callable(member) and not isinstance(member, type):
+            methods.append(f"`{name}`")
+        else:
+            attributes.append(f"`{name}`")
+    return ", ".join(attributes), ", ".join(methods)
+
+
+_reserved_attributes, _reserved_methods = _format_reserved_names()
+
 myst_substitutions = {
     "state": "{ref}`state`",
     "event": "{ref}`event`",
+    "reserved_attributes": _reserved_attributes,
+    "reserved_methods": _reserved_methods,
 }
 
 # Github

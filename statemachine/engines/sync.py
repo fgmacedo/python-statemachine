@@ -304,7 +304,7 @@ class SyncEngine(BaseEngine):
                         {
                             "machine": sm,
                             "model": sm.model,
-                            "event": getattr(sm, event),
+                            "event": sm._bind_event(event),
                             "source": transition.source,
                             "target": transition.target,
                             "state": state,
@@ -313,7 +313,7 @@ class SyncEngine(BaseEngine):
                     )
                     try:
                         if sm._callbacks.all(transition.cond.key, *args, **extended_kwargs):
-                            enabled[event] = getattr(sm, event)
+                            enabled[event] = sm._bind_event(event)
                     except Exception:
-                        enabled[event] = getattr(sm, event)
+                        enabled[event] = sm._bind_event(event)
         return list(enabled.values())

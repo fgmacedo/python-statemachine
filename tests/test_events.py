@@ -389,3 +389,141 @@ def test_event_raises_on_non_string_id():
 
     with pytest.raises(InvalidDefinition, match="non-string 'id'.*use the \\| operator"):
         Event(t1, t2)
+
+
+class TestEventBindingAndAliases:
+    """Event metadata, alias collision checks, duplicate binding, and post-class decoration."""
+
+    def test_decorating_compiled_event_outside_class_body_rejected(self):
+        class Simple(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+        with pytest.raises(InvalidDefinition, match="outside a class body"):
+
+            @Simple.go.on
+            def late_cb(self):
+                pass
+
+        with pytest.raises(InvalidDefinition, match="outside a class body"):
+
+            @Event("standalone").on
+            def late_standalone(self):
+                pass
+
+    def test_event_with_space_separated_id_splits_and_preserves_metadata(self):
+        class SpaceEv(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = Event(a.to(b), id="ev1 ev2", delay=50, name="Go")
+
+        assert [(e.id, e.name, e.delay) for e in SpaceEv.events] == [
+            ("ev1", "Go", 50),
+            ("ev2", "Go", 50),
+        ]
+
+    def test_nested_event_alias_clashing_with_top_level_method_or_state_rejected(self):
+        with pytest.raises(InvalidDefinition, match="clashes with 'my_action'"):
+
+            class ChartMethodClash(StateChart):
+                a = State(initial=True)
+                b = State(final=True)
+
+                def my_action(self):
+                    return "top"
+
+                class c(State.Compound):
+                    x = State(initial=True)
+                    y = State(final=True)
+                    my_action = Event(x.to(y), id="real_go")
+
+                enter_c = a.to(c)
+                exit_c = c.to(b)
+
+        with pytest.raises(InvalidDefinition, match="clashes with 'a'"):
+
+            class ChartStateClash(StateChart):
+                a = State(initial=True)
+                b = State(final=True)
+
+                class c(State.Compound):
+                    x = State(initial=True)
+                    y = State(final=True)
+                    a = Event(x.to(y), id="real_go")
+
+                enter_c = a.to(c)
+                exit_c = c.to(b)
+
+    def test_send_with_alias_name_does_not_inherit_target_event_delay(self):
+        class Door(StateChart):
+            opened = State(initial=True)
+            closed = State(final=True)
+            shut = Event(opened.to(closed), id="door.shut", delay=5000)
+
+        sm = Door()
+        sm.send("shut")
+        assert set(sm.configuration_values) == {"opened"}
+
+    def test_duplicate_history_default_and_duplicate_event_binding_deduplicated(self):
+        from statemachine import HistoryState
+
+        class EdgeDeclarations(StateChart):
+            a = State(initial=True)
+            b = State()
+            c = State(final=True)
+            h = HistoryState()
+            d1 = d2 = h.to(a)
+
+            t = a.to(b)
+            e1 = Event(t, id="go")
+            e2 = Event(t, id="go")
+
+            ev = Event()
+            b.to(c, event=["finish  extra", ev])
+            finish = ev
+            back = b.to(h)
+
+        assert len(EdgeDeclarations.h.transitions) == 1
+        assert {e.id for e in EdgeDeclarations.events} == {
+            "t",
+            "go",
+            "finish",
+            "extra",
+            "ev",
+            "back",
+        }
+
+    def test_inherited_event_without_explicit_delay_does_not_conflict_in_subclass(self):
+        class Base(StateChart):
+            a = State(initial=True)
+            b = State()
+            c = State(final=True)
+            go = a.to(b)
+            finish = b.to(c)
+
+        class Sub(Base):
+            extra = Event(Base.b.to(Base.c), id="go", delay=10)
+            also = Base.a.to(Base.c, event=Base.go)
+
+        assert Sub._events["go"].delay == 10
+
+    def test_empty_event_id_rejected(self):
+        with pytest.raises(InvalidDefinition, match="cannot have an empty id"):
+
+            class EmptyEventId(StateChart):
+                a = State(initial=True)
+                b = State(final=True)
+                go = Event(a.to(b), id="   ")
+
+    def test_event_split_preserves_delay_and_internal(self):
+        parts = Event("ev1 ev2", delay=25).split()
+        assert [(e.id, e.delay, e.internal) for e in parts] == [
+            ("ev1", 25, False),
+            ("ev2", 25, False),
+        ]
+        parts_internal = Event("i1 i2", internal=True).split()
+        assert [(e.id, e.delay, e.internal) for e in parts_internal] == [
+            ("i1", 0, True),
+            ("i2", 0, True),
+        ]

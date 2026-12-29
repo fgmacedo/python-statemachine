@@ -126,6 +126,110 @@ True
 Entering a compound activates both the parent and its `initial` child. You can query
 whether a state is compound using the `is_compound` property.
 
+Nested `State.Compound` and `State.Parallel` bodies accept states, history states,
+transitions, events, and callbacks/methods — declare data attributes and `property`
+descriptors on the enclosing `StateChart` class instead.
+
+(explicit-initial-transition)=
+
+### Explicit initial transition
+
+To enter a compound at a nested descendant, or to run an action each time the compound
+is entered by default, declare its initial transition explicitly with
+`parent.to(target, initial=True)`. The target must be a proper descendant of `parent`,
+and the `on` action runs after the parent's `enter` callbacks and before any child is
+entered:
+
+```py
+>>> class Trip(StateChart):
+...     class travel(State.Compound):
+...         class planning(State.Compound):
+...             dates = State(initial=True)
+...             route = State()
+...             next_step = dates.to(route)
+...         booked = State()
+...         book = planning.to(booked)
+...         replan = booked.to(planning)
+...     travel.to(travel.planning.route, initial=True, on="load_saved_route")
+...     home = State()
+...     cancel = travel.to(home)
+...     restart = home.to(travel)
+...
+...     def __init__(self):
+...         self.log = []
+...         super().__init__()
+...
+...     def load_saved_route(self):
+...         self.log.append("load saved route")
+...
+...     def on_enter_state(self, state):
+...         self.log.append(f"enter {state.id}")
+
+>>> sm = Trip()
+>>> sm.log
+['enter travel', 'load saved route', 'enter planning', 'enter route']
+
+>>> sm.send("cancel")
+>>> sm.log.clear()
+>>> sm.send("restart")
+>>> sm.log
+['enter travel', 'load saved route', 'enter planning', 'enter route']
+
+```
+
+An explicit initial transition replaces the default document-order choice and must be
+declared as a bare statement (without assigning it to an event name). Following SCXML
+and UML rules, a compound state accepts at most one initial transition, cannot combine
+an explicit initial transition with a child marked `initial=True`, and cannot attach
+events, guards, validators, `before`/`after`, or `internal=True` to it. Parallel and
+atomic states cannot declare initial transitions — declare them on each region of a
+parallel state instead.
+
+A method named `on_init_<state>()` runs as part of the initial transition of that
+compound state, whether the transition is explicit or picked by document order. It
+runs after the state's `enter` callbacks and after the transition's `on` action, and
+only when the compound is entered by default: a transition that targets one of its
+descendants directly skips it. Dependency injection receives `state` and `source` as
+the compound state, `target` as the initial transition's target, and `transition` as
+the initial transition itself. Initial transitions do not fire `on_transition()` and
+their return values are not included in `send()`. A parallel state never runs its own
+`on_init_<state>()`; each of its regions runs theirs. An event named `init_<state>`
+would bind the same method name, so it raises `InvalidDefinition` (see
+{ref}`callback-name-conflicts`).
+
+To run an initial action for the whole chart, before any substate is entered, wrap the
+states in a top-level compound and give it an explicit initial transition:
+
+```py
+>>> class Device(StateChart):
+...     class top(State.Compound):
+...         class idle(State.Compound):
+...             waiting = State()
+...         class active(State.Compound):
+...             class job(State.Compound):
+...                 running = State()
+...         stop = active.to(idle)
+...     top.to(top.active, initial=True, on="reset_counters")
+...
+...     def __init__(self):
+...         self.log = []
+...         super().__init__()
+...
+...     def reset_counters(self):
+...         self.log.append("top init")
+...
+...     def on_init_active(self):
+...         self.log.append("active init")
+...
+...     def on_enter_state(self, state):
+...         self.log.append(f"enter {state.id}")
+
+>>> sm = Device()
+>>> sm.log
+['enter top', 'top init', 'enter active', 'active init', 'enter job', 'enter running']
+
+```
+
 ```{seealso}
 See {ref}`done-state-events` for completion events when a compound state's
 final child is reached.
@@ -220,6 +324,32 @@ of the transition that led to the history state run exactly once.
 >>> sm.send("resume")
 >>> sorted(sm.configuration_values)
 ['a', 'mode']
+
+```
+
+A `HistoryState` can also be declared directly at the root of a `StateChart` (as allowed
+by UML 2.5) or inside a `State.Parallel` (as allowed by SCXML). Its default transition
+(`h.to(...)`) must be eventless and unconditional, and each history state can declare at
+most one default transition:
+
+```py
+>>> class RootHistory(StateChart):
+...     idle = State(initial=True)
+...     working = State()
+...     paused = State()
+...     h = HistoryState()
+...     h.to(idle)
+...
+...     start = idle.to(working)
+...     pause = working.to(paused)
+...     resume = paused.to(h)
+
+>>> sm = RootHistory()
+>>> sm.send("start")
+>>> sm.send("pause")
+>>> sm.send("resume")
+>>> "working" in sm.configuration_values
+True
 
 ```
 
