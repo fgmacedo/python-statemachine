@@ -590,6 +590,8 @@ class _BlueprintCompiler:
         if explicit:
             self._validate_explicit_initial_history(parent, explicit[0])
             return
+        if not declared and not parent._is_root and self.blueprint.allow_empty_regions:
+            return
 
         initial = declared[0] if declared else parent.states[0]
         initial._initial = True

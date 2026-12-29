@@ -14,13 +14,16 @@ reader; YAML/JSON get the very same runtime behavior.
 
 import os
 import threading
+from collections.abc import Mapping
 from typing import Any
 from weakref import WeakKeyDictionary
 
 from ..exceptions import InvalidDefinition
+from ..factory import BEHAVIOR_OPTION_KEYS
 from ..statemachine import StateChart
 from .builder import DefinitionBuilder
 from .class_factory import build_class_from_blueprint
+from .class_factory import validate_base_class
 from .evaluators import Evaluator
 from .invoke import Invoker
 from .model import InvokeDefinition
@@ -31,6 +34,24 @@ from .system_variables import build_system_variables
 from .system_variables import create_invoke_init_callable
 
 
+def _validate_options(options: "Mapping[str, bool] | None") -> dict[str, bool]:
+    if options is None:
+        return {}
+    if not isinstance(options, Mapping):
+        raise InvalidDefinition(f"Options must be a mapping, got {type(options).__name__}.")
+    unknown = sorted((key for key in options if key not in BEHAVIOR_OPTION_KEYS), key=str)
+    if unknown:
+        raise InvalidDefinition(
+            f"Unknown options key(s) {unknown}; allowed keys are {sorted(BEHAVIOR_OPTION_KEYS)}."
+        )
+    result: dict[str, bool] = {}
+    for key, val in options.items():
+        if not isinstance(val, bool):
+            raise InvalidDefinition(f"Option {key!r} must be a boolean, got {type(val).__name__}.")
+        result[key] = val
+    return result
+
+
 class Interpreter:
     """Runtime that compiles and hosts statecharts from any format.
 
@@ -39,9 +60,18 @@ class Interpreter:
         evaluator: the evaluation strategy for guards and executable content.
     """
 
-    def __init__(self, *, reader, evaluator: Evaluator):
+    def __init__(
+        self,
+        *,
+        reader,
+        evaluator: Evaluator,
+        base_class: "type[StateChart]" = StateChart,
+        options: "Mapping[str, bool] | None" = None,
+    ):
         self.reader = reader
         self._evaluator = evaluator
+        self._base_class = validate_base_class(base_class)
+        self._options = _validate_options(options)
         self._builder = DefinitionBuilder(evaluator=evaluator, hooks=self)
         self.scs: "dict[str, type[StateChart]]" = {}
         self.sessions: WeakKeyDictionary[Any, SessionData] = WeakKeyDictionary()
@@ -82,6 +112,9 @@ class Interpreter:
             "validate_disconnected_states": False,
             "validate_trap_states": False,
             "validate_final_reachability": False,
+            "allow_empty_regions": self._base_class.allow_empty_regions,
+            **definition.options,
+            **self._options,
             "start_configuration_values": list(definition.initial_states),
             "prepare_event": self._prepare_event,
         }
@@ -137,7 +170,9 @@ class Interpreter:
         register: bool = True,
     ) -> "type[StateChart]":
         try:
-            sc_class = build_class_from_blueprint(blueprint, extra_kwargs, register=register)
+            sc_class = build_class_from_blueprint(
+                blueprint, extra_kwargs, register=register, base_class=self._base_class
+            )
             if register:
                 self.scs[location] = sc_class
             return sc_class

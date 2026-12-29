@@ -55,29 +55,43 @@ _CALLBACK_SKIP_ATTRS: frozenset[str] = _INTERNAL_METADATA_ATTRS | {
     "send",
 }
 
-_PROTECTED_API_ATTRS: frozenset[str] = _CALLBACK_SKIP_ATTRS | {
-    "name",
-    "id",
-    "start_configuration_values",
-    "history_values",
-    "TransitionNotAllowed",
-    "events",
-    "allowed_events",
-    "enabled_events",
-    "configuration",
-    "configuration_values",
-    "current_state",
-    "current_state_value",
-    "is_terminated",
-    "raise_",
-    "cancel_event",
-    "activate_initial_state",
-    "add_listener",
-    "active_listeners",
-    "bind_events_to",
-    "listeners",
-    "listeners_inherit",
-}
+BEHAVIOR_OPTION_KEYS: frozenset[str] = frozenset(
+    {
+        "allow_empty_regions",
+        "allow_event_without_transition",
+        "atomic_configuration_update",
+        "catch_errors_as_events",
+        "complete_on_enclosing_target",
+    }
+)
+
+_PROTECTED_API_ATTRS: frozenset[str] = (
+    _CALLBACK_SKIP_ATTRS
+    | BEHAVIOR_OPTION_KEYS
+    | {
+        "name",
+        "id",
+        "start_configuration_values",
+        "history_values",
+        "TransitionNotAllowed",
+        "events",
+        "allowed_events",
+        "enabled_events",
+        "configuration",
+        "configuration_values",
+        "current_state",
+        "current_state_value",
+        "is_terminated",
+        "raise_",
+        "cancel_event",
+        "activate_initial_state",
+        "add_listener",
+        "active_listeners",
+        "bind_events_to",
+        "listeners",
+        "listeners_inherit",
+    }
+)
 
 _MISSING = object()
 
@@ -248,6 +262,7 @@ class StateMachineMetaclass(type):
             validate_trap_states=cls.validate_trap_states,
             validate_final_reachability=cls.validate_final_reachability,
             validate_callback_name_conflicts=cls.validate_callback_name_conflicts,
+            allow_empty_regions=bool(getattr(cls, "allow_empty_regions", False)),
         )
         clash_blueprints = [
             *_direct_plain_mixin_blueprints(cls, ancestors),

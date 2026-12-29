@@ -14,6 +14,7 @@
         { "type": "array", "items": { "$ref": "#/$defs/dataItem" } }
       ]
     },
+    "options": { "$ref": "#/$defs/options" },
     "states": {
       "type": "object",
       "minProperties": 1,
@@ -30,6 +31,17 @@
         { "type": "boolean" },
         { "type": "string", "enum": ["true", "false", "yes", "no", "on", "off"] }
       ]
+    },
+    "options": {
+      "type": "object",
+      "properties": {
+        "allow_empty_regions": { "$ref": "#/$defs/flag" },
+        "allow_event_without_transition": { "$ref": "#/$defs/flag" },
+        "atomic_configuration_update": { "$ref": "#/$defs/flag" },
+        "catch_errors_as_events": { "$ref": "#/$defs/flag" },
+        "complete_on_enclosing_target": { "$ref": "#/$defs/flag" }
+      },
+      "additionalProperties": false
     },
     "guard": {
       "oneOf": [

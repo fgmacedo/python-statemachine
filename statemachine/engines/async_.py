@@ -153,9 +153,12 @@ class AsyncEngine(BaseEngine):
     ) -> "OrderedSet[Transition]":
         enabled_transitions: "OrderedSet[Transition]" = OrderedSet()
 
-        atomic_states = (state for state in self.sm.configuration if state.is_atomic)
-
-        for state in atomic_states:
+        states = (
+            self._active_leaf_states()
+            if self._may_have_empty_regions
+            else (state for state in self.sm.configuration if state.is_atomic)
+        )
+        for state in states:
             transition = await self._first_transition_that_matches(state, trigger_data, predicate)
             if transition is not None:
                 enabled_transitions.add(transition)
@@ -267,6 +270,10 @@ class AsyncEngine(BaseEngine):
                 new_configuration=new_configuration,
             )
 
+        new_active_parents = (
+            {s._parent for s in new_configuration} if self._may_have_empty_regions else None
+        )
+        pending_parallels: dict[State, tuple[tuple, dict]] = {}
         initial_transitions = {i.state: i.transition for i in states_for_default_entry}
         for info in ordered_states:
             target = info.state
@@ -309,10 +316,20 @@ class AsyncEngine(BaseEngine):
             if target.invoke.key in self.sm._callbacks:
                 self._invoke_manager.mark_for_invoke(target, trigger_data.kwargs)
 
-            # Handle final states
             if target.final:
-                self._handle_final_state(target, on_entry_result)
+                self._handle_final_state(target, on_entry_result, pending_parallels)
+            elif (
+                new_active_parents is not None
+                and self._allow_empty_regions
+                and target.is_compound
+                and target not in new_active_parents
+            ):
+                self._emit_done_state(target, pending_parallels)
 
+        if new_active_parents is not None or pending_parallels:
+            self._finalize_entry_completions(
+                states_to_exit, new_configuration, new_active_parents, pending_parallels
+            )
         return result
 
     async def microstep(self, transitions: "list[Transition]", trigger_data: TriggerData):

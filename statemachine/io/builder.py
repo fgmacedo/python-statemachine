@@ -96,6 +96,7 @@ class DefinitionBuilder:
             validate_disconnected_states=extra_kwargs.get("validate_disconnected_states", False),
             validate_trap_states=extra_kwargs.get("validate_trap_states", False),
             validate_final_reachability=extra_kwargs.get("validate_final_reachability", False),
+            allow_empty_regions=extra_kwargs.get("allow_empty_regions", False),
         )
         return blueprint, extra_kwargs
 

@@ -431,7 +431,14 @@ def blueprint_from_definition(
         validate_trap_states=definition.get("validate_trap_states", True),
         validate_final_reachability=definition.get("validate_final_reachability", True),
         validate_callback_name_conflicts=definition.get("validate_callback_name_conflicts", True),
+        allow_empty_regions=definition.get("allow_empty_regions", False),
     )
+
+
+def validate_base_class(base_class: Any) -> "type[StateChart]":
+    if not (isinstance(base_class, type) and issubclass(base_class, StateChart)):
+        raise TypeError(f"base_class must be a StateChart subclass, got {base_class!r}.")
+    return base_class
 
 
 def build_class_from_blueprint(
@@ -439,26 +446,33 @@ def build_class_from_blueprint(
     extra_attrs: "Mapping[str, Any] | None" = None,
     *,
     register: bool = True,
+    base_class: "type[StateChart]" = StateChart,
 ) -> "type[StateChart]":
     """Compile a :class:`StateChartBlueprint` into a concrete :class:`StateChart` subclass."""
+    validated_base = validate_base_class(base_class)
     attrs: dict[str, Any] = {
         **(extra_attrs or {}),
         "validate_disconnected_states": blueprint.validate_disconnected_states,
         "validate_trap_states": blueprint.validate_trap_states,
         "validate_final_reachability": blueprint.validate_final_reachability,
         "validate_callback_name_conflicts": blueprint.validate_callback_name_conflicts,
+        "allow_empty_regions": blueprint.allow_empty_regions,
         "_pre_blueprint": blueprint,
     }
     if blueprint.start_configuration_values:
         attrs["start_configuration_values"] = list(blueprint.start_configuration_values)
     return cast(
         "type[StateChart]",
-        StateMachineMetaclass(blueprint.name, (StateChart,), attrs, register=register),
+        StateMachineMetaclass(blueprint.name, (validated_base,), attrs, register=register),
     )
 
 
 def create_machine_class_from_definition(
-    name: str, states: Mapping[str, "BaseStateKwargs | StateDefinition"], **definition
+    name: str,
+    states: Mapping[str, "BaseStateKwargs | StateDefinition"],
+    *,
+    base_class: "type[StateChart]" = StateChart,
+    **definition,
 ) -> "type[StateChart]":
     """Create a StateChart class dynamically from a dictionary definition.
 
@@ -469,6 +483,8 @@ def create_machine_class_from_definition(
             ``enter``/``exit`` callbacks, ``donedata``, nested ``states``,
             ``history``, and transitions via ``on`` (event-triggered) or
             ``transitions`` (eventless).
+        base_class: Base class for the generated machine (default :class:`StateChart`;
+            e.g. :class:`~statemachine.UMLStateMachine` or :class:`~statemachine.StateMachine`).
         **definition: Additional keyword arguments passed to the metaclass
             (e.g., ``validate_final_reachability=False``).
 
@@ -489,5 +505,10 @@ def create_machine_class_from_definition(
     ... )
 
     """
-    blueprint = blueprint_from_definition(name, states, **definition)
-    return build_class_from_blueprint(blueprint, definition)
+    validated_base = validate_base_class(base_class)
+    blueprint = blueprint_from_definition(
+        name,
+        states,
+        **{"allow_empty_regions": validated_base.allow_empty_regions, **definition},
+    )
+    return build_class_from_blueprint(blueprint, definition, base_class=validated_base)

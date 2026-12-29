@@ -109,6 +109,21 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     produce an ``error.execution`` internal event instead of propagating, as mandated by the
     SCXML specification. If ``False``, exceptions propagate normally."""
 
+    allow_empty_regions: bool = False
+    """If ``False`` (default, SCXML), a compound state without an explicit initial child or
+    initial transition defaults to its first child in document order.
+
+    If ``True`` (UML/PSSM), entering a compound state without an explicit initial leaves its
+    region active and empty, immediately emitting ``done.state.<id>``."""
+
+    complete_on_enclosing_target: bool = False
+    """If ``False`` (default, SCXML), an external transition from a descendant to its
+    enclosing compound or parallel state exits and re-enters the target.
+
+    If ``True`` (UML/PSSM), such a transition exits only the descendants in the source's
+    region, keeps the enclosing state active without re-entering it, and completes that
+    region (emitting ``done.state.<region>``)."""
+
     start_configuration_values: list[Any] = []
     """Default state values to be entered when the state machine starts.
 
@@ -624,3 +639,18 @@ class StateMachine(StateChart):
     allow_event_without_transition: bool = False
     atomic_configuration_update: bool = True
     catch_errors_as_events: bool = False
+
+
+class UMLStateMachine(StateChart):
+    """A :class:`StateChart` preset configured with UML 2.5 / OMG PSSM 1.0 execution semantics.
+
+    Enables empty composite regions when no initial state is declared
+    (``allow_empty_regions = True``), region completion when a descendant targets its
+    enclosing composite state (``complete_on_enclosing_target = True``), and propagates
+    runtime callback exceptions instead of raising SCXML ``error.execution`` events
+    (``catch_errors_as_events = False``).
+    """
+
+    catch_errors_as_events: bool = False
+    allow_empty_regions: bool = True
+    complete_on_enclosing_target: bool = True

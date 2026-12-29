@@ -161,6 +161,11 @@ class BaseEngine:
         self._prepare_key = CallbackGroup.PREPARE.build_key(sm._specs)
         self._debug = logger.debug if logger.isEnabledFor(logging.DEBUG) else lambda *a, **k: None
         self._root_parallel_final_pending: "State | None" = None
+        self._allow_empty_regions: bool = sm.allow_empty_regions
+        self._complete_on_enclosing_target: bool = sm.complete_on_enclosing_target
+        self._may_have_empty_regions: bool = (
+            self._allow_empty_regions or self._complete_on_enclosing_target
+        )
 
     def clear_cache(self):
         """Clears the cache. Should be called at the start of each processing loop."""
@@ -291,6 +296,14 @@ class BaseEngine:
             transition._specs.clear()
         return transitions
 
+    def _transition_conflict_set(self, transition: Transition) -> OrderedSet[StateTransition]:
+        exit_set = self._compute_exit_set([transition])
+        if not exit_set:
+            domain = self.get_transition_domain(transition)
+            if domain is not None and domain.is_compound:
+                exit_set.add(StateTransition(transition=transition, state=domain))
+        return exit_set
+
     def _filter_conflicting_transitions(
         self, transitions: OrderedSet[Transition]
     ) -> OrderedSet[Transition]:
@@ -308,14 +321,17 @@ class BaseEngine:
 
         # Ordena as transições na ordem dos estados que as selecionaram
         for t1 in transitions:
+            if not filtered_transitions:
+                filtered_transitions.add(t1)
+                continue
+
             t1_preempted = False
             transitions_to_remove = OrderedSet[Transition]()
+            t1_exit_set = self._transition_conflict_set(t1)
 
             # Verifica conflitos com as transições já filtradas
             for t2 in filtered_transitions:
-                # Calcula os conjuntos de saída (exit sets)
-                t1_exit_set = self._compute_exit_set([t1])
-                t2_exit_set = self._compute_exit_set([t2])
+                t2_exit_set = self._transition_conflict_set(t2)
 
                 # Verifica interseção dos conjuntos de saída
                 if t1_exit_set & t2_exit_set:  # Há interseção
@@ -351,6 +367,22 @@ class BaseEngine:
 
         return states_to_exit
 
+    def _enclosing_target_domain(self, transition: Transition) -> "State | None":
+        """UML/PSSM domain when a descendant targets its enclosing composite state."""
+        if len(transition.targets) != 1:
+            return None
+        target = transition.targets[0]
+        prev: State = transition.source
+        curr = prev._parent
+        while curr is not None:
+            if curr == target:
+                if target.is_compound:
+                    return target
+                return prev if prev.is_compound else None
+            prev = curr
+            curr = curr._parent
+        return None
+
     def get_transition_domain(self, transition: Transition) -> "State | None":
         """
         Return the compound state such that
@@ -360,6 +392,10 @@ class BaseEngine:
         """
         if not transition.targets:
             return None
+        if self._complete_on_enclosing_target:
+            enclosing = self._enclosing_target_domain(transition)
+            if enclosing is not None:
+                return enclosing
         states = self.get_effective_target_states(transition)
         source = transition.source
         if not states:  # pragma: no cover - defensive when history recorded empty set
@@ -501,7 +537,10 @@ class BaseEngine:
                 history,
                 [s.id for s in history_value],
             )
-            self.sm.history_values[history.value] = history_value
+            if history_value:
+                self.sm.history_values[history.value] = history_value
+            else:
+                self.sm.history_values.pop(history.value, None)
 
     def _remove_state_from_configuration(self, state: State):
         """Remove a state from the configuration if not using atomic updates."""
@@ -595,16 +634,48 @@ class BaseEngine:
         except Exception:
             pass
 
-    def _handle_final_state(self, target: State, on_entry_result: list):
+    def _active_leaf_states(self):
+        """Active configuration states that have no active child."""
+        config = self.sm.configuration
+        parents = {state._parent for state in config}
+        return (state for state in config if state.is_atomic or state not in parents)
+
+    def _emit_done_state(
+        self,
+        parent: State,
+        pending_parallels: "dict[State, tuple[tuple, dict]]",
+        donedata_args: tuple = (),
+        donedata_kwargs: "dict | None" = None,
+    ) -> None:
+        kwargs = donedata_kwargs or {}
+        BoundEvent(
+            f"done.state.{parent.id}",
+            _sm=self.sm,
+            internal=True,
+        ).put(*donedata_args, **kwargs)
+
+        grandparent = parent._parent
+        if grandparent and grandparent.parallel:
+            prev = pending_parallels.get(grandparent)
+            if prev is None:
+                pending_parallels[grandparent] = (donedata_args, dict(kwargs))
+            else:
+                prev_args, prev_kwargs = prev
+                prev_kwargs.update(kwargs)
+                pending_parallels[grandparent] = (donedata_args or prev_args, prev_kwargs)
+
+    def _handle_final_state(
+        self,
+        target: State,
+        on_entry_result: list,
+        pending_parallels: "dict[State, tuple[tuple, dict]]",
+    ):
         """Handle final state entry: queue done events. No direct callback dispatch."""
         self._debug("%s Reached final state: %s", self._log_id, target)
         if target._parent is None or target._parent._is_root:
             self._invoke_manager.cancel_all()
             self.running = False
         else:
-            parent = target._parent
-            grandparent = parent._parent
-
             donedata_args: tuple = ()
             donedata_kwargs: dict = {}
             for item in on_entry_result:
@@ -615,19 +686,56 @@ class BaseEngine:
                 else:
                     donedata_args = (item,)
 
-            BoundEvent(
-                f"done.state.{parent.id}",
-                _sm=self.sm,
-                internal=True,
-            ).put(*donedata_args, **donedata_kwargs)
+            self._emit_done_state(
+                target._parent,
+                pending_parallels,
+                donedata_args=donedata_args,
+                donedata_kwargs=donedata_kwargs,
+            )
 
-            if grandparent and grandparent.parallel:
-                if all(self.is_in_final_state(child) for child in grandparent.states):
-                    BoundEvent(f"done.state.{grandparent.id}", _sm=self.sm, internal=True).put(
-                        *donedata_args, **donedata_kwargs
-                    )
-                    if grandparent._parent is None or grandparent._parent._is_root:
-                        self._root_parallel_final_pending = grandparent
+    def _complete_emptied_regions(
+        self,
+        states_to_exit: OrderedSet[State],
+        new_configuration: OrderedSet[State],
+        new_active_parents: "set[State | None]",
+        pending_parallels: "dict[State, tuple[tuple, dict]]",
+    ) -> None:
+        for exited in states_to_exit:
+            parent = exited._parent
+            if (
+                parent is not None
+                and parent.is_compound
+                and parent not in states_to_exit
+                and parent in new_configuration
+                and parent not in new_active_parents
+            ):
+                self._emit_done_state(parent, pending_parallels)
+
+    def _complete_parallels(
+        self,
+        pending_parallels: "dict[State, tuple[tuple, dict]]",
+    ) -> None:
+        for grandparent, (donedata_args, donedata_kwargs) in pending_parallels.items():
+            if all(self.is_in_final_state(child) for child in grandparent.states):
+                BoundEvent(f"done.state.{grandparent.id}", _sm=self.sm, internal=True).put(
+                    *donedata_args, **donedata_kwargs
+                )
+                if grandparent._parent is None or grandparent._parent._is_root:
+                    self._root_parallel_final_pending = grandparent
+
+    def _finalize_entry_completions(
+        self,
+        states_to_exit: OrderedSet[State],
+        new_configuration: OrderedSet[State],
+        new_active_parents: "set[State | None] | None",
+        pending_parallels: "dict[State, tuple[tuple, dict]]",
+    ) -> None:
+        if new_active_parents is not None and states_to_exit:
+            self._complete_emptied_regions(
+                states_to_exit, new_configuration, new_active_parents, pending_parallels
+            )
+        if pending_parallels:
+            self._complete_parallels(pending_parallels)
 
     def _enter_states(
         self,
@@ -675,6 +783,10 @@ class BaseEngine:
                 new_configuration=new_configuration,
             )
 
+        new_active_parents = (
+            {s._parent for s in new_configuration} if self._may_have_empty_regions else None
+        )
+        pending_parallels: dict[State, tuple[tuple, dict]] = {}
         initial_transitions = {i.state: i.transition for i in states_for_default_entry}
         for info in ordered_states:
             target = info.state
@@ -717,10 +829,20 @@ class BaseEngine:
             if target.invoke.key in self.sm._callbacks:
                 self._invoke_manager.mark_for_invoke(target, trigger_data.kwargs)
 
-            # Handle final states
             if target.final:
-                self._handle_final_state(target, on_entry_result)
+                self._handle_final_state(target, on_entry_result, pending_parallels)
+            elif (
+                new_active_parents is not None
+                and self._allow_empty_regions
+                and target.is_compound
+                and target not in new_active_parents
+            ):
+                self._emit_done_state(target, pending_parallels)
 
+        if new_active_parents is not None or pending_parallels:
+            self._finalize_entry_completions(
+                states_to_exit, new_configuration, new_active_parents, pending_parallels
+            )
         return result
 
     def compute_entry_set(
@@ -739,7 +861,18 @@ class BaseEngine:
         for transition in transitions:
             # Determine the ancestor state (transition domain)
             ancestor = self.get_transition_domain(transition)
-            if ancestor is not None and not ancestor._is_root and ancestor in transition.targets:
+            if (
+                ancestor is not None
+                and not ancestor._is_root
+                and (
+                    ancestor in transition.targets
+                    or (
+                        self._complete_on_enclosing_target
+                        and len(transition.targets) == 1
+                        and ancestor._parent == transition.targets[0]
+                    )
+                )
+            ):
                 continue
 
             # Process each target state of the transition
@@ -917,7 +1050,9 @@ class BaseEngine:
     ):
         """Add the states a compound state's initial transition targets."""
         state = info.state
-        transition = next(t for t in state.transitions if t.initial)
+        transition = next((t for t in state.transitions if t.initial), None)
+        if transition is None:
+            return
         states_for_default_entry.add(StateTransition(transition=transition, state=state))
         # Process all targets (supports multi-target initial transitions for parallel regions)
         for initial_target in transition.targets:
@@ -1006,4 +1141,13 @@ class BaseEngine:
         """
         if state.parallel:
             return all(self.is_in_final_state(s) for s in state.states)
-        return any(s.final and s in self.sm.configuration for s in state.states)
+        config = self.sm.configuration
+        if not self._may_have_empty_regions:
+            return any(s.final and s in config for s in state.states)
+        has_active_child = False
+        for s in state.states:
+            if s in config:
+                if s.final:
+                    return True
+                has_active_child = True
+        return not has_active_child and state.is_compound and state in config

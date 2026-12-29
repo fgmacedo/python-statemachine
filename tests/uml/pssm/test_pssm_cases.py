@@ -18,6 +18,8 @@ import pytest
 import yaml
 from statemachine.io import load
 
+from statemachine import UMLStateMachine
+
 from .conftest import CASES_DIR
 from .conftest import LOWERED
 from .conftest import XFAIL_ASYNC
@@ -147,8 +149,13 @@ def build_machine(case: dict, recorder: TraceRecorder):
     library drops an error raised while processing a doActivity's completion when that same
     step leaves the doActivity's state, and it records ``error.execution`` sends.
     """
-    cls = load(json.dumps(case), format="json", trusted=False, validate=True)
-    cls.catch_errors_as_events = False
+    cls = load(
+        json.dumps(case),
+        format="json",
+        trusted=False,
+        validate=True,
+        base_class=UMLStateMachine,
+    )
     original_send = cls.send
 
     def send(self, event, *args, **kwargs):

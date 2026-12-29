@@ -2267,3 +2267,93 @@ class TestCreateMachineClassFromDefinitionRegisterAttr:
             assert qualname(cls) in registry._REGISTRY
         finally:
             registry._REGISTRY.pop(qualname(cls), None)
+
+
+class TestOptionsTrustBoundary:
+    """Behavior options enforced by the host cannot be bypassed by untrusted documents."""
+
+    def test_event_shadowing_behavior_flag_cannot_override_host_options(self):
+        doc = {
+            "states": {
+                "work": {
+                    "initial": True,
+                    "states": {
+                        "active": {
+                            "initial": True,
+                            "transitions": [
+                                {"event": "complete_on_enclosing_target", "target": "work"}
+                            ],
+                        }
+                    },
+                    "transitions": [{"event": "done.state.work", "target": "done"}],
+                },
+                "done": {"final": True},
+            }
+        }
+        cls = load(
+            json.dumps(doc),
+            format="json",
+            trusted=False,
+            validate=True,
+            options={"complete_on_enclosing_target": False},
+        )
+        assert cls.complete_on_enclosing_target is False
+        sm = cls()
+        sm.send("complete_on_enclosing_target")
+        assert _config(sm) == {"work", "active"}
+
+    def test_state_shadowing_behavior_flag_cannot_override_host_options(self):
+        from statemachine.exceptions import TransitionNotAllowed
+
+        doc = {
+            "states": {
+                "outer": {
+                    "initial": True,
+                    "states": {"allow_event_without_transition": {"initial": True}},
+                }
+            }
+        }
+        cls = load(
+            json.dumps(doc),
+            format="json",
+            trusted=False,
+            validate=True,
+            options={"allow_event_without_transition": False},
+        )
+        sm = cls()
+        assert sm.allow_event_without_transition is False
+        with pytest.raises(TransitionNotAllowed):
+            sm.send("completely_unknown_event")
+
+    @pytest.mark.parametrize(
+        "bad_value",
+        [[1, 2], {}, 123, None, "1", "0", "", "TRUE", " yes "],
+    )
+    def test_non_boolean_document_option_rejected_even_without_schema_validation(self, bad_value):
+        doc = {
+            "options": {"allow_empty_regions": bad_value},
+            "states": {"a": {"initial": True}},
+        }
+        with pytest.raises(InvalidDefinition, match="Expected a boolean option flag"):
+            load(json.dumps(doc), format="json", validate=False)
+
+    def test_null_options_and_mixed_yaml_keys_fail_closed(self):
+        with pytest.raises(InvalidDefinition, match="Options must be a mapping"):
+            load(
+                json.dumps({"options": None, "states": {"a": {"initial": True}}}),
+                format="json",
+                validate=False,
+            )
+
+        mixed_yaml = "options:\n  1: true\n  bogus: true\nstates:\n  a: {initial: true}\n"
+        with pytest.raises(InvalidDefinition, match="Unknown options key"):
+            load(mixed_yaml, format="yaml", validate=False)
+
+        mixed_state_yaml = "states:\n  a:\n    initial: true\n    1: bad\n    bogus: bad\n"
+        with pytest.raises(InvalidDefinition, match="Unknown state 'a' key"):
+            load(mixed_state_yaml, format="yaml", validate=False)
+
+    def test_python_loader_options_require_strict_bool(self):
+        doc = json.dumps({"states": {"a": {"initial": True}}})
+        with pytest.raises(InvalidDefinition, match="must be a boolean"):
+            load(doc, format="json", options={"allow_empty_regions": "yes"})  # type: ignore[dict-item]

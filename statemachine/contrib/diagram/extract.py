@@ -221,13 +221,15 @@ def _resolve_initial_states(
     states: list[DiagramState],
     initial_transitions: "dict[str, DiagramTransition] | None" = None,
     owner_id: "str | None" = None,
+    allow_empty_regions: bool = False,
 ) -> None:
     """Ensure initial markers match explicit initial transitions or document order.
 
     Skips parallel areas and history states. When ``owner_id`` has an explicit
     initial transition, only a direct non-history child target is marked
     ``is_initial=True`` (deep, history, or multi-target initials are rendered
-    directly from the initial transition). Otherwise falls back to document order.
+    directly from the initial transition). Otherwise falls back to document order
+    unless ``allow_empty_regions`` is enabled on a nested compound state.
     """
     for s in states:
         if s.is_parallel_area:
@@ -245,14 +247,19 @@ def _resolve_initial_states(
         target_id = explicit.targets[0] if len(explicit.targets) == 1 else None
         for s in candidates:
             s.is_initial = s.id == target_id
-    else:
+    elif owner_id is None or not allow_empty_regions:
         has_explicit_initial = any(s.is_initial for s in candidates)
         if not has_explicit_initial and candidates:
             candidates[0].is_initial = True
 
     for state in states:
         if state.children:
-            _resolve_initial_states(state.children, initial_transitions, owner_id=state.id)
+            _resolve_initial_states(
+                state.children,
+                initial_transitions,
+                owner_id=state.id,
+                allow_empty_regions=allow_empty_regions,
+            )
 
 
 def extract(machine_or_class: "MachineRef") -> DiagramGraph:
@@ -299,7 +306,8 @@ def extract(machine_or_class: "MachineRef") -> DiagramGraph:
     compound_ids = _collect_compound_ids(states)
     bidir_ids = _collect_bidirectional_compound_ids(transitions, compound_ids)
     initial_transitions = {t.source: t for t in transitions if t.is_initial}
-    _resolve_initial_states(states, initial_transitions)
+    allow_empty_regions = bool(getattr(machine, "allow_empty_regions", False))
+    _resolve_initial_states(states, initial_transitions, allow_empty_regions=allow_empty_regions)
 
     return DiagramGraph(
         name=str(machine.name),
