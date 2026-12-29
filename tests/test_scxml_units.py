@@ -1097,9 +1097,7 @@ class TestInvokeSessionSendToParentAsync:
             """Stub for parent.send that returns a coroutine (awaitable result)."""
             return None
 
-        parent = Mock()
-        parent.send = async_send
-        session = _InvokeSession(parent, invokeid="inv1")
+        session = _InvokeSession(async_send, invokeid="inv1")
         # Should not raise — the coroutine is scheduled via ensure_future
         session.send_to_parent("child.done", key="value")
 

@@ -12,6 +12,8 @@ from ..exceptions import TransitionNotAllowed
 from ..i18n import _
 from ..orderedset import OrderedSet
 from ..state import State
+from ..utils import reject_future
+from ..utils import resolve_future
 from .base import _ERROR_EXECUTION
 from .base import BaseEngine
 from .base import _processing_step
@@ -32,16 +34,13 @@ class _MacrostepCaller:
         self.result: object = None
 
     def answer(self):
-        AsyncEngine._resolve_future(self.future, self.result)
+        resolve_future(self.future, self.result)
         self.future = None
         self.result = None
 
     def reject(self, exc: Exception) -> bool:
         """Reject the caller with ``exc``; returns whether a caller was still waiting."""
-        if self.future is None or self.future.done():
-            return False
-        self.future.set_exception(exc)
-        return True
+        return reject_future(self.future, exc)
 
     def interrupt(self):
         self.reject(
@@ -82,12 +81,6 @@ class AsyncEngine(BaseEngine):
             except RuntimeError:
                 pass  # No running loop — sync caller
         super().put(trigger_data, internal=internal)
-
-    @staticmethod
-    def _resolve_future(future: "asyncio.Future[object] | None", result):
-        """Resolve a future with the given result, if present and not yet done."""
-        if future is not None and not future.done():
-            future.set_result(result)
 
     def _reject_pending_futures(self, exc: Exception):
         """Reject all unresolved futures in the external queue."""
@@ -414,6 +407,9 @@ class AsyncEngine(BaseEngine):
         """
         released = caller_future.get_loop().create_future()
         self._lock_waiters.add(released)
+        if not self._processing.locked():
+            # Another thread released it before it could see this waiter.
+            resolve_future(released, None)
         try:
             await asyncio.wait((caller_future, released), return_when=asyncio.FIRST_COMPLETED)
         except BaseException:
@@ -423,8 +419,8 @@ class AsyncEngine(BaseEngine):
             self._lock_waiters.discard(released)
 
     def _wake_lock_waiters(self):
-        for released in self._lock_waiters:
-            self._resolve_future(released, None)
+        for released in list(self._lock_waiters):
+            resolve_future(released, None)
 
     async def _run_processing_loop(self, caller_future: "asyncio.Future[object] | None"):
         self._debug("%s Processing loop started: %s", self._log_id, self.sm.current_state_value)
@@ -457,7 +453,9 @@ class AsyncEngine(BaseEngine):
             answered = caller_future is None or caller_future.done()
             self._reject_pending_futures(exc)
             self.clear()
-            if not macrostep.reject(exc) and answered:
+            if not macrostep.reject(exc) and (
+                answered or (caller_future is not None and not caller_future.done())
+            ):
                 raise
         except BaseException:
             self.internal_queue.clear()
@@ -469,8 +467,11 @@ class AsyncEngine(BaseEngine):
         self._debug("%s Processing loop ended", self._log_id)
         result = first_result if first_result is not self._sentinel else None
         if caller_future is not None:
-            # Resolve the future if it wasn't processed (e.g. machine terminated).
-            self._resolve_future(caller_future, result)
+            if not caller_future.done():
+                # Let a cross-thread ``_settle`` already queued on this loop run before
+                # falling back to ``result`` (e.g. when the machine terminated).
+                await asyncio.sleep(0)
+            resolve_future(caller_future, result)
             return await caller_future
         return result
 
