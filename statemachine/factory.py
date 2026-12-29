@@ -55,6 +55,19 @@ _CALLBACK_SKIP_ATTRS: frozenset[str] = _INTERNAL_METADATA_ATTRS | {
     "send",
 }
 
+VALID_SYNC_DELAY_MODES: frozenset[str] = frozenset({"block", "thread", "defer"})
+
+
+def validate_sync_delay_mode(mode: Any) -> str:
+    """Validate ``sync_delay_mode`` and return it, or raise :class:`InvalidDefinition`."""
+    if not isinstance(mode, str) or mode not in VALID_SYNC_DELAY_MODES:
+        allowed = ", ".join(repr(m) for m in sorted(VALID_SYNC_DELAY_MODES))
+        raise InvalidDefinition(
+            _("Invalid sync_delay_mode {!r}; expected one of: {}.").format(mode, allowed)
+        )
+    return mode
+
+
 BEHAVIOR_OPTION_KEYS: frozenset[str] = frozenset(
     {
         "allow_empty_regions",
@@ -84,6 +97,8 @@ _PROTECTED_API_ATTRS: frozenset[str] = (
         "is_terminated",
         "raise_",
         "cancel_event",
+        "process_due_events",
+        "sync_delay_mode",
         "activate_initial_state",
         "add_listener",
         "active_listeners",
@@ -214,6 +229,7 @@ class StateMachineMetaclass(type):
             "prepare_event", CallbackGroup.PREPARE, CallbackPriority.GENERIC
         )
         cls._warn_deprecated_attributes(bases, cleaned_attrs)
+        validate_sync_delay_mode(getattr(cls, "sync_delay_mode", "block"))
         cls._collect_class_listeners(cleaned_attrs, bases)
 
         blueprint, own_root, history_default_attrs, clash_blueprints = cls._resolve_blueprint(

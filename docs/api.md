@@ -101,6 +101,13 @@
     :members:
 ```
 
+## EventFuture
+
+```{eval-rst}
+.. autoclass:: statemachine.future.EventFuture
+    :members:
+```
+
 ## Callback conventions
 
 These are convention-based callbacks that you can define on your state machine

@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field
+from heapq import heapify
 from heapq import heappop
 from queue import PriorityQueue
 from queue import Queue
@@ -68,6 +69,7 @@ _EntryPlan = tuple[
 class EventQueue:
     def __init__(self):
         self.queue: Queue = PriorityQueue()
+        self._cancelled_count: int = 0
 
     def __repr__(self):
         return f"EventQueue({self.queue.queue!r}, size={self.queue.qsize()})"
@@ -83,6 +85,15 @@ class EventQueue:
         heap = self.queue.queue
         while heap and heap[0].cancelled:
             heappop(heap)
+            self._cancelled_count -= 1
+
+    def _compact_locked(self) -> None:
+        """Remove cancelled tombstones once half the heap is dead. Caller holds ``queue.mutex``."""
+        heap: list[TriggerData] = self.queue.queue
+        if self._cancelled_count * 2 >= len(heap) and self._cancelled_count > 0:
+            heap[:] = [trigger for trigger in heap if not trigger.cancelled]
+            heapify(heap)
+            self._cancelled_count = 0
 
     def put(self, trigger_data: TriggerData):
         """Put the trigger on the queue without blocking the caller."""
@@ -98,47 +109,114 @@ class EventQueue:
         Returns ``None`` when the queue is empty or its head is not yet due. The head stays in
         the queue until it is popped, so a :meth:`cancel` from another thread always finds it.
         """
+        return self.pop_due_or_next(now)[0]
+
+    def pop_due_or_next(self, now: float) -> "tuple[TriggerData | None, float | None]":
+        """Atomically pop the head if due by ``now``, else return its ``execution_time``.
+
+        Returns ``(trigger, None)`` when due, ``(None, next_due)`` when the head is in the
+        future, or ``(None, None)`` when empty.
+        """
         with self.queue.mutex:
             self._drop_cancelled_head()
             heap: list[TriggerData] = self.queue.queue
-            if not heap or heap[0].execution_time > now:
+            if not heap:
+                return None, None
+            if heap[0].execution_time > now:
+                return None, heap[0].execution_time
+            return heappop(heap), None
+
+    def next_execution_time(self) -> "float | None":
+        """Return the ``execution_time`` of the earliest non-cancelled trigger, or ``None``."""
+        with self.queue.mutex:
+            self._drop_cancelled_head()
+            heap: list[TriggerData] = self.queue.queue
+            if not heap:
                 return None
-            return heappop(heap)
+            return heap[0].execution_time
+
+    def wait_until(
+        self, expected_due: float, timeout: float, should_stop: "Callable[[], bool]"
+    ) -> None:
+        """Sleep up to ``timeout`` seconds until the head changes, is cancelled, or stops."""
+        with self.queue.not_empty:
+            if should_stop():
+                return
+            self._drop_cancelled_head()
+            heap: list[TriggerData] = self.queue.queue
+            if not heap or heap[0].execution_time != expected_due:
+                return
+            self.queue.not_empty.wait(timeout=timeout)
+
+    def notify(self) -> None:
+        """Wake any thread waiting in :meth:`wait_until`."""
+        with self.queue.mutex:
+            self.queue.not_empty.notify_all()
 
     def clear(self):
         with self.queue.mutex:
             self.queue.queue.clear()
+            self._cancelled_count = 0
+            self.queue.not_empty.notify_all()
 
     def drain(self) -> list[TriggerData]:
         """Remove every trigger from the queue and return those not cancelled."""
         with self.queue.mutex:
             triggers = [trigger for trigger in self.queue.queue if not trigger.cancelled]
             self.queue.queue.clear()
+            self._cancelled_count = 0
+            self.queue.not_empty.notify_all()
         return triggers
 
     def reject_futures(self, exc: Exception):
         """Reject all unresolved futures in the queue.
 
-        Called when the processing loop exits abnormally so that coroutines
+        Called when the processing loop exits abnormally so that callers
         awaiting their futures don't hang forever.
         """
         with self.queue.mutex:
-            for trigger_data in self.queue.queue:
-                reject_future(trigger_data.future, exc)
+            futures = [trigger_data.future for trigger_data in self.queue.queue]
+        for future in futures:
+            reject_future(future, exc)
 
-    def cancel(self, send_id: str):
-        """Cancel every trigger with this ``send_id``."""
-        self.cancel_where(lambda trigger_data: trigger_data.send_id == send_id)
-
-    def cancel_where(self, matches: "Callable[[TriggerData], bool]"):
-        """Cancel every trigger that ``matches``, and answer a caller awaiting one with
-        ``None``. Each stays where it is, so the heap keeps its order, until :meth:`is_empty`
-        drops it from the head."""
+    def cancel_trigger(self, trigger_data: TriggerData) -> bool:
+        """Cancel a specific queued trigger, release its payload, and compact dead entries."""
         with self.queue.mutex:
+            if trigger_data.cancelled:
+                return False
+            trigger_data.cancelled = True
+            trigger_data.args = ()
+            trigger_data.kwargs = {}
+            self._cancelled_count += 1
+            self._compact_locked()
+            self.queue.not_empty.notify_all()
+            return True
+
+    def cancel(self, send_id: str) -> bool:
+        """Cancel every trigger with this ``send_id``; return whether any was cancelled."""
+        return self.cancel_where(lambda trigger_data: trigger_data.send_id == send_id)
+
+    def cancel_where(self, matches: "Callable[[TriggerData], bool]") -> bool:
+        """Cancel every trigger that ``matches``, and answer a caller awaiting one with
+        ``None``. Compacts cancelled tombstones when dead entries reach half the heap."""
+        futures = []
+        with self.queue.mutex:
+            changed = False
             for trigger_data in self.queue.queue:
                 if not trigger_data.cancelled and matches(trigger_data):
                     trigger_data.cancelled = True
-                    resolve_future(trigger_data.future, None)
+                    trigger_data.args = ()
+                    trigger_data.kwargs = {}
+                    self._cancelled_count += 1
+                    changed = True
+                    if trigger_data.future is not None:
+                        futures.append(trigger_data.future)
+            if changed:
+                self._compact_locked()
+                self.queue.not_empty.notify_all()
+        for future in futures:
+            resolve_future(future, None)
+        return changed
 
 
 _ERROR_EXECUTION = "error.execution"
@@ -619,10 +697,14 @@ class BaseEngine:
         if not self.sm.atomic_configuration_update:
             self.sm._config.add(target)
 
+    def _mark_terminated(self) -> None:
+        self.running = False
+        self.external_queue.notify()
+
     def stop(self):
         """Stop this engine externally (e.g. when a parent cancels a child invocation)."""
         self._debug("%s Stopping engine", self._log_id)
-        self.running = False
+        self._mark_terminated()
         try:
             self._invoke_manager.cancel_all()
         except Exception:
@@ -674,7 +756,7 @@ class BaseEngine:
         self._debug("%s Reached final state: %s", self._log_id, target)
         if target._parent is None or target._parent._is_root:
             self._invoke_manager.cancel_all()
-            self.running = False
+            self._mark_terminated()
         else:
             donedata_args: tuple = ()
             donedata_kwargs: dict = {}
@@ -1132,7 +1214,7 @@ class BaseEngine:
         # still in the configuration before terminating.
         if state in self.sm.configuration and self.is_in_final_state(state):
             self._invoke_manager.cancel_all()
-            self.running = False
+            self._mark_terminated()
 
     def is_in_final_state(self, state: State) -> bool:
         """Whether every region of a parallel state, or a compound state, rests in a final child.

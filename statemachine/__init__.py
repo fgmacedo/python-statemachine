@@ -1,4 +1,5 @@
 from .event import Event
+from .future import EventFuture
 from .state import HistoryState
 from .state import HistoryType
 from .state import State
@@ -19,5 +20,6 @@ __all__ = [
     "HistoryState",
     "HistoryType",
     "Event",
+    "EventFuture",
     "TModel",
 ]

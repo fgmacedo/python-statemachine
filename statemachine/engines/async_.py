@@ -392,7 +392,16 @@ class AsyncEngine(BaseEngine):
         """
         return await self.processing_loop()
 
-    async def processing_loop(self, caller_future: "asyncio.Future[object] | None" = None):
+    async def process_due_events(self):
+        """Process every queued external event whose delay has already elapsed without waiting."""
+        return await self.processing_loop(wait_for_delays=False)
+
+    async def processing_loop(
+        self,
+        caller_future: "asyncio.Future[object] | None" = None,
+        *,
+        wait_for_delays: bool = True,
+    ):
         """Process event triggers, a macrostep at a time.
 
         Each macrostep takes eventless transitions and internal events until neither enables a
@@ -411,7 +420,7 @@ class AsyncEngine(BaseEngine):
                 return caller_future.result()
 
         try:
-            return await self._run_processing_loop(caller_future)
+            return await self._run_processing_loop(caller_future, wait_for_delays=wait_for_delays)
         finally:
             self._processing.release()
             self._wake_lock_waiters()
@@ -439,7 +448,12 @@ class AsyncEngine(BaseEngine):
         for released in list(self._lock_waiters):
             resolve_future(released, None)
 
-    async def _run_processing_loop(self, caller_future: "asyncio.Future[object] | None"):
+    async def _run_processing_loop(
+        self,
+        caller_future: "asyncio.Future[object] | None",
+        *,
+        wait_for_delays: bool = True,
+    ):
         self._debug("%s Processing loop started: %s", self._log_id, self.sm.current_state_value)
         first_result = self._sentinel
         macrostep = _MacrostepCaller()
@@ -458,7 +472,7 @@ class AsyncEngine(BaseEngine):
                         break
 
                     took_external_events, first_result = await self._take_due_external_event(
-                        first_result, macrostep
+                        first_result, macrostep, wait_for_delays=wait_for_delays
                     )
                     took_events = took_events or took_external_events
 
@@ -519,7 +533,13 @@ class AsyncEngine(BaseEngine):
                 took_events = True
                 await self.microstep(list(enabled_transitions), internal_event)
 
-    async def _take_due_external_event(self, first_result, macrostep: "_MacrostepCaller"):
+    async def _take_due_external_event(
+        self,
+        first_result,
+        macrostep: "_MacrostepCaller",
+        *,
+        wait_for_delays: bool = True,
+    ):
         """Take the external event at the head of the queue, if it is due.
 
         One at a time, so the macrostep that follows runs the internal events and eventless
@@ -536,6 +556,8 @@ class AsyncEngine(BaseEngine):
         self.clear_cache()
         external_event = self.external_queue.pop_due(monotonic())
         if external_event is None:
+            if not wait_for_delays:
+                return False, first_result
             await asyncio.sleep(self.sm._loop_sleep_in_ms)
             return True, first_result
 

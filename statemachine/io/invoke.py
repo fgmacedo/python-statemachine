@@ -22,6 +22,7 @@ from typing import Any
 from ..invoke import IInvoke
 from ..invoke import InvokeContext
 from ..invoke import _stop_child_machine
+from ..invoke import _wait_for_child_completion
 from .actions import ExecuteBlock
 from .actions import _ensure_writable_target
 from .evaluators import Evaluator
@@ -154,6 +155,7 @@ class Invoker:
             listeners=[ref_setter],
         )
         self._attach_child(child, ctx.cancelled)
+        _wait_for_child_completion(child, ctx.cancelled)
 
         return None
 

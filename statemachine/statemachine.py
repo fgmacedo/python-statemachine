@@ -124,6 +124,19 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     region, keeps the enclosing state active without re-entering it, and completes that
     region (emitting ``done.state.<region>``)."""
 
+    sync_delay_mode: str = "block"
+    """How :class:`~statemachine.engines.sync.SyncEngine` handles delayed events
+    (``delay > 0``):
+
+    - ``"block"`` (default): wait in the calling thread until the delay elapses and
+      return the transition's result.
+    - ``"thread"``: return an :class:`~statemachine.future.EventFuture` immediately and
+      schedule a daemon :class:`threading.Timer` to process the event when due.
+    - ``"defer"``: return an :class:`~statemachine.future.EventFuture` immediately without
+      spawning threads; due events run when :meth:`process_due_events` or a later
+      :meth:`send` is called.
+    """
+
     start_configuration_values: list[Any] = []
     """Default state values to be entered when the state machine starts.
 
@@ -253,11 +266,18 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         return run_async_from_sync(result)
 
     def _processing_loop(self, caller_future: "Any | None" = None) -> Any:
-        # Only the async engine gives an event a future, for its caller to await the result by.
-        if isinstance(self._engine, AsyncEngine):
-            result = self._engine.processing_loop(caller_future)
-        else:
-            result = self._engine.processing_loop()
+        result = self._engine.processing_loop(caller_future)
+        if not isawaitable(result):
+            return result
+        return run_async_from_sync(result)
+
+    def process_due_events(self) -> Any:
+        """Process every queued external event whose delay has already elapsed.
+
+        Does not block waiting for future delayed events. Useful with
+        ``sync_delay_mode = "defer"`` (and with simulated clocks in tests).
+        """
+        result = self._engine.process_due_events()
         if not isawaitable(result):
             return result
         return run_async_from_sync(result)
