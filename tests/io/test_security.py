@@ -1800,15 +1800,14 @@ class TestInvokerInstanceIsolation:
                     await sm_runner.send(p1, "leave")
                 if "left" not in _config(p2):
                     await sm_runner.send(p2, "leave")
-
-            await _wait_until(
-                sm_runner,
-                lambda: all(
-                    inv.terminated
-                    for sm in (p1, p2)
-                    for inv in sm._engine._invoke_manager._active.values()
-                ),
-            )
+                await _wait_until(
+                    sm_runner,
+                    lambda: all(
+                        inv.terminated
+                        for sm in (p1, p2)
+                        for inv in sm._engine._invoke_manager._active.values()
+                    ),
+                )
 
         await exercise()
         if sm_runner.is_async:
@@ -1841,6 +1840,13 @@ class TestInvokerInstanceIsolation:
         finally:
             if "done" not in _config(sm):
                 await sm_runner.send(sm, "finish")
+            await _wait_until(
+                sm_runner,
+                lambda: all(inv.terminated for inv in sm._engine._invoke_manager._active.values()),
+            )
+            if sm_runner.is_async:
+                await asyncio.get_running_loop().shutdown_default_executor()
+        gc.collect()
 
 
 class TestInvokerHardeningAndLifecycle:
