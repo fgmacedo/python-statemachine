@@ -211,10 +211,12 @@ class SyncEngine(BaseEngine):
         """Select the transitions that match the trigger data."""
         enabled_transitions = OrderedSet[Transition]()
 
-        # Get atomic states, TODO: sorted by document order
-        atomic_states = (state for state in self.sm.configuration if state.is_atomic)
-
-        for state in atomic_states:
+        states = (
+            self._active_leaf_states()
+            if self._may_have_empty_regions
+            else (state for state in self.sm.configuration if state.is_atomic)
+        )
+        for state in states:
             transition = self._first_transition_that_matches(state, trigger_data, predicate)
             if transition is not None:
                 enabled_transitions.add(transition)

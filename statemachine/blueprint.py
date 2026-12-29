@@ -316,6 +316,7 @@ class StateChartBlueprint:
     validate_trap_states: bool = True
     validate_final_reachability: bool = True
     validate_callback_name_conflicts: bool = True
+    allow_empty_regions: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -1098,6 +1099,7 @@ def merge_mro_blueprints(
     validate_trap_states: bool = True,
     validate_final_reachability: bool = True,
     validate_callback_name_conflicts: bool = True,
+    allow_empty_regions: bool = False,
 ) -> StateChartBlueprint:
     """Merge per-class own blueprints in MRO order (base-first) without duplicating diamonds.
 
@@ -1115,6 +1117,7 @@ def merge_mro_blueprints(
             validate_trap_states=validate_trap_states,
             validate_final_reachability=validate_final_reachability,
             validate_callback_name_conflicts=validate_callback_name_conflicts,
+            allow_empty_regions=allow_empty_regions,
         )
 
     merged_states: list[StateBlueprint] = []
@@ -1164,4 +1167,5 @@ def merge_mro_blueprints(
         validate_trap_states=validate_trap_states,
         validate_final_reachability=validate_final_reachability,
         validate_callback_name_conflicts=validate_callback_name_conflicts,
+        allow_empty_regions=allow_empty_regions,
     )

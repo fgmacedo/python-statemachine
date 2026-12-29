@@ -20,7 +20,6 @@ XFAIL_BOTH = {
     "Deferred_006-A": "requires:do_activity_accept, requires:defer: doActivity waits for an event",
     "Deferred_006-C": "requires:do_activity_accept, requires:defer: doActivity waits for an event",
     "Deferred_007": "requires:call_event, requires:defer: return value of a call",
-    "Entering_004": "conflict:K13: region without initial gets a default entry",
     "Entering_009": "requires:entry_point: entry point effect runs after the state entry",
     "Entry_002-C": "requires:entry_point: entry point effect runs after the state entry",
     "Event_019-D": "requires:call_event: return value of a call",
@@ -50,7 +49,6 @@ XFAIL_BOTH = {
         "requires:terminate, requires:do_activity_accept: terminate runs no exit behaviors"
     ),
     "Transition_011-B": "requires:entry_point: entry point effect runs after the state entry",
-    "Transition_011-C": "conflict:K13: container re-entered with default entry",
     "Transition_011-D": "requires:exit_point: exit point effect order",
     "Transition_011-E": (
         "requires:entry_point, requires:exit_point: entry and exit points on the same state"

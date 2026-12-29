@@ -19,6 +19,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from ..exceptions import InvalidDefinition
+from ..factory import BEHAVIOR_OPTION_KEYS as _OPTION_KEYS
 from .model import Action
 from .model import AssignAction
 from .model import CancelAction
@@ -45,7 +46,7 @@ _ACTION_KEYS = {"assign", "raise", "log", "if", "foreach", "send", "cancel", "sc
 # Allowed keys per container node. These are the single source of truth for the parser's
 # accepted vocabulary and are asserted equal to the JSON Schema in tests/io/test_validation.py,
 # so the schema and the parser can never silently drift apart.
-_DOCUMENT_KEYS = frozenset({"name", "description", "datamodel", "states"})
+_DOCUMENT_KEYS = frozenset({"name", "description", "datamodel", "options", "states"})
 _EXTENSION_PREFIX = "x-"
 """Document-root keys with this prefix are extensions for other tools; the parser ignores them."""
 _STATE_KEYS = frozenset(
@@ -83,6 +84,8 @@ _INVOKE_KEYS = frozenset(
 
 _TRUE_STRINGS = {"true", "yes", "on", "1"}
 _FALSE_STRINGS = {"false", "no", "off", "0", ""}
+_SCHEMA_TRUE_STRINGS = frozenset({"true", "yes", "on"})
+_SCHEMA_FALSE_STRINGS = frozenset({"false", "no", "off"})
 
 
 def _flag(value) -> bool:
@@ -97,6 +100,18 @@ def _flag(value) -> bool:
     return bool(value)
 
 
+def _strict_option_flag(value: Any) -> bool:
+    """Validate an ``options`` flag value matching ``$defs.flag`` in the JSON Schema."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        if value in _SCHEMA_TRUE_STRINGS:
+            return True
+        if value in _SCHEMA_FALSE_STRINGS:
+            return False
+    raise InvalidDefinition(f"Expected a boolean option flag, got {value!r}.")
+
+
 def _is_extension_key(key) -> bool:
     return isinstance(key, str) and key.startswith(_EXTENSION_PREFIX)
 
@@ -106,12 +121,27 @@ def _check_keys(
 ) -> None:
     """Reject keys outside the declared vocabulary, mirroring the schema's strictness."""
     unknown = sorted(
-        key for key in node if key not in allowed and not (extensions and _is_extension_key(key))
+        (
+            key
+            for key in node
+            if key not in allowed and not (extensions and _is_extension_key(key))
+        ),
+        key=str,
     )
     if unknown:
         raise InvalidDefinition(
             f"Unknown {kind} key(s) {unknown}; allowed keys are {sorted(allowed)}."
         )
+
+
+def _parse_document_options(doc: Mapping) -> dict[str, bool]:
+    if "options" not in doc:
+        return {}
+    raw = doc["options"]
+    if not isinstance(raw, Mapping):
+        raise InvalidDefinition(f"Options must be a mapping, got {type(raw).__name__}.")
+    _check_keys(raw, _OPTION_KEYS, "options")
+    return {key: _strict_option_flag(val) for key, val in raw.items()}
 
 
 def native_dict_to_definition(
@@ -146,6 +176,7 @@ def native_dict_to_definition(
         states=states,
         initial_states=initial_states,
         datamodel=_parse_datamodel(doc.get("datamodel")),
+        options=_parse_document_options(doc),
     )
 
 

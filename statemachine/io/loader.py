@@ -12,6 +12,7 @@ processor and reach ``.scs`` / ``.start()``.
 """
 
 import os
+from collections.abc import Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import cast
@@ -76,7 +77,7 @@ def _resolve_source(source: "str | Path", format: "str | None"):
     return source, fmt, None, None
 
 
-def _build(source, *, format, trusted, validate, name):
+def _build(source, *, format, trusted, validate, name, base_class=StateChart, options=None):
     """Shared pipeline: read source -> IR -> interpreter (returns ``(interpreter, location)``)."""
     text, fmt, location_hint, base_dir = _resolve_source(source, format)
     spec = get_format(fmt)
@@ -108,7 +109,12 @@ def _build(source, *, format, trusted, validate, name):
         location = name or definition.name or location_hint or "statechart"
         # The runtime is the format-neutral Interpreter, wired with this format's reader
         # (so invoked children compile in the same format) and the chosen evaluator.
-        interpreter = Interpreter(reader=reader, evaluator=evaluator_for(trusted))
+        interpreter = Interpreter(
+            reader=reader,
+            evaluator=evaluator_for(trusted),
+            base_class=base_class,
+            options=options,
+        )
         interpreter.process_definition(definition, location=location)
         return interpreter, location
 
@@ -125,6 +131,8 @@ def build_processor(
     trusted: bool = False,
     validate: bool = False,
     name: "str | None" = None,
+    base_class: "type[StateChart]" = StateChart,
+    options: "Mapping[str, bool] | None" = None,
 ):
     """Load a statechart and return the underlying interpreter (low-level API).
 
@@ -133,7 +141,13 @@ def build_processor(
     e.g. documents that invoke/import children. See :func:`load` for the argument semantics.
     """
     interpreter, _location = _build(
-        source, format=format, trusted=trusted, validate=validate, name=name
+        source,
+        format=format,
+        trusted=trusted,
+        validate=validate,
+        name=name,
+        base_class=base_class,
+        options=options,
     )
     return interpreter
 
@@ -145,6 +159,8 @@ def load(
     trusted: bool = False,
     validate: bool = False,
     name: "str | None" = None,
+    base_class: "type[StateChart]" = StateChart,
+    options: "Mapping[str, bool] | None" = None,
 ) -> "type[StateChart]":
     """Load a statechart from a file or inline content and return its class.
 
@@ -161,13 +177,24 @@ def load(
             extra).
         name: explicit name for the generated class (defaults to the document name
             or the file stem).
+        base_class: base class for the compiled machine (defaults to
+            :class:`~statemachine.StateChart`; pass :class:`~statemachine.UMLStateMachine`
+            or :class:`~statemachine.StateMachine` for those presets).
+        options: optional mapping of behavior flags overriding both ``base_class``
+            defaults and any ``options`` declared in the document.
 
     Returns:
         The :class:`~statemachine.statemachine.StateChart` subclass. Instantiate it
         to run the machine (``load("m.yaml")()``).
     """
     interpreter, location = _build(
-        source, format=format, trusted=trusted, validate=validate, name=name
+        source,
+        format=format,
+        trusted=trusted,
+        validate=validate,
+        name=name,
+        base_class=base_class,
+        options=options,
     )
     cls = interpreter.scs[location]
     # Keep the interpreter reachable (and alive) from the returned class.

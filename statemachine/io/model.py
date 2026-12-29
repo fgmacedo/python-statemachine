@@ -266,3 +266,4 @@ class StateMachineDefinition:
     states: dict[str, State] = field(default_factory=dict)
     initial_states: list[str] = field(default_factory=list)
     datamodel: "DataModel | None" = None
+    options: dict[str, bool] = field(default_factory=dict)

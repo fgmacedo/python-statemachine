@@ -38,6 +38,7 @@ class TestSchema:
         ("parser_keys", "schema_pointer"),
         [
             (native._DOCUMENT_KEYS, ("properties",)),
+            (native._OPTION_KEYS, ("$defs", "options", "properties")),
             (native._STATE_KEYS, ("$defs", "state", "properties")),
             (native._TRANSITION_KEYS, ("$defs", "transition", "properties")),
             (native._INVOKE_KEYS, ("$defs", "invoke", "properties")),
@@ -192,6 +193,26 @@ class TestValidateDocument:
     def test_invalid_invoke_extra_key(self):
         with pytest.raises(InvalidDefinition, match="failed schema validation"):
             validate_document({"states": {"a": {"initial": True, "invoke": {"bogus": 1}}}})
+
+    def test_valid_options(self):
+        validate_document(
+            {
+                "options": {
+                    "allow_empty_regions": True,
+                    "allow_event_without_transition": False,
+                    "atomic_configuration_update": "yes",
+                    "catch_errors_as_events": False,
+                    "complete_on_enclosing_target": True,
+                },
+                "states": {"a": {"initial": True}},
+            }
+        )
+
+    def test_invalid_options_extra_key(self):
+        with pytest.raises(InvalidDefinition, match="failed schema validation"):
+            validate_document(
+                {"options": {"unknown_flag": True}, "states": {"a": {"initial": True}}}
+            )
 
 
 def _native_fixture_docs():

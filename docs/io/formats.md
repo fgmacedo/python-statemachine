@@ -6,8 +6,8 @@ the same document in either format compiles to the same state machine. Pick YAML
 readability, or JSON when a tool emits or consumes it. (SCXML, the W3C XML standard, loads
 the same way and is covered at the [end of this page](#scxml).)
 
-A document has an optional top-level envelope (`name`, `description`, `datamodel` and
-[extension keys](#extension-keys)) and a `states` mapping keyed by state id. Here is the
+A document has an optional top-level envelope (`name`, `description`, `datamodel`, `options`,
+and [extension keys](#extension-keys)) and a `states` mapping keyed by state id. Here is the
 same toggle written both ways, proving the result is identical:
 
 ```py
@@ -570,6 +570,46 @@ states:
 Invoke spawns a child machine that runs concurrently, so the parent reaches `finished` only
 once the child signals back. Because that resolution is not synchronous, the example above
 is shown for structure rather than as a doctest.
+
+## Options
+
+A top-level `options` mapping lets a declarative document configure the same runtime
+behaviour flags as {class}`~statemachine.StateChart` (see {ref}`behaviour` and the
+[JSON Schema](json_schema.md) for the accepted keys).
+When loading in Python, `base_class` sets the preset defaults (such as
+{class}`~statemachine.UMLStateMachine` or {class}`~statemachine.StateMachine`), document
+`options` override `base_class`, and explicit `options={...}` passed to
+{func}`~statemachine.io.load` win over both:
+
+```py
+>>> sc = load(
+...     """
+...     options:
+...       allow_empty_regions: true
+...       complete_on_enclosing_target: true
+...       catch_errors_as_events: false
+...     states:
+...       waiting:
+...         initial: true
+...         transitions:
+...           - {event: start, target: work}
+...       work:
+...         states:
+...           step: {}
+...         transitions:
+...           - {event: done.state.work, target: done}
+...       done:
+...         final: true
+...     """,
+...     format="yaml",
+...     validate=True,
+... )
+>>> sm = sc()
+>>> _ = sm.send("start")
+>>> sorted(sm.configuration_values)
+['done']
+
+```
 
 ## Extension keys
 

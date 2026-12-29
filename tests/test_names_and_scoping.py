@@ -28,6 +28,7 @@ from statemachine import HistoryState
 from statemachine import State
 from statemachine import StateChart
 from statemachine import StateMachine
+from statemachine import UMLStateMachine
 
 
 class _PicklableScopedChart(StateChart):
@@ -1233,9 +1234,6 @@ class TestProtectedApiAttrsCompleteness:
 
     _UNPROTECTED_CLASS_OPTIONS: frozenset[str] = frozenset(
         {
-            "allow_event_without_transition",
-            "atomic_configuration_update",
-            "catch_errors_as_events",
             "enable_self_transition_entries",
             "validate_callback_name_conflicts",
             "validate_disconnected_states",
@@ -1286,8 +1284,14 @@ class TestProtectedApiAttrsCompleteness:
             b = State(final=True)
             go = a.to(b)
 
+        class SampleUML(UMLStateMachine):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
         sm_sc = SampleSC()
         sm_sm = SampleSM()
+        sm_uml = SampleUML()
         user_declared = {"a", "b", "go"}
         meta_public = {
             a for a in (set(dir(StateMachineMetaclass)) - set(dir(type))) if not a.startswith("_")
@@ -1295,10 +1299,13 @@ class TestProtectedApiAttrsCompleteness:
         observed = (
             set(dir(StateChart))
             | set(dir(StateMachine))
+            | set(dir(UMLStateMachine))
             | set(dir(SampleSC))
             | set(dir(SampleSM))
+            | set(dir(SampleUML))
             | set(dir(sm_sc))
             | set(dir(sm_sm))
+            | set(dir(sm_uml))
             | meta_public
         )
         observed -= user_declared | set(dir(Generic))
