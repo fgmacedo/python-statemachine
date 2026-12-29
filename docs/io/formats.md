@@ -200,9 +200,15 @@ property or attribute is *read* and a **method** is *called* (with dependency in
 In both the default restricted mode (`trusted=False`) and `trusted=True`, a bare name in a
 guard or value expression resolves to a datamodel variable or a public model attribute
 (instance attribute, property, class attribute, slot, or `__getattr__`) first, and falls
-back to the event's keyword arguments only when the model has no attribute of that name. A
-payload key that collides with a datamodel variable or model attribute is always reachable
-as `_event.data.<name>`:
+back to the event's keyword arguments only when the model has no attribute of that name.
+Under `trusted=False`, private and dunder bare names never resolve (only the four SCXML
+system variables `_event`, `_name`, `_sessionid`, and `_ioprocessors` resolve); under
+`trusted=True`, private entries stored directly in `model.__dict__` (for example variables
+written by `script`, except engine-protected names) and private event keyword arguments
+remain accessible, while private and dunder names outside `model.__dict__` (slots,
+properties, class attributes, and `__getattr__`) are never resolved. A payload key that
+collides with a datamodel variable or model attribute is always reachable as
+`_event.data.<name>`:
 
 ```py
 >>> sc = load(
@@ -232,11 +238,12 @@ Three cases differ between the two evaluators or need care when binding custom m
 
 - **Model methods:** under the default restricted evaluator, a bare name matching a method
   declared on the model class (`def`, `@classmethod`, `@staticmethod`,
-  `functools.partialmethod`) is *called* in guards (`cond`/`unless`) and `if` conditions,
-  shadowing any event keyword argument of the same name, and resolves to the method object
-  without calling it in value expressions (`assign`, `send`, `log`). Under `trusted=True`,
-  model class methods are excluded from bare-name lookup (so a bare name resolves to the
-  event keyword argument or raises `NameError`); call them explicitly as `model.<method>()`:
+  `functools.partialmethod`, `functools.partial`, or a non-descriptor callable class
+  attribute) is *called* in guards (`cond`/`unless`) and `if` conditions, shadowing any
+  event keyword argument of the same name, and resolves to the method object without calling
+  it in value expressions (`assign`, `send`, `log`). Under `trusted=True`, model class
+  methods are excluded from bare-name lookup (so a bare name resolves to the event keyword
+  argument or raises `NameError`); call them explicitly as `model.<method>()`:
 
   ```py
   >>> class Policy:

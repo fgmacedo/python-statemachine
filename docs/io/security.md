@@ -77,9 +77,10 @@ expression cannot reach builtins, the one exception being `In(...)`:
 - `cond: "order.is_ready"` — allowed (a plain attribute read, which runs the property getter).
 - `cond: "order.is_ready()"` — rejected (call syntax).
 
-Guards (`cond`/`unless`) have one extra affordance, matching class-defined guards: a bare name
-that resolves to a **method defined on the model class** (`def`, `@classmethod`,
-`@staticmethod`, or `functools.partialmethod`) is invoked by name, like a callback reference,
+Guards (`cond`/`unless`) and `if` conditions have one extra affordance, matching
+class-defined guards: a bare name that resolves to a **method defined on the model class**
+(`def`, `@classmethod`, `@staticmethod`, `functools.partialmethod`, `functools.partial`, or
+a non-descriptor callable class attribute) is invoked by name, like a callback reference,
 receiving the event's keyword arguments. Class objects (such as `Enum` types) exposed on the
 model are treated as plain values and never instantiated. Callables stored on the model
 instance (in `__dict__`, in `__slots__`, or assigned by datamodel actions) or returned
@@ -104,12 +105,14 @@ already works in both modes; `script` is the only action gated behind `trusted`.
 trusted expressions surface at runtime (as `error.execution`) rather than at load time.
 
 Bare-name resolution under `trusted=True` shares the same model-before-payload precedence as
-restricted mode, with two deliberate differences: methods declared on the model class are
-excluded from bare-name lookup (call them as `model.<method>()`), and attributes outside
-`model.__dict__` (class attributes, properties, slots, and `__getattr__` lookups) named like
-a Python builtin (`len`, `type`, `id`, ...) are skipped so Python builtins stay usable.
-Private and dunder bare names are never dispatched to a model's `__getattr__` in either
-mode. See [](formats.md#bare-name-resolution) for details and examples.
+restricted mode, with three differences: methods declared on the model class are excluded
+from bare-name lookup (call them as `model.<method>()`), attributes outside `model.__dict__`
+(class attributes, properties, slots, and `__getattr__` lookups) named like a Python builtin
+(`len`, `type`, `id`, ...) are skipped so Python builtins stay usable, and private entries
+stored directly in `model.__dict__` (except engine-protected names) or passed as event
+keyword arguments remain directly accessible. Private and dunder names outside
+`model.__dict__` (including `__getattr__`) are never resolved in either mode. See
+[](formats.md#bare-name-resolution) for details and examples.
 
 Use `trusted=True` **only** for documents you fully control.
 

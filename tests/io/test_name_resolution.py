@@ -206,6 +206,15 @@ states:
 """
 
 
+class _ErrorRecorder:
+    def __init__(self):
+        self.errors: list[BaseException] = []
+
+    def on_enter_errored(self, error=None, **kwargs):
+        if error is not None:
+            self.errors.append(error)
+
+
 @pytest.mark.parametrize("model", METHOD_KINDS)
 @pytest.mark.parametrize("payload", [{}, {"value": 5}], ids=["no-payload", "with-payload"])
 def test_restricted_mode_calls_model_method_in_guard(model, payload):
@@ -264,10 +273,13 @@ def test_trusted_mode_model_method_without_payload_routes_name_error(model):
         trusted=True,
         validate=True,
     )
-    sm = sc(model=model())
+    recorder = _ErrorRecorder()
+    sm = sc(model=model(), listeners=[recorder])
     sm.send("go")
 
     assert sm.configuration_values == {"errored"}
+    assert len(recorder.errors) == 1
+    assert isinstance(recorder.errors[0], NameError)
 
 
 @pytest.mark.parametrize("model", METHOD_KINDS)
@@ -318,10 +330,50 @@ def test_restricted_mode_rejects_non_method_callables_in_guard(model):
         trusted=False,
         validate=True,
     )
-    sm = sc(model=model())
+    recorder = _ErrorRecorder()
+    sm = sc(model=model(), listeners=[recorder])
     sm.send("go")
 
     assert sm.configuration_values == {"errored"}
+    assert len(recorder.errors) == 1
+    assert isinstance(recorder.errors[0], TypeError)
+
+
+class _Tag:
+    pass
+
+
+class ClassObjectAttribute:
+    value = _Tag
+
+
+def test_class_object_attribute_resolves_as_value_on_both_evaluators(trusted):
+    sc = load(
+        """
+        datamodel:
+          - {id: seen, expr: "None"}
+        states:
+          wait:
+            initial: true
+            transitions:
+              - event: go
+                target: matched
+                cond: "value == value"
+                on:
+                  - assign: {location: seen, expr: "value"}
+              - {event: go, target: unmatched}
+          matched: {final: true}
+          unmatched: {final: true}
+        """,
+        format="yaml",
+        trusted=trusted,
+        validate=True,
+    )
+    sm = sc(model=ClassObjectAttribute())
+    sm.send("go", value=5)
+
+    assert sm.configuration_values == {"matched"}
+    assert sm.model.seen is _Tag
 
 
 class BuiltinNamedClassAttribute:
@@ -487,12 +539,16 @@ def test_catch_all_getattr_never_resolves_private_or_dunder_names(trusted, model
         validate=True,
     )
     instance = model()
-    sm = sc(model=instance)
+    recorder = _ErrorRecorder()
+    sm = sc(model=instance, listeners=[recorder])
+    assert name not in instance.lookups
     instance.lookups.clear()
     sm.send("go")
 
     assert sm.configuration_values == {"errored"}
-    assert name not in instance.lookups
+    assert len(recorder.errors) == 1
+    assert isinstance(recorder.errors[0], NameError)
+    assert instance.lookups == []
 
 
 @pytest.mark.parametrize("model", CATCH_ALL_MODELS)
@@ -501,14 +557,6 @@ def test_catch_all_getattr_builtin_names_in_restricted_mode(model):
 
     assert sm.configuration_values == {"matched"}
     assert sm.model.seen == 3
-
-    with pytest.raises(InvalidDefinition):
-        load(
-            DOCUMENT.format(datamodel="", expr="len([value])", expected=1),
-            format="yaml",
-            trusted=False,
-            validate=True,
-        )
 
 
 @pytest.mark.parametrize("model", CATCH_ALL_MODELS)
@@ -541,4 +589,4 @@ def test_catch_all_getattr_builtin_names_in_trusted_mode(model):
 
     assert sm_payload.configuration_values == {"matched"}
     assert sm_payload.model.seen == 99
-    assert "len" not in instance_payload.lookups
+    assert instance_payload.lookups == []

@@ -147,15 +147,17 @@ _METHOD_TYPES = (
 )
 
 
+def _is_declared_method(name: str, model) -> bool:
+    declared = _declared(name, model)
+    return declared is not _MISSING and _is_callable_declaration(_unwrap_declared(declared))
+
+
 def _is_own_method(name: str, model) -> bool:
     """Whether ``name`` is a callable declared on ``type(model)``, not shadowed on ``model``."""
     instance_attrs = _instance_dict(model)
     if instance_attrs is not None and name in instance_attrs:
         return False
-    declared = _declared(name, model)
-    if declared is _MISSING:
-        return False
-    return _is_callable_declaration(_unwrap_declared(declared))
+    return _is_declared_method(name, model)
 
 
 def _is_async_attr(name: str, obj) -> bool:
@@ -258,9 +260,13 @@ class _TrustedNamespace(dict):
             instance_attrs = _instance_dict(self._model)
             if instance_attrs is not None and name in instance_attrs:
                 return instance_attrs[name]
-            if name not in builtins.__dict__ and not _is_own_method(name, self._model):
+            if name not in builtins.__dict__:
                 value = _model_attr(name, self._model)
-                if value is not _MISSING:
+                if value is not _MISSING and not (
+                    callable(value)
+                    and not isinstance(value, type)
+                    and _is_declared_method(name, self._model)
+                ):
                     return value
         return super().__getitem__(name)
 
