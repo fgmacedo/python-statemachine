@@ -1,6 +1,9 @@
+from collections.abc import Callable
+from collections.abc import Iterable
 from dataclasses import dataclass
 from dataclasses import field
 from typing import Any
+from typing import cast
 
 from .orderedset import OrderedSet
 from .state import State
@@ -75,10 +78,11 @@ def chain_eventless_transitions(state: State) -> tuple[Transition, ...]:
     return tuple(result)
 
 
-def _static_transition_domain(
+def resolve_transition_domain(
     root: State,
     transition: Transition,
-    complete_on_enclosing_target: bool,
+    complete_on_enclosing_target: bool = False,
+    get_effective_targets: "Callable[[Transition], Iterable[State]] | None" = None,
 ) -> "State | None":
     targets = transition.targets
     if not targets:
@@ -87,91 +91,113 @@ def _static_transition_domain(
         enclosing = enclosing_target_domain(transition)
         if enclosing is not None:
             return enclosing
+    states = targets if get_effective_targets is None else tuple(get_effective_targets(transition))
+    if not states:  # pragma: no cover - defensive when history recorded empty set
+        return root
     source = transition.source
     if (
         transition.internal
         and source.is_compound
         and all(target.is_descendant(source) for target in targets)
+        and all(state == source or state.is_descendant(source) for state in states)
     ):
         return source
     if transition.is_atomic_internal_self:
         return source
-    return find_lcca([source, *targets]) or root
+    return find_lcca([source, *states]) or root
 
 
-def _add_static_parallel_regions(
-    state: State,
-    transition: Transition,
+def add_parallel_regions_to_enter(
+    info: StateTransition,
     states_to_enter: OrderedSet[StateTransition],
     states_for_default_entry: OrderedSet[StateTransition],
+    on_history: "Callable[[StateTransition], None] | None" = None,
 ) -> bool:
-    for child in state.states:
+    for child in info.state.states:
         if not any(s.state.is_descendant(child) for s in states_to_enter):
-            child_info = StateTransition(transition=transition, state=child)
-            if not _add_static_descendants(child_info, states_to_enter, states_for_default_entry):
+            child_info = StateTransition(transition=info.transition, state=child)
+            if not add_descendants_to_enter(
+                child_info, states_to_enter, states_for_default_entry, on_history
+            ):
                 return False
     return True
 
 
-def _add_static_compound_initial(
-    state: State,
+def add_compound_initial_to_enter(
+    info: StateTransition,
     states_to_enter: OrderedSet[StateTransition],
     states_for_default_entry: OrderedSet[StateTransition],
+    on_history: "Callable[[StateTransition], None] | None" = None,
 ) -> bool:
+    state = info.state
     init_t = next((t for t in state.transitions if t.initial), None)
     if init_t is None:
         return True
     states_for_default_entry.add(StateTransition(transition=init_t, state=state))
     for initial_target in init_t.targets:
         info_init = StateTransition(transition=init_t, state=initial_target)
-        if not _add_static_descendants(info_init, states_to_enter, states_for_default_entry):
+        if not add_descendants_to_enter(
+            info_init, states_to_enter, states_for_default_entry, on_history
+        ):
             return False
     for initial_target in init_t.targets:
         info_init = StateTransition(transition=init_t, state=initial_target)
-        if not _add_static_ancestors(info_init, state, states_to_enter, states_for_default_entry):
-            return False
-    return True
-
-
-def _add_static_descendants(
-    info: StateTransition,
-    states_to_enter: OrderedSet[StateTransition],
-    states_for_default_entry: OrderedSet[StateTransition],
-) -> bool:
-    state = info.state
-    if state.is_history:
-        return False
-    states_to_enter.add(info)
-    if state.parallel:
-        return _add_static_parallel_regions(
-            state, info.transition, states_to_enter, states_for_default_entry
-        )
-    if state.is_compound:
-        return _add_static_compound_initial(state, states_to_enter, states_for_default_entry)
-    return True
-
-
-def _add_static_ancestors(
-    info: StateTransition,
-    ancestor: "State | None",
-    states_to_enter: OrderedSet[StateTransition],
-    states_for_default_entry: OrderedSet[StateTransition],
-) -> bool:
-    for anc in info.state.ancestors(parent=ancestor):
-        states_to_enter.add(StateTransition(transition=info.transition, state=anc))
-        if anc.parallel and not _add_static_parallel_regions(
-            anc, info.transition, states_to_enter, states_for_default_entry
+        if not add_ancestors_to_enter(
+            info_init, state, states_to_enter, states_for_default_entry, on_history
         ):
             return False
     return True
 
 
-def _compute_static_entry_set(
+def add_descendants_to_enter(
+    info: StateTransition,
+    states_to_enter: OrderedSet[StateTransition],
+    states_for_default_entry: OrderedSet[StateTransition],
+    on_history: "Callable[[StateTransition], None] | None" = None,
+) -> bool:
+    state = info.state
+    if state.is_history:
+        if on_history is None:
+            return False
+        on_history(info)
+        return True
+    states_to_enter.add(info)
+    if state.parallel:
+        return add_parallel_regions_to_enter(
+            info, states_to_enter, states_for_default_entry, on_history
+        )
+    if state.is_compound:
+        return add_compound_initial_to_enter(
+            info, states_to_enter, states_for_default_entry, on_history
+        )
+    return True
+
+
+def add_ancestors_to_enter(
+    info: StateTransition,
+    ancestor: "State | None",
+    states_to_enter: OrderedSet[StateTransition],
+    states_for_default_entry: OrderedSet[StateTransition],
+    on_history: "Callable[[StateTransition], None] | None" = None,
+) -> bool:
+    for anc in info.state.ancestors(parent=ancestor):
+        anc_info = StateTransition(transition=info.transition, state=anc)
+        states_to_enter.add(anc_info)
+        if anc.parallel and not add_parallel_regions_to_enter(
+            anc_info, states_to_enter, states_for_default_entry, on_history
+        ):
+            return False
+    return True
+
+
+def populate_entry_set(
     transition: Transition,
     domain: "State | None",
+    effective_targets: Iterable[State],
     complete_on_enclosing_target: bool,
     states_to_enter: OrderedSet[StateTransition],
     states_for_default_entry: OrderedSet[StateTransition],
+    on_history: "Callable[[StateTransition], None] | None" = None,
 ) -> bool:
     if (
         domain is not None
@@ -189,14 +215,37 @@ def _compute_static_entry_set(
 
     for target_state in transition.targets:
         info = StateTransition(transition=transition, state=target_state)
-        if not _add_static_descendants(info, states_to_enter, states_for_default_entry):
+        if not add_descendants_to_enter(
+            info, states_to_enter, states_for_default_entry, on_history
+        ):
             return False
 
-    for target_state in transition.targets:
-        info = StateTransition(transition=transition, state=target_state)
-        if not _add_static_ancestors(info, domain, states_to_enter, states_for_default_entry):
+    for effective_target in effective_targets:
+        if effective_target == domain:
+            continue
+        info = StateTransition(transition=transition, state=effective_target)
+        if not add_ancestors_to_enter(
+            info, domain, states_to_enter, states_for_default_entry, on_history
+        ):
             return False
     return True
+
+
+def compute_default_initial_entry_states(
+    initial_state: "State | None",
+) -> "tuple[State, ...] | None":
+    if initial_state is None:
+        return None
+    states_to_enter: OrderedSet[StateTransition] = OrderedSet()
+    states_for_default_entry: OrderedSet[StateTransition] = OrderedSet()
+    root_info = StateTransition(transition=cast(Transition, None), state=initial_state)
+    if not add_descendants_to_enter(root_info, states_to_enter, states_for_default_entry):
+        return None
+    ordered = sorted(states_to_enter, key=lambda x: x.state.document_order)
+    entry_states = tuple(OrderedSet(info.state for info in ordered))
+    if any(s.final for s in entry_states):
+        return None
+    return entry_states
 
 
 def build_static_transition_plan(
@@ -209,12 +258,13 @@ def build_static_transition_plan(
     if any(t.is_history for t in transition.targets):
         return None
 
-    domain = _static_transition_domain(root, transition, complete_on_enclosing_target)
+    domain = resolve_transition_domain(root, transition, complete_on_enclosing_target)
     states_to_enter: OrderedSet[StateTransition] = OrderedSet()
     states_for_default_entry: OrderedSet[StateTransition] = OrderedSet()
-    if not _compute_static_entry_set(
+    if not populate_entry_set(
         transition,
         domain,
+        transition.targets,
         complete_on_enclosing_target,
         states_to_enter,
         states_for_default_entry,

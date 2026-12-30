@@ -1,3 +1,6 @@
+import sys
+import threading
+
 import pytest
 import statemachine.compiler as compiler_mod
 from statemachine.blueprint import HistoryBlueprint
@@ -52,6 +55,43 @@ def test_compiled_match_event_unknown_misses_and_fifo_eviction(monkeypatch):
     assert (id(idle), "finish") not in compiled._event_match_cache
     assert (id(idle), "error.execution") in compiled._event_match_cache
     assert (id(idle), "error.communication") in compiled._event_match_cache
+
+
+def test_compiled_match_event_concurrent_fifo_eviction(monkeypatch):
+    monkeypatch.setattr(compiler_mod, "_MAX_EVENT_MATCH_CACHE", 4)
+
+    class WildcardChart(StateChart):
+        idle = State(initial=True)
+        done = State(final=True)
+        on_any = idle.to(done, event="done.invoke.*")
+
+    compiled = WildcardChart._compiled
+    idle = WildcardChart.idle
+    barrier = threading.Barrier(8)
+    errors: list[BaseException] = []
+
+    def worker(tid: int) -> None:
+        try:
+            barrier.wait(timeout=5)
+            for idx in range(250):
+                matched = compiled.match_event(idle, f"done.invoke.t{tid}_{idx}")
+                assert len(matched) == 1
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    prev_interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        threads = [threading.Thread(target=worker, args=(tid,)) for tid in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+    finally:
+        sys.setswitchinterval(prev_interval)
+
+    assert not errors
+    assert len(compiled._event_match_cache) <= 4
 
 
 def test_compiled_transition_plan_cache_hits_and_ephemeral_non_caching():

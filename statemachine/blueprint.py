@@ -651,12 +651,6 @@ _DEFAULT_BODY_OPTIONS = StateBodyOptions()
 _INITIAL_BODY_OPTIONS = StateBodyOptions(initial=True)
 _PARALLEL_BODY_OPTIONS = StateBodyOptions(parallel=True)
 _PARALLEL_INITIAL_BODY_OPTIONS = StateBodyOptions(parallel=True, initial=True)
-_PREBUILT_EMPTY_CALLBACK_OPTIONS = (
-    _DEFAULT_BODY_OPTIONS,
-    _INITIAL_BODY_OPTIONS,
-    _PARALLEL_BODY_OPTIONS,
-    _PARALLEL_INITIAL_BODY_OPTIONS,
-)
 
 
 def _is_foreign_bare_transition(t: Transition, known_tokens: Container[int]) -> bool:

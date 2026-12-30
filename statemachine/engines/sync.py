@@ -612,59 +612,72 @@ class SyncEngine(BaseEngine):
         transition: Transition,
         t_plan: StaticTransitionPlan,
         bplan: _BoundStaticPlan,
+        gen: int,
         non_atomic: bool,
         event_str: str,
         on_error: "Callable[[Exception], None] | None",
         get_ctx: "Callable[[], DispatchContext]",
-    ) -> None:
-        if not non_atomic:
-            for state, ex in bplan.exit_execs:
-                self._invoke_exec(ex, event_str, on_error, get_ctx, transition, source=state)
-            return
+    ) -> "tuple[_BoundStaticPlan, int]":
+        if not non_atomic and not bplan.exit_execs:
+            return bplan, gen
 
         config = self.sm._config
         is_single_root = t_plan.is_root_domain and len(bplan.exit_steps) == 1
-        for state, exit_ex in bplan.exit_steps:
+        idx = 0
+        n_steps = len(bplan.exit_steps)
+        while idx < n_steps:
+            state, exit_ex = bplan.exit_steps[idx]
             if exit_ex is not None:
                 self._invoke_exec(exit_ex, event_str, on_error, get_ctx, transition, source=state)
-            if is_single_root:
-                config.set_single_value(None)
-            else:
-                config.discard(state)
+                bplan, gen = self._refresh_bound_plan(transition, t_plan, bplan, gen)
+            if non_atomic:
+                if is_single_root:
+                    config.set_single_value(None)
+                else:
+                    config.discard(state)
+            idx += 1
+        return bplan, gen
 
     def _run_static_enter(
         self,
+        transition: Transition,
         t_plan: StaticTransitionPlan,
         bplan: _BoundStaticPlan,
+        gen: int,
         non_atomic: bool,
         raw_val: Any,
         event_str: str,
         on_error: "Callable[[Exception], None] | None",
         get_ctx: "Callable[[], DispatchContext]",
-    ) -> None:
+    ) -> "tuple[_BoundStaticPlan, int]":
         config = self.sm._config
         if not non_atomic:
             if not t_plan.unchanged_config:
                 self._apply_static_config(config, t_plan, raw_val)
-            for target, trans, enter_ex, init_t, init_ex in bplan.enter_execs:
-                if enter_ex is not None:
-                    self._invoke_exec(enter_ex, event_str, on_error, get_ctx, trans, target=target)
-                if init_ex is not None:
-                    self._invoke_exec(
-                        init_ex, event_str, on_error, get_ctx, cast(Transition, init_t)
-                    )
-            return
+            if not bplan.enter_execs:
+                return bplan, gen
 
         is_single_entry = t_plan.is_root_domain and len(bplan.enter_steps) == 1
-        for target, trans, enter_ex, init_t, init_ex in bplan.enter_steps:
-            if is_single_entry:
-                config.set_single_value(target.value)
-            else:
-                config.add(target)
+        idx = 0
+        n_steps = len(bplan.enter_steps)
+        while idx < n_steps:
+            target, trans, enter_ex, init_t, init_ex = bplan.enter_steps[idx]
+            if non_atomic:
+                if is_single_entry:
+                    config.set_single_value(target.value)
+                else:
+                    config.add(target)
             if enter_ex is not None:
                 self._invoke_exec(enter_ex, event_str, on_error, get_ctx, trans, target=target)
+                prev_gen = gen
+                bplan, gen = self._refresh_bound_plan(transition, t_plan, bplan, gen)
+                if gen != prev_gen:
+                    init_ex = bplan.enter_steps[idx][4]
             if init_ex is not None:
                 self._invoke_exec(init_ex, event_str, on_error, get_ctx, cast(Transition, init_t))
+                bplan, gen = self._refresh_bound_plan(transition, t_plan, bplan, gen)
+            idx += 1
+        return bplan, gen
 
     def _run_static_after(
         self,
@@ -713,8 +726,9 @@ class SyncEngine(BaseEngine):
             self._record_static_history(t_plan, raw_val)
 
         non_atomic = not self.sm.atomic_configuration_update and bplan.has_mid_callbacks
-        self._run_static_exit(transition, t_plan, bplan, non_atomic, event_str, on_error, get_ctx)
-        bplan, gen = self._refresh_bound_plan(transition, t_plan, bplan, gen)
+        bplan, gen = self._run_static_exit(
+            transition, t_plan, bplan, gen, non_atomic, event_str, on_error, get_ctx
+        )
 
         if bplan.on_exec is not None:
             extra_configs = (
@@ -732,8 +746,9 @@ class SyncEngine(BaseEngine):
             )
             bplan, gen = self._refresh_bound_plan(transition, t_plan, bplan, gen)
 
-        self._run_static_enter(t_plan, bplan, non_atomic, raw_val, event_str, on_error, get_ctx)
-        bplan, gen = self._refresh_bound_plan(transition, t_plan, bplan, gen)
+        bplan, gen = self._run_static_enter(
+            transition, t_plan, bplan, gen, non_atomic, raw_val, event_str, on_error, get_ctx
+        )
 
         if bplan.invoke_states:
             td_kwargs = get_ctx().get_trigger_data().kwargs

@@ -9,7 +9,12 @@ from statemachine._body_scope import _active_scopes
 from statemachine._body_scope import current_body_scope
 from statemachine._body_scope import pop_body_scope
 from statemachine._body_scope import push_body_scope
+from statemachine.blueprint import HistoryBlueprint
+from statemachine.blueprint import StateBlueprint
 from statemachine.blueprint import StateBodyOptions
+from statemachine.blueprint import StateChartBlueprint
+from statemachine.blueprint import StatePathRef
+from statemachine.blueprint import TransitionBlueprint
 from statemachine.blueprint import _state_to_blueprint
 from statemachine.blueprint import iter_blueprint_declarations
 from statemachine.callback_names import ambiguous_callback_names
@@ -23,6 +28,7 @@ from statemachine.callbacks import _GENERIC_INVOKE_STATE
 from statemachine.callbacks import _GENERIC_ON_TRANSITION
 from statemachine.callbacks import CallbackGroup
 from statemachine.callbacks import CallbackSpecList
+from statemachine.compiler import compile_blueprint
 from statemachine.exceptions import InvalidDefinition
 from statemachine.exceptions import NameClashWarning
 from statemachine.factory import root_state
@@ -402,7 +408,7 @@ class TestCompiledInitialAndBlueprintPaths:
             end = State(final=True)
             finish = comp.to(end)
 
-        assert EmptyRegionInit._compiled.default_initial_entry_states() is None
+        assert EmptyRegionInit._compiled.default_initial_entry_states() == (EmptyRegionInit.comp,)
 
         class DeepInitialTarget(StateChart):
             class outer(State.Compound, initial=True):
@@ -415,7 +421,45 @@ class TestCompiledInitialAndBlueprintPaths:
             end = State(final=True)
             finish = outer.to(end)
 
-        assert DeepInitialTarget._compiled.default_initial_entry_states() is None
+        assert DeepInitialTarget._compiled.default_initial_entry_states() == (
+            DeepInitialTarget.outer,
+            DeepInitialTarget.outer.inner,
+            DeepInitialTarget.outer.inner.a,
+        )
+
+        hist_comp = StateBlueprint(
+            id="comp",
+            value="comp",
+            initial=True,
+            states=(StateBlueprint(id="s1", value="s1"),),
+            history=(
+                HistoryBlueprint(
+                    id="h",
+                    value="h",
+                    transitions=(
+                        TransitionBlueprint(
+                            source=StatePathRef(("comp", "h")),
+                            targets=(StatePathRef(("comp", "s1")),),
+                        ),
+                    ),
+                ),
+            ),
+            transitions=(
+                TransitionBlueprint(
+                    source=StatePathRef(("comp",)),
+                    targets=(StatePathRef(("comp", "h")),),
+                    initial=True,
+                ),
+            ),
+        )
+        hist_init_compiled = compile_blueprint(
+            StateChartBlueprint(
+                name="HistInit",
+                root=StateBlueprint(id="__root__", states=(hist_comp,)),
+                validate_disconnected_states=False,
+            )
+        )
+        assert hist_init_compiled.default_initial_entry_states() is None
 
         class ParallelWithFinalInitChild(StateChart):
             class par(State.Parallel, initial=True):

@@ -22,8 +22,12 @@ from ..exceptions import InvalidDefinition
 from ..exceptions import TransitionNotAllowed
 from ..execution_plan import StateTransition
 from ..execution_plan import StaticTransitionPlan
-from ..execution_plan import enclosing_target_domain
+from ..execution_plan import add_ancestors_to_enter
+from ..execution_plan import add_compound_initial_to_enter
+from ..execution_plan import add_descendants_to_enter
 from ..execution_plan import find_lcca as _find_lcca
+from ..execution_plan import populate_entry_set
+from ..execution_plan import resolve_transition_domain
 from ..invoke import InvokeManager
 from ..orderedset import OrderedSet
 from ..state import HistoryState
@@ -443,10 +447,6 @@ class BaseEngine:
 
         return states_to_exit
 
-    def _enclosing_target_domain(self, transition: Transition) -> "State | None":
-        """UML/PSSM domain when a descendant targets its enclosing composite state."""
-        return enclosing_target_domain(transition)
-
     def get_transition_domain(self, transition: Transition) -> "State | None":
         """
         Return the compound state such that
@@ -454,28 +454,12 @@ class BaseEngine:
            descendants of it
         2) no descendant of it has this property.
         """
-        if not transition.targets:
-            return None
-        if self._complete_on_enclosing_target:
-            enclosing = self._enclosing_target_domain(transition)
-            if enclosing is not None:
-                return enclosing
-        states = self.get_effective_target_states(transition)
-        source = transition.source
-        if not states:  # pragma: no cover - defensive when history recorded empty set
-            return self._root
-        elif (
-            transition.internal
-            and source.is_compound
-            and all(target.is_descendant(source) for target in transition.targets)
-            # An empty history state of the source stands for the source's default entry.
-            and all(state == source or state.is_descendant(source) for state in states)
-        ):
-            return source
-        elif transition.is_atomic_internal_self:
-            return source
-        else:
-            return self.find_lcca([transition.source] + list(states)) or self._root
+        return resolve_transition_domain(
+            self._root,
+            transition,
+            self._complete_on_enclosing_target,
+            self.get_effective_target_states,
+        )
 
     find_lcca = staticmethod(_find_lcca)
 
@@ -991,93 +975,25 @@ class BaseEngine:
     def compute_entry_set(
         self, transitions, states_to_enter, states_for_default_entry, default_history_content
     ):
-        """
-        Compute the set of states to be entered based on the given transitions.
-
-        Args:
-            transitions: A list of transitions.
-            states_to_enter: A set to store the states that need to be entered.
-            states_for_default_entry: A set to store compound states requiring default entry
-            processing.
-            default_history_content: A dictionary to hold temporary content for history states.
-        """
-        for transition in transitions:
-            # Determine the ancestor state (transition domain)
-            ancestor = self.get_transition_domain(transition)
-            if (
-                ancestor is not None
-                and not ancestor._is_root
-                and (
-                    ancestor in transition.targets
-                    or (
-                        self._complete_on_enclosing_target
-                        and len(transition.targets) == 1
-                        and ancestor._parent == transition.targets[0]
-                    )
-                )
-            ):
-                continue
-
-            # Process each target state of the transition
-            for target_state in transition.targets:
-                info = StateTransition(transition=transition, state=target_state)
-                self.add_descendant_states_to_enter(
-                    info, states_to_enter, states_for_default_entry, default_history_content
-                )
-
-            # Add ancestor states to enter for each effective target state
-            for effective_target in self.get_effective_target_states(transition):
-                if effective_target == ancestor:
-                    continue
-                info = StateTransition(transition=transition, state=effective_target)
-                self.add_ancestor_states_to_enter(
-                    info,
-                    ancestor,
-                    states_to_enter,
-                    states_for_default_entry,
-                    default_history_content,
-                )
-
-    def add_descendant_states_to_enter(
-        self,
-        info: StateTransition,
-        states_to_enter,
-        states_for_default_entry,
-        default_history_content,
-    ):
-        """
-        Add the given state and its descendants to the entry set.
-
-        Args:
-            state: The state to add to the entry set.
-            states_to_enter: A set to store the states that need to be entered.
-            states_for_default_entry: A set to track compound states requiring default entry
-            processing.
-            default_history_content: A dictionary to hold temporary content for history states.
-        """
-        state = info.state
-
-        if state and state.is_history:
+        def on_history(info: StateTransition) -> None:
             self._add_history_states_to_enter(
                 info,
-                cast(HistoryState, state),
+                cast(HistoryState, info.state),
                 states_to_enter,
                 states_for_default_entry,
                 default_history_content,
+                on_history,
             )
-            return
 
-        # Add the state to the entry set
-        states_to_enter.add(info)
-        state = info.state
-
-        if state.parallel:
-            self._add_regions_to_enter(
-                info, states_to_enter, states_for_default_entry, default_history_content
-            )
-        elif state.is_compound:
-            self._add_initial_states_to_enter(
-                info, states_to_enter, states_for_default_entry, default_history_content
+        for transition in transitions:
+            populate_entry_set(
+                transition,
+                self.get_transition_domain(transition),
+                self.get_effective_target_states(transition),
+                self._complete_on_enclosing_target,
+                states_to_enter,
+                states_for_default_entry,
+                on_history,
             )
 
     def _add_history_states_to_enter(
@@ -1087,6 +1003,7 @@ class BaseEngine:
         states_to_enter,
         states_for_default_entry,
         default_history_content,
+        on_history: Callable[[StateTransition], None],
     ):
         """Add the states a history state stands for.
 
@@ -1111,11 +1028,11 @@ class BaseEngine:
                 if state.type.is_deep:
                     states_to_enter.add(info_to_add)
                 else:
-                    self.add_descendant_states_to_enter(
+                    add_descendants_to_enter(
                         info_to_add,
                         states_to_enter,
                         states_for_default_entry,
-                        default_history_content,
+                        on_history,
                     )
         elif state.transitions:
             self._debug(
@@ -1131,11 +1048,11 @@ class BaseEngine:
             ]
             default_history_content[parent] = infos
             for info_to_add in infos:
-                self.add_descendant_states_to_enter(
+                add_descendants_to_enter(
                     info_to_add,
                     states_to_enter,
                     states_for_default_entry,
-                    default_history_content,
+                    on_history,
                 )
         else:
             self._debug(
@@ -1147,112 +1064,23 @@ class BaseEngine:
             )
             parent_info = StateTransition(transition=info.transition, state=parent)
             if self.get_transition_domain(info.transition) == parent:
-                # The parent stays active: only its default descendants are entered.
-                self._add_initial_states_to_enter(
-                    parent_info, states_to_enter, states_for_default_entry, default_history_content
+                add_compound_initial_to_enter(
+                    parent_info, states_to_enter, states_for_default_entry, on_history
                 )
             else:
-                self.add_descendant_states_to_enter(
-                    parent_info, states_to_enter, states_for_default_entry, default_history_content
+                add_descendants_to_enter(
+                    parent_info, states_to_enter, states_for_default_entry, on_history
                 )
             return
 
         for info_to_add in infos:
-            self.add_ancestor_states_to_enter(
+            add_ancestors_to_enter(
                 info_to_add,
                 parent,
                 states_to_enter,
                 states_for_default_entry,
-                default_history_content,
+                on_history,
             )
-
-    def _add_regions_to_enter(
-        self,
-        info: StateTransition,
-        states_to_enter,
-        states_for_default_entry,
-        default_history_content,
-    ):
-        """Add each region of a parallel state, unless a state inside it is already entered."""
-        for child_state in info.state.states:
-            if not any(s.state.is_descendant(child_state) for s in states_to_enter):
-                info_to_add = StateTransition(transition=info.transition, state=child_state)
-                self.add_descendant_states_to_enter(
-                    info_to_add,
-                    states_to_enter,
-                    states_for_default_entry,
-                    default_history_content,
-                )
-
-    def _add_initial_states_to_enter(
-        self,
-        info: StateTransition,
-        states_to_enter,
-        states_for_default_entry,
-        default_history_content,
-    ):
-        """Add the states a compound state's initial transition targets."""
-        state = info.state
-        transition = next((t for t in state.transitions if t.initial), None)
-        if transition is None:
-            return
-        states_for_default_entry.add(StateTransition(transition=transition, state=state))
-        # Process all targets (supports multi-target initial transitions for parallel regions)
-        for initial_target in transition.targets:
-            info_initial = StateTransition(transition=transition, state=initial_target)
-            self.add_descendant_states_to_enter(
-                info_initial,
-                states_to_enter,
-                states_for_default_entry,
-                default_history_content,
-            )
-        for initial_target in transition.targets:
-            info_initial = StateTransition(transition=transition, state=initial_target)
-            self.add_ancestor_states_to_enter(
-                info_initial,
-                state,
-                states_to_enter,
-                states_for_default_entry,
-                default_history_content,
-            )
-
-    def add_ancestor_states_to_enter(
-        self,
-        info: StateTransition,
-        ancestor,
-        states_to_enter,
-        states_for_default_entry,
-        default_history_content,
-    ):
-        """
-        Add ancestors of the given state to the entry set.
-
-        Args:
-            state: The state whose ancestors are to be added.
-            ancestor: The upper bound ancestor (exclusive) to stop at.
-            states_to_enter: A set to store the states that need to be entered.
-            states_for_default_entry: A set to track compound states requiring default entry
-            processing.
-            default_history_content: A dictionary to hold temporary content for history states.
-        """
-        state = info.state
-        assert state
-        for anc in state.ancestors(parent=ancestor):
-            # Add the ancestor to the entry set
-            info_to_add = StateTransition(transition=info.transition, state=anc)
-            states_to_enter.add(info_to_add)
-
-            if anc.parallel:
-                # Handle parallel states
-                for child in anc.states:
-                    if not any(s.state.is_descendant(child) for s in states_to_enter):
-                        info_to_add = StateTransition(transition=info.transition, state=child)
-                        self.add_descendant_states_to_enter(
-                            info_to_add,
-                            states_to_enter,
-                            states_for_default_entry,
-                            default_history_content,
-                        )
 
     def _check_root_final_state(self):
         """SCXML spec: terminate when the root configuration is final.

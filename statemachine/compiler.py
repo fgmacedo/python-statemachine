@@ -5,6 +5,7 @@ through :func:`compile_blueprint`, guaranteeing uniform semantics, validation, e
 root-state structure, and isolation across subclasses.
 """
 
+import threading
 from dataclasses import dataclass
 from dataclasses import field
 from typing import Any
@@ -30,6 +31,7 @@ from .execution_plan import StaticTransitionPlan
 from .execution_plan import build_static_transition_plan
 from .execution_plan import chain_eventless_transitions
 from .execution_plan import chain_named_transitions
+from .execution_plan import compute_default_initial_entry_states
 from .graph import disconnected_states
 from .graph import states_without_path_to_final_states
 from .i18n import _
@@ -81,6 +83,9 @@ class CompiledStateChart:
     _event_match_cache: dict[tuple[int, str], tuple[Transition, ...]] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
+    _event_match_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
     _default_plan_cache: dict[int, "StaticTransitionPlan | None"] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
@@ -114,30 +119,9 @@ class CompiledStateChart:
         cached = self._default_initial_entry_states
         if cached is not _MISSING:
             return cast("tuple[State, ...] | None", cached)
-        result = self._compute_default_initial_entry_states()
+        result = compute_default_initial_entry_states(self.initial_state)
         self._default_initial_entry_states = result
         return result
-
-    def _compute_default_initial_entry_states(self) -> "tuple[State, ...] | None":
-        init_state = self.initial_state
-        if init_state is None:
-            return None
-        entry: list[State] = []
-
-        def _visit(state: State) -> bool:
-            if state.is_history or state._final:
-                return False
-            entry.append(state)
-            if state._parallel:
-                return all(_visit(region) for region in state.states)
-            if state.states:
-                init_t = next((t for t in state.transitions.transitions if t.initial), None)
-                if init_t is None:
-                    return False
-                return all(tgt._parent is state and _visit(tgt) for tgt in init_t._targets)
-            return True
-
-        return tuple(entry) if _visit(init_state) else None
 
     def match_event(self, state: State, event_str: str) -> tuple[Transition, ...]:
         sid = id(state)
@@ -151,9 +135,10 @@ class CompiledStateChart:
             self._named_chain_cache[sid] = named
         matched = tuple(t for t in named if t.match(event_str))
         if matched or event_str in self.events:
-            if len(self._event_match_cache) >= _MAX_EVENT_MATCH_CACHE:
-                del self._event_match_cache[next(iter(self._event_match_cache))]
-            self._event_match_cache[key] = matched
+            with self._event_match_lock:
+                if len(self._event_match_cache) >= _MAX_EVENT_MATCH_CACHE:
+                    self._event_match_cache.pop(next(iter(self._event_match_cache)), None)
+                self._event_match_cache[key] = matched
         return matched
 
     def eventless_transitions(self, state: State) -> tuple[Transition, ...]:
@@ -833,13 +818,13 @@ class _BlueprintCompiler:
         if specs._items:
             node._setup()
         else:
-            specs._pending_setup = node._setup
+            specs.defer_setup(node._setup)
         for t in node.transitions.transitions:
             tspecs = t._specs
             if tspecs._items:
                 t._setup()
             else:
-                tspecs._pending_setup = t._setup
+                tspecs.defer_setup(t._setup)
         for child in node.states:
             self._setup_and_seal_node(child)
         for hist in node.history:

@@ -1181,3 +1181,56 @@ class TestDispatchContextPayloadReclamation:
         finally:
             if was_enabled:
                 gc.enable()
+
+
+@pytest.mark.parametrize("atomic", [True, False])
+def test_intra_phase_add_listener_in_static_exit_and_enter(atomic: bool):
+    log: list[str] = []
+
+    class ExitParentListener:
+        def on_exit_c1(self):
+            log.append("L2.exit_c1")
+
+    class LeafEnterListener:
+        def on_enter_t1(self):
+            log.append("L4.enter_t1")
+
+    class EnterChildListener:
+        def __init__(self, machine: StateChart):
+            self.machine = machine
+
+        def on_init_c2(self):
+            log.append("L3.init_c2")
+            self.machine.add_listener(LeafEnterListener())
+
+    class CompoundDynamicSM(StateChart):
+        atomic_configuration_update = atomic
+
+        class c1(State.Compound, initial=True):
+            s1 = State(initial=True)
+
+        class c2(State.Compound):
+            t1 = State()
+
+        c2.to(c2.t1, initial=True, on="on_init_c2")
+        done = State(final=True)
+
+        hop = c1.s1.to(c2)
+        finish = c2.to(done)
+
+        def on_exit_s1(self):
+            log.append("exit_s1")
+            self.add_listener(ExitParentListener())
+
+        def on_enter_c2(self):
+            log.append("enter_c2")
+            self.add_listener(EnterChildListener(self))
+
+        def on_init_c2(self):
+            log.append("sm.init_c2")
+
+    sm = CompoundDynamicSM()
+    sm.hop()
+    assert log == ["exit_s1", "L2.exit_c1", "enter_c2", "sm.init_c2", "L3.init_c2", "L4.enter_t1"]
+    sm.finish()
+    assert sm.done.is_active
