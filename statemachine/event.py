@@ -273,9 +273,9 @@ class Event(AddCallbacksMixin, str):
         process that may result in executing a transition.
         """
         sm = self._sm
+        assert sm is not None
         if (
-            sm is not None
-            and not self.delay
+            not self.delay
             and not self.internal
             and (not kwargs or ("send_id" not in kwargs and "machine" not in kwargs))
         ):
@@ -283,7 +283,7 @@ class Event(AddCallbacksMixin, str):
             if engine._is_sync:
                 return engine.dispatch_external(self, args, kwargs)  # type: ignore[union-attr]
         trigger_data = self.put(*args, **kwargs)
-        return sm._processing_loop(trigger_data.future)  # type: ignore[union-attr]
+        return sm._processing_loop(trigger_data.future)
 
     def split(  # type: ignore[override]
         self, sep: "str | None" = None, maxsplit: int = -1
