@@ -69,13 +69,14 @@ def test_compiled_match_event_concurrent_fifo_eviction(monkeypatch):
     idle = WildcardChart.idle
     barrier = threading.Barrier(8)
     errors: list[BaseException] = []
+    match_counts: list[int] = []
 
     def worker(tid: int) -> None:
         try:
             barrier.wait(timeout=5)
             for idx in range(250):
                 matched = compiled.match_event(idle, f"done.invoke.t{tid}_{idx}")
-                assert len(matched) == 1
+                match_counts.append(len(matched))
         except BaseException as exc:  # pragma: no cover
             errors.append(exc)
 
@@ -91,6 +92,7 @@ def test_compiled_match_event_concurrent_fifo_eviction(monkeypatch):
         sys.setswitchinterval(prev_interval)
 
     assert not errors
+    assert match_counts == [1] * (8 * 250)
     assert len(compiled._event_match_cache) <= 4
 
 
