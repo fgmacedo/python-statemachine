@@ -14,6 +14,7 @@ from statemachine.dispatcher import attr_method
 from statemachine.dispatcher import callable_method
 from statemachine.event_data import BASE_DI_ATTRS
 from statemachine.event_data import CONFIG_DI_ATTRS
+from statemachine.event_data import EMPTY_KWARGS
 from statemachine.event_data import DispatchContext
 from statemachine.event_data import EventData
 from statemachine.exceptions import InvalidDefinition
@@ -236,6 +237,42 @@ class TestCompiledContextPlanEquivalence:
         ext = ctx.build_extended_kwargs()
         assert ext["previous_configuration"] == ctx.previous_configuration
         assert ext["new_configuration"] == ctx.new_configuration
+
+        ctx.set_transition(tr)
+        assert ctx.get_event_data() is ed1
+
+        ctx.set_payload(sm._bind_event(next(iter(tr.events))), (), EMPTY_KWARGS)
+        ctx.get_trigger_data().kwargs["added"] = 99
+        assert EMPTY_KWARGS == {}
+        assert ctx.kwargs == {"added": 99}
+
+        ctx.reset_payload()
+        ctx.set_transition(tr)
+        ctx.get_trigger_data().kwargs["added_eventless"] = 123
+        assert EMPTY_KWARGS == {}
+        assert ctx.kwargs == {"added_eventless": 123}
+
+    def test_keyword_only_parameter_order_does_not_collide_in_plan_cache(self):
+        class KwOrderSM(StateChart):
+            s1 = State(initial=True)
+            s2 = State()
+            go1 = s1.to(s2, on="cb_ab")
+            go2 = s2.to(s1, on="cb_ba")
+
+            def cb_ab(self, *, a="def_a", b="def_b"):
+                return (a, b)
+
+            def cb_ba(self, *, b="def_b", a="def_a"):
+                return (a, b)
+
+        sm = KwOrderSM()
+        assert sm.go1("excess", a="A", b="B") == ("def_a", "B")
+        assert sm.go2("excess", a="A", b="B") == ("A", "def_b")
+
+    def test_event_data_kwargs_derived_from_base_di_attrs(self):
+        from statemachine.event import _event_data_kwargs
+
+        assert _event_data_kwargs == (BASE_DI_ATTRS | {"event_data"})
 
 
 class TestCallbackSpecListMaterializeThreadSafety:

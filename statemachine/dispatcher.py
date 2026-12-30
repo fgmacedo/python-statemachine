@@ -4,7 +4,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import partial
 from functools import reduce
+from inspect import CO_COROUTINE
+from inspect import isawaitable
+from inspect import iscoroutine
 from operator import attrgetter
+from types import FunctionType
+from types import MethodType
 from typing import TYPE_CHECKING
 from typing import Any
 from weakref import ProxyTypes
@@ -63,7 +68,7 @@ class Listener:
         if kind.__dir__ is object.__dir__ and kind not in ProxyTypes:
             if mro_attrs is None:
                 mro_attrs = (
-                    set().union(*(c.__dict__.keys() for c in kind.__mro__[:-1])) | _OBJECT_ATTRS
+                    set().union(*(tuple(c.__dict__) for c in kind.__mro__[:-1])) | _OBJECT_ATTRS
                 )
             try:
                 inst_dict = object.__getattribute__(obj, "__dict__")
@@ -302,12 +307,30 @@ class Listeners:
             yield from attr_matches
 
 
+def _is_native_coroutine_fn(fn: Any) -> bool:
+    target = fn.__func__ if type(fn) is MethodType else fn
+    return type(target) is FunctionType and bool(target.__code__.co_flags & CO_COROUTINE)
+
+
+def _wrap_awaitable_ctx_invoker(
+    invoker: Callable[[Any, Any], Any],
+) -> Callable[[Any, Any], Any]:
+    def _invoke_ensuring_coroutine(fn: Any, ctx: Any) -> Any:
+        val = invoker(fn, ctx)
+        if not iscoroutine(val) and isawaitable(val):
+            return _await_value(val)
+        return val
+
+    return _invoke_ensuring_coroutine
+
+
 class _CompiledCallback:
     """Callable wrapper backed by a :class:`CompiledContextPlan` for fast engine dispatch."""
 
     __slots__ = (
         "_fn",
         "_plan",
+        "_ctx_invoker",
         "__name__",
         "_doc",
         "is_coroutine",
@@ -318,6 +341,11 @@ class _CompiledCallback:
     def __init__(self, fn: Callable, plan: CompiledContextPlan, is_coroutine: bool) -> None:
         self._fn = fn
         self._plan = plan
+        self._ctx_invoker = (
+            _wrap_awaitable_ctx_invoker(plan.ctx_invoker)
+            if (is_coroutine and not _is_native_coroutine_fn(fn))
+            else plan.ctx_invoker
+        )
         meta = fn.func if isinstance(fn, partial) else fn
         self.__name__ = meta.__name__
         self._doc = meta.__doc__
@@ -332,7 +360,14 @@ class _CompiledCallback:
         return self._doc
 
     def __call__(self, /, *args: Any, **kwargs: Any) -> Any:
-        return self._plan.direct_invoker(self._fn, args, kwargs)
+        val = self._plan.direct_invoker(self._fn, args, kwargs)
+        if self.is_coroutine and not iscoroutine(val) and isawaitable(val):
+            return _await_value(val)
+        return val
+
+
+async def _await_value(val: Any) -> Any:
+    return await val
 
 
 def _invoke_attr(cb: "_AttrCallback", _ctx: Any) -> Any:

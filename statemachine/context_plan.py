@@ -31,7 +31,7 @@ _P_DI_CONFIG = 4
 
 _MISSING: Any = object()
 _ParamSpec = tuple[int, str, Any]
-_ContextPlanKey = tuple[frozenset[str], frozenset[str], str | None]
+_ContextPlanKey = tuple[tuple[Parameter, ...], frozenset[str], frozenset[str], str | None]
 
 
 def _invoke_noargs(fn: Callable[..., Any], _ctx: Any) -> Any:
@@ -427,7 +427,7 @@ def compile_context_plan(
     event_data_attr: str | None = "event_data",
 ) -> CompiledContextPlan:
     """Return a cached :class:`CompiledContextPlan` for ``adapter`` and the given DI attributes."""
-    key: _ContextPlanKey = (di_attrs, config_attrs, event_data_attr)
+    key: _ContextPlanKey = (adapter._params_tuple, di_attrs, config_attrs, event_data_attr)
     entries = _PLAN_CACHE.get(adapter)
     if entries is not None:
         plan = entries.get(key)

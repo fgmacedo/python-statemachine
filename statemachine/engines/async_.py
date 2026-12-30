@@ -496,6 +496,7 @@ class AsyncEngine(BaseEngine):
         token = _running_engine.set(self)
         try:
             took_events = True
+            yield_before_external = False
             while took_events and self.running:
                 self.clear_cache()
                 if self._compiled.has_eventless or (
@@ -513,8 +514,10 @@ class AsyncEngine(BaseEngine):
                     break
 
                 took_external_events, first_result = await self._take_due_external_event(
-                    first_result, macrostep
+                    first_result, macrostep, yield_before_pop=yield_before_external
                 )
+                if took_external_events:
+                    yield_before_external = True
                 took_events = took_events or took_external_events
 
             macrostep.answer()
@@ -556,6 +559,19 @@ class AsyncEngine(BaseEngine):
             return caller_future.result()
         return result
 
+    async def _select_macrostep_transitions(
+        self, has_eventless: bool
+    ) -> "tuple[OrderedSet[Transition], TriggerData | None]":
+        if has_eventless:
+            eventless_trigger = TriggerData(self.sm, event=None)
+            enabled = await self.select_eventless_transitions(eventless_trigger)
+            if enabled:
+                return enabled, eventless_trigger
+        if self.internal_queue.is_empty():
+            return _EMPTY_TRANSITIONS, None
+        internal_event = self.internal_queue.pop()
+        return await self.select_transitions(internal_event), internal_event
+
     async def _run_macrostep(self) -> bool:
         """Take eventless transitions and internal events until neither enables a transition.
 
@@ -570,24 +586,29 @@ class AsyncEngine(BaseEngine):
                 self._log_id,
                 self._macrostep_count,
             )
-
             self.clear_cache()
-            if has_eventless:
-                internal_event = TriggerData(self.sm, event=None)
-                enabled_transitions = await self.select_eventless_transitions(internal_event)
-            else:
-                enabled_transitions = _EMPTY_TRANSITIONS
+            enabled_transitions, internal_event = await self._select_macrostep_transitions(
+                has_eventless
+            )
+            if internal_event is None:
+                return took_events
             if not enabled_transitions:
-                if self.internal_queue.is_empty():
+                continue
+            if took_events:
+                await asyncio.sleep(0)
+                if not self.running:
                     return took_events
-                internal_event = self.internal_queue.pop()
-                enabled_transitions = await self.select_transitions(internal_event)
-            if enabled_transitions:
-                self._debug("%s Enabled transitions: %s", self._log_id, enabled_transitions)
-                took_events = True
-                await self.microstep(list(enabled_transitions), internal_event)
+            self._debug("%s Enabled transitions: %s", self._log_id, enabled_transitions)
+            took_events = True
+            await self.microstep(list(enabled_transitions), internal_event)
 
-    async def _take_due_external_event(self, first_result, macrostep: "_MacrostepCaller"):
+    async def _take_due_external_event(
+        self,
+        first_result,
+        macrostep: "_MacrostepCaller",
+        *,
+        yield_before_pop: bool = False,
+    ):
         """Take the external event at the head of the queue, if it is due.
 
         One at a time, so the macrostep that follows runs the internal events and eventless
@@ -598,9 +619,9 @@ class AsyncEngine(BaseEngine):
         of the first event that enabled a transition.
         """
         self._debug("%s Macrostep %d: external queue", self._log_id, self._macrostep_count)
-        if self._lock_waiters and not self.external_queue.is_empty():
+        if (yield_before_pop or self._lock_waiters) and not self.external_queue.is_empty():
             await asyncio.sleep(0)
-        if self.external_queue.is_empty():
+        if not self.running or self.external_queue.is_empty():
             return False, first_result
 
         self.clear_cache()

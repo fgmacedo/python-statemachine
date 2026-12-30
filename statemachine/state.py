@@ -32,7 +32,6 @@ if TYPE_CHECKING:
 
 _state_token_gen = count(1)
 _next_state_token = _state_token_gen.__next__
-_SEALED_EMPTY_TRANSITIONS = TransitionList._from_list([])
 _BLUEPRINT_HELPERS: Any = None
 
 
@@ -122,6 +121,34 @@ def _build_history_stub(bp: "HistoryBlueprint", parent: "State") -> "HistoryStat
     return hist_stub
 
 
+def _resolve_nested_body_options(bases: tuple[type, ...], kwargs: dict[str, Any]) -> Any:
+    (
+        _read_body_blueprint,
+        body_options_cls,
+        opt_default,
+        opt_initial,
+        opt_parallel,
+        opt_parallel_initial,
+    ) = _get_blueprint_helpers()
+    if len(bases) == 1 and bases[0] is State.Compound:
+        if not kwargs:
+            return opt_default
+        if len(kwargs) == 1 and kwargs.get("initial") is True:
+            return opt_initial
+        return body_options_cls(**kwargs)
+    if len(bases) == 1 and bases[0] is State.Parallel:
+        if not kwargs:
+            return opt_parallel
+        if len(kwargs) == 1 and kwargs.get("initial") is True:
+            return opt_parallel_initial
+        return body_options_cls(**{"parallel": True, **kwargs})
+    inherited_kwargs: dict[str, Any] = {}
+    for base in bases:
+        inherited_kwargs.update(getattr(base, "_factory_kwargs", {}))
+    inherited_kwargs.update(kwargs)
+    return body_options_cls(**inherited_kwargs)
+
+
 class NestedStateFactory(type):
     @classmethod
     def __prepare__(mcs, _name, _bases, /, **kwargs):  # type: ignore[override]
@@ -137,37 +164,9 @@ class NestedStateFactory(type):
             new_cls._factory_kwargs = kwargs  # type: ignore [attr-defined]
             return new_cls  # type: ignore [return-value]
 
-        (
-            read_body_blueprint,
-            body_options_cls,
-            opt_default,
-            opt_initial,
-            opt_parallel,
-            opt_parallel_initial,
-        ) = _get_blueprint_helpers()
-
+        read_body_blueprint = _get_blueprint_helpers()[0]
         scope = pop_body_scope(attrs)
-
-        if len(bases) == 1 and bases[0] is State.Compound:
-            if not kwargs:
-                options = opt_default
-            elif len(kwargs) == 1 and kwargs.get("initial") is True:
-                options = opt_initial
-            else:
-                options = body_options_cls(**kwargs)
-        elif len(bases) == 1 and bases[0] is State.Parallel:
-            if not kwargs:
-                options = opt_parallel
-            elif len(kwargs) == 1 and kwargs.get("initial") is True:
-                options = opt_parallel_initial
-            else:
-                options = body_options_cls(parallel=True, **kwargs)
-        else:
-            inherited_kwargs: dict = {}
-            for base in bases:
-                inherited_kwargs.update(getattr(base, "_factory_kwargs", {}))
-            inherited_kwargs.update(kwargs)
-            options = body_options_cls(**inherited_kwargs)
+        options = _resolve_nested_body_options(bases, kwargs)
 
         shell_token = _next_state_token()
         blueprint, _ = read_body_blueprint(
@@ -707,7 +706,7 @@ class _NestedStateShell(State):
         if token is None:
             token = bp.token if bp.token is not None else id(self)
         self._token = token
-        self.transitions = _SEALED_EMPTY_TRANSITIONS
+        self.transitions = TransitionList._from_list([])
         self.document_order = 0
         self._hash = id(self)
         if parent is not None:

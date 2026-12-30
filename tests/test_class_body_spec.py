@@ -963,7 +963,7 @@ class TestNamespaceAndCallbacks:
         assert TopHistReachable.initial_state.id == "off"
 
     def test_read_body_blueprint_reuses_tokenless_io_state_blueprint(self):
-        from statemachine.blueprint import _all_descendant_tokens
+        from statemachine.blueprint import _collect_bp_descendant_tokens
         from statemachine.blueprint import read_body_blueprint
         from statemachine.io import create_machine_class_from_definition
 
@@ -984,13 +984,52 @@ class TestNamespaceAndCallbacks:
             validate_trap_states=False,
         )
         io_outer_bp = IOBase.__blueprint__.root.states[0]
-        assert _all_descendant_tokens(io_outer_bp) == set()
+        tokens: set[int] = set()
+        _collect_bp_descendant_tokens(io_outer_bp, tokens)
+        assert tokens == set()
         stub_io_outer = State()
         stub_io_outer._blueprint = io_outer_bp
         bp_reused, _ = read_body_blueprint(
             state_id="__root__", attrs={"outer": stub_io_outer}, nested=False
         )
         assert bp_reused.states[0].id == "outer"
+
+    def test_nested_shell_transitions_mutation_does_not_leak_across_classes(self):
+        class FirstChart(StateChart):
+            class comp(State.Compound, initial=True):
+                a = State(initial=True)
+                b = State()
+                step = a.to(b)
+
+            done = State(final=True)
+            comp.transitions.add_transitions(comp.to(done))
+            finish = comp.to(done)
+
+        class SecondChart(StateChart):
+            class comp(State.Compound, initial=True):
+                x = State(initial=True)
+                y = State(final=True)
+                go = x.to(y)
+
+        sm1 = FirstChart()
+        sm1.finish()
+        assert sm1.done.is_active
+
+        sm2 = SecondChart()
+        sm2.go()
+        assert "y" in sm2.configuration_values
+
+    def test_state_parallel_accepts_explicit_parallel_kwarg(self):
+        class ExplicitParallelChart(StateChart):
+            class par(State.Parallel, parallel=True, initial=True):
+                class r1(State.Compound):
+                    a = State(initial=True)
+
+                class r2(State.Compound):
+                    b = State(initial=True)
+
+        sm = ExplicitParallelChart()
+        assert {"par", "r1", "a", "r2", "b"} == set(sm.configuration_values)
 
     async def test_states_collection_named_like_protected_api_does_not_overwrite_method(
         self, sm_runner

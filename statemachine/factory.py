@@ -376,16 +376,19 @@ class StateMachineMetaclass(type):
         for base in cls.__mro__:
             if base is object or base.__module__ in ("typing", "statemachine.statemachine"):
                 continue
-            for key in base.__dict__:
+            for key in tuple(base.__dict__):
                 if key not in protected and key.startswith(_CONVENTION_PREFIXES):
                     return True
         return False
+
+    def _snapshot_mro_attrs(cls) -> frozenset[str]:
+        return frozenset().union(*(tuple(c.__dict__) for c in cls.__mro__))
 
     def _get_mro_attrs(cls) -> frozenset[str]:
         cached: "frozenset[str] | None" = cls.__dict__.get("_cached_mro_attrs")
         if cached is not None:
             return cached
-        mro_attrs: frozenset[str] = frozenset().union(*(c.__dict__.keys() for c in cls.__mro__))
+        mro_attrs = cls._snapshot_mro_attrs()
         type.__setattr__(cls, "_cached_mro_attrs", mro_attrs)
         return mro_attrs
 
@@ -423,7 +426,7 @@ class StateMachineMetaclass(type):
             type.__setattr__(cls, "_all_conventional_names", all_conv_names)
 
     def _refresh_mro_attrs_cache(cls, conventional_names: "frozenset[str] | None" = None) -> None:
-        mro_attrs: frozenset[str] = frozenset().union(*(c.__dict__.keys() for c in cls.__mro__))
+        mro_attrs = cls._snapshot_mro_attrs()
         type.__setattr__(cls, "_cached_mro_attrs", mro_attrs)
         conv_names = (
             cls._all_conventional_names if conventional_names is None else conventional_names
@@ -432,7 +435,7 @@ class StateMachineMetaclass(type):
             cls.__dir__ is not object.__dir__
             or cls._non_convention_specs
             or cls._scoped_specs
-            or ((cls._get_mro_attrs() - cls._protected_attrs) & conv_names)
+            or ((mro_attrs - cls._protected_attrs) & conv_names)
         )
         type.__setattr__(cls, "_has_class_callbacks", has_cbs)
 

@@ -163,7 +163,8 @@ class TestStructuralHotPathInvariants:
         first = sm.toggle
         second = sm.toggle
         assert first is second
-        assert sm.__dict__["toggle"] is first
+        assert "toggle" not in sm.__dict__
+        assert sm._bound_events["toggle"] is first
 
     def test_class_caches_stay_bounded_and_dispatch_context_releases_payloads(self):
         class StartOverrideSC(StateChart):
@@ -206,11 +207,39 @@ class TestStructuralHotPathInvariants:
                 gc.enable()
 
 
+class _NoArgsCallbacksCompoundSC(StateChart):
+    atomic_configuration_update = True
+
+    class outer(State.Compound, initial=True):
+        class inner(State.Compound, initial=True):
+            leaf = State(initial=True)
+
+    standby = State()
+    leave = outer.inner.leaf.to(standby, before="on_step", on="on_step", after="on_step")
+    reenter = standby.to(outer, before="on_step", on="on_step", after="on_step")
+
+    def on_step(self) -> None:
+        pass
+
+    def on_exit_leaf(self) -> None:
+        pass
+
+    def on_enter_leaf(self) -> None:
+        pass
+
+
 class TestHotPathCallBudgets:
     def test_flat_toggle_call_budget(self):
         sm = _FlatToggleSC()
         calls = _package_calls_per_op(sm.toggle, iterations=200)
         assert 5.0 <= calls <= 22.0, f"Flat toggle regressed to {calls:.1f} package calls/event"
+
+    def test_noargs_callbacks_and_bound_plan_cache_budget(self):
+        sm = _NoArgsCallbacksCompoundSC()
+        calls = _package_calls_per_op(lambda: (sm.leave(), sm.reenter()), iterations=150)
+        assert 35.0 <= calls <= 76.0, (
+            f"Zero-arg callback / bound-plan fast path regressed to {calls:.1f} calls/cycle"
+        )
 
     def test_di_payload_call_budget(self):
         sm = _DIPayloadSC()

@@ -67,7 +67,6 @@ __all__ = [
     "_BodyNamespace",
     "current_body_scope",
     "has_statechart_declarations",
-    "iter_blueprint_declarations",
     "merge_mro_blueprints",
     "next_scope_id",
     "pop_body_scope",
@@ -339,28 +338,6 @@ def has_statechart_declarations(attrs: Mapping[str, Any]) -> bool:
     )
 
 
-def iter_blueprint_declarations(
-    node: StateBlueprint, *, is_root: bool = True
-) -> Iterable[tuple[str, str, "str | None"]]:
-    """Yield ``(kind, attr_name, target_id)`` for class-body declarations under ``node``."""
-    for st in node.states:
-        if not st.from_enum:
-            yield ("State", st.id, st.id)
-        yield from iter_blueprint_declarations(st, is_root=False)
-    if is_root:
-        for hist in node.history:
-            yield ("History state", hist.id, None)
-    for alias, _ref in node.state_aliases:
-        yield ("State alias", alias, None)
-    for ev in node.events:
-        yield ("Event", ev.id, ev.id)
-    for alias, eid in node.event_aliases:
-        yield ("Event", alias, eid)
-    for t in node.transitions:
-        for eid in t.events:
-            yield ("Event", eid, eid)
-
-
 def _ref_for_state(state: State, known_tokens: Container[int] = ()) -> StateRef:
     path = state._blueprint_path
     if path is not None:
@@ -626,12 +603,6 @@ def _collect_bp_descendant_tokens(bp: StateBlueprint, target: set[int]) -> None:
     for hist in bp.history:
         if hist.token is not None:
             target.add(hist.token)
-
-
-def _all_descendant_tokens(bp: StateBlueprint) -> set[int]:
-    tokens: set[int] = set()
-    _collect_bp_descendant_tokens(bp, tokens)
-    return tokens
 
 
 class StateBodyOptions(NamedTuple):

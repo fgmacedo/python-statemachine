@@ -414,6 +414,43 @@ class SyncEngine(BaseEngine):
             return candidates[0]
         return self._match_candidates(candidates, bound_event, registry, args, kwargs)
 
+    def _ensure_direct_ctx(
+        self,
+        bound_event: Event,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> DispatchContext:
+        ctx = self._ensure_ctx()
+        if ctx.event is not bound_event:
+            ctx.set_payload(bound_event, args, kwargs)
+        return ctx
+
+    def _candidate_matches(
+        self,
+        transition: Transition,
+        bound_event: Event,
+        registry: "dict[str, CallbacksExecutor]",
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        ctx: "DispatchContext | None",
+    ) -> "tuple[bool, DispatchContext | None]":
+        val_exec = registry.get(transition.validators.key)
+        cond_exec = registry.get(transition.cond.key)
+        if val_exec is None and cond_exec is None:
+            return True, ctx
+        if (val_exec is None or val_exec.can_call_noargs) and (
+            cond_exec is None or cond_exec.can_call_noargs
+        ):
+            if val_exec is not None:
+                val_exec.call_noargs(bound_event.id, None)
+            return cond_exec is None or cond_exec.all_noargs(self._on_error_handler()), ctx
+        if ctx is None:
+            ctx = self._ensure_direct_ctx(bound_event, args, kwargs)
+        ctx.set_transition(transition)
+        if val_exec is not None:
+            val_exec.call_ctx(ctx, None)
+        return cond_exec is None or cond_exec.all_ctx(ctx, self._on_error_handler()), ctx
+
     def _match_candidates(
         self,
         candidates: "tuple[Transition, ...]",
@@ -422,28 +459,12 @@ class SyncEngine(BaseEngine):
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> "Transition | None":
-        event_str = bound_event.id
         ctx: DispatchContext | None = None
         for transition in candidates:
-            val_exec = registry.get(transition.validators.key)
-            cond_exec = registry.get(transition.cond.key)
-            if val_exec is None and cond_exec is None:
-                return transition
-            if (val_exec is None or val_exec.can_call_noargs) and (
-                cond_exec is None or cond_exec.can_call_noargs
-            ):
-                if val_exec is not None:
-                    val_exec.call_noargs(event_str, None)
-                if cond_exec is None or cond_exec.all_noargs(self._on_error_handler()):
-                    return transition
-                continue
-            if ctx is None:
-                ctx = self._ensure_ctx()
-                ctx.set_payload(bound_event, args, kwargs)
-            ctx.set_transition(transition)
-            if val_exec is not None:
-                val_exec.call_ctx(ctx, None)
-            if cond_exec is None or cond_exec.all_ctx(ctx, self._on_error_handler()):
+            matched, ctx = self._candidate_matches(
+                transition, bound_event, registry, args, kwargs, ctx
+            )
+            if matched:
                 return transition
         return None
 
@@ -483,7 +504,12 @@ class SyncEngine(BaseEngine):
         kwargs: dict[str, Any],
     ) -> Any:
         self.clear_cache()
-        td = bound_event.build_trigger(*args, machine=self.sm, **kwargs)
+        ctx = self._ctx
+        td = (
+            ctx.trigger_data
+            if (ctx is not None and ctx.event is bound_event and ctx.trigger_data is not None)
+            else bound_event.build_trigger(*args, machine=self.sm, **kwargs)
+        )
         try:
             return self.microstep(transitions, td)
         except Exception:
@@ -785,8 +811,7 @@ class SyncEngine(BaseEngine):
         def _get_ctx() -> DispatchContext:
             nonlocal ctx
             if ctx is None:
-                ctx = self._ensure_ctx()
-                ctx.set_payload(bound_event, args, kwargs)
+                ctx = self._ensure_direct_ctx(bound_event, args, kwargs)
             return ctx
 
         try:

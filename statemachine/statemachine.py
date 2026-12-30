@@ -201,15 +201,14 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         start_values = (
             [start_value] if start_value is not None else list(self.start_configuration_values)
         )
-        inst_dict: dict[str, Any] = object.__getattribute__(self, "__dict__")
-        inst_dict["model"] = resolved_model
-        inst_dict["history_values"] = {}
-        inst_dict["state_field"] = state_field
-        inst_dict["start_configuration_values"] = start_values
-        inst_dict["_callbacks"] = CallbacksRegistry()
-        inst_dict["_listeners"] = {}
-        inst_dict["_bound_events"] = {}
-        inst_dict["_config"] = self._build_configuration()
+        self.model = resolved_model
+        self.history_values = {}
+        self.state_field = state_field
+        self.start_configuration_values = start_values
+        self._callbacks = CallbacksRegistry()
+        self._listeners = {}
+        self._bound_events = {}
+        self._config = self._build_configuration()
 
         all_listeners: list[object] = (
             self._resolve_class_listeners(**kwargs) if self._class_listeners else []
@@ -222,7 +221,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         # for async code, the user should manually call `await sm.activate_initial_state()`
         # after state machine creation.
         engine = self._get_engine()
-        inst_dict["_engine"] = engine
+        self._engine = engine
         engine.start(**kwargs)
 
     def _get_engine(self):
@@ -275,8 +274,8 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
                     inst_dict[alias] = instance_states[state.value]
         return Configuration(
             instance_states=instance_states,
-            model=inst_dict["model"],
-            state_field=inst_dict["state_field"],
+            model=self.model,
+            state_field=self.state_field,
             states_map=smap,
         )
 
@@ -317,9 +316,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
     def __getstate__(self):
         inst_dict: dict[str, Any] = object.__getattribute__(self, "__dict__")
-        state = {
-            k: v for k, v in inst_dict.items() if not isinstance(v, (InstanceState, BoundEvent))
-        }
+        state = {k: v for k, v in inst_dict.items() if not isinstance(v, InstanceState)}
         del state["_callbacks"]
         del state["_config"]
         del state["_engine"]
@@ -604,10 +601,8 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
             return cached
         declared = self.__class__._events.get(event)
         if declared is not None:
-            bound = cast(BoundEvent, declared.__get__(self, None))
-            self._bound_events[bound.id] = bound
-            return bound
-        return cast(BoundEvent, event.__get__(self, None))
+            return declared.__get__(self, None)
+        return event.__get__(self, None)
 
     @property
     def allowed_events(self) -> "list[Event]":

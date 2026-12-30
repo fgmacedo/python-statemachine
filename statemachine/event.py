@@ -7,6 +7,7 @@ from uuid import uuid4
 from ._body_scope import EventCallbackAttachment
 from ._body_scope import current_body_scope
 from .callbacks import CallbackGroup
+from .event_data import BASE_DI_ATTRS
 from .event_data import TriggerData
 from .exceptions import InvalidDefinition
 from .i18n import _
@@ -54,16 +55,7 @@ def _event_match_parts(eid: str) -> tuple[str, str]:
     return stripped, f"{stripped}." if stripped else ""
 
 
-_event_data_kwargs = {
-    "event_data",
-    "machine",
-    "event",
-    "model",
-    "transition",
-    "state",
-    "source",
-    "target",
-}
+_event_data_kwargs: frozenset[str] = BASE_DI_ATTRS | {"event_data"}
 
 
 def raise_delayed_internal(event_id: str):
@@ -236,14 +228,23 @@ class Event(AddCallbacksMixin, str):
         """
         if instance is None:
             return self
-        bound = BoundEvent(
+        cls_events = getattr(instance.__class__, "_events", None)
+        if self._has_real_id and cls_events is not None and cls_events.get(self.id) is self:
+            bound_events: dict[str, BoundEvent] = instance._bound_events
+            bound = bound_events.get(self.id)
+            if bound is None:
+                bound = BoundEvent(
+                    id=self.id,
+                    name=self.name,
+                    delay=self.delay,
+                    internal=self.internal,
+                    _sm=instance,
+                )
+                bound_events[self.id] = bound
+            return bound
+        return BoundEvent(
             id=self.id, name=self.name, delay=self.delay, internal=self.internal, _sm=instance
         )
-        if self._has_real_id:
-            inst_dict: dict[str, Any] = object.__getattribute__(instance, "__dict__")
-            if self.id not in inst_dict and getattr(type(instance), self.id, None) is self:
-                inst_dict[self.id] = bound
-        return bound
 
     def put(self, *args, send_id: "str | None" = None, **kwargs):
         sm = self._sm

@@ -148,6 +148,8 @@ class DispatchContext:
         "state",
         "source",
         "target",
+        "_phase_target",
+        "_phase_source",
         "args",
         "kwargs",
         "previous_configuration",
@@ -155,6 +157,7 @@ class DispatchContext:
         "has_configs",
         "trigger_data",
         "_event_data",
+        "_event_data_cache",
     )
 
     def __init__(self, machine: "StateChart") -> None:
@@ -166,6 +169,8 @@ class DispatchContext:
         self.state: Any = None
         self.source: Any = None
         self.target: Any = None
+        self._phase_target: "State | None" = None
+        self._phase_source: "State | None" = None
         self.args: tuple[Any, ...] = ()
         self.kwargs: dict[str, Any] = EMPTY_KWARGS
         self.previous_configuration: Any = None
@@ -173,6 +178,7 @@ class DispatchContext:
         self.has_configs: bool = False
         self.trigger_data: "TriggerData | None" = None
         self._event_data: "EventData | None" = None
+        self._event_data_cache: "dict[tuple[int, int, int], EventData] | None" = None
 
     def set_payload(
         self,
@@ -187,6 +193,7 @@ class DispatchContext:
         self.kwargs = kwargs
         self.trigger_data = None
         self._event_data = None
+        self._event_data_cache = None
         self.has_configs = False
 
     def reset_payload(self) -> None:
@@ -197,23 +204,28 @@ class DispatchContext:
         self.state = None
         self.source = None
         self.target = None
+        self._phase_target = None
+        self._phase_source = None
         self.args = ()
         self.kwargs = EMPTY_KWARGS
         self.trigger_data = None
         self._event_data = None
+        self._event_data_cache = None
         self.previous_configuration = None
         self.new_configuration = None
         self.has_configs = False
 
     def set_from_trigger(self, td: TriggerData) -> None:
         """Populate event and payload slots from an already-queued :class:`TriggerData`."""
-        ev = td.event
-        self.event = ev
-        self.event_str = str(ev) if ev is not None else None
+        if td is not self.trigger_data:
+            ev = td.event
+            self.event = ev
+            self.event_str = str(ev) if ev is not None else None
+            self.trigger_data = td
+            self._event_data = None
+            self._event_data_cache = None
         self.args = td.args
         self.kwargs = td.kwargs
-        self.trigger_data = td
-        self._event_data = None
         self.has_configs = False
 
     def set_transition(
@@ -225,6 +237,8 @@ class DispatchContext:
     ) -> None:
         """Update ``transition``, ``state``, ``source``, and ``target`` for the active phase."""
         self.transition = transition
+        self._phase_target = target
+        self._phase_source = source
         st = transition.source
         src = st
         tgt = transition.target
@@ -245,22 +259,37 @@ class DispatchContext:
         td = self.trigger_data
         if td is None:
             ev = self.event
+            kw = {} if self.kwargs is EMPTY_KWARGS else self.kwargs
             if ev is not None:
-                td = ev.build_trigger(*self.args, machine=self.machine, **self.kwargs)
+                td = ev.build_trigger(*self.args, machine=self.machine, **kw)
             else:
-                td = TriggerData(self.machine, event=None, args=self.args, kwargs=self.kwargs)
+                td = TriggerData(self.machine, event=None, args=self.args, kwargs=kw)
             self.trigger_data = td
+            self.args = td.args
+            self.kwargs = td.kwargs
         return td
 
     def get_event_data(self) -> EventData:
         """Return or lazily construct the :class:`EventData` for the active transition phase."""
         ed = self._event_data
-        if ed is None:
-            ed = EventData(trigger_data=self.get_trigger_data(), transition=self.transition)
-            ed.state = self.state
-            ed.source = self.source
-            ed.target = self.target
-            self._event_data = ed
+        if ed is not None:
+            return ed
+        cache = self._event_data_cache
+        key = (id(self.transition), id(self._phase_target), id(self._phase_source))
+        if cache is not None:
+            ed = cache.get(key)
+            if ed is not None:
+                self._event_data = ed
+                return ed
+        else:
+            cache = {}
+            self._event_data_cache = cache
+        ed = EventData(trigger_data=self.get_trigger_data(), transition=self.transition)
+        ed.state = self.state
+        ed.source = self.source
+        ed.target = self.target
+        cache[key] = ed
+        self._event_data = ed
         return ed
 
     def build_extended_kwargs(self) -> dict[str, Any]:

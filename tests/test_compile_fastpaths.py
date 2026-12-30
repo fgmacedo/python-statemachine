@@ -2,7 +2,6 @@ import gc
 import pickle
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from enum import Enum
 
 import pytest
 from statemachine._body_scope import _active_scopes
@@ -16,7 +15,6 @@ from statemachine.blueprint import StateChartBlueprint
 from statemachine.blueprint import StatePathRef
 from statemachine.blueprint import TransitionBlueprint
 from statemachine.blueprint import _state_to_blueprint
-from statemachine.blueprint import iter_blueprint_declarations
 from statemachine.callback_names import ambiguous_callback_names
 from statemachine.callback_names import check_callback_names
 from statemachine.callback_names import scoped_ambiguous_callback_names
@@ -30,11 +28,9 @@ from statemachine.callbacks import CallbackGroup
 from statemachine.callbacks import CallbackSpecList
 from statemachine.compiler import compile_blueprint
 from statemachine.exceptions import InvalidDefinition
-from statemachine.exceptions import NameClashWarning
 from statemachine.factory import root_state
 from statemachine.graph import visit_connected_states
 from statemachine.model import Model
-from statemachine.states import States
 from statemachine.transition import Transition
 
 from statemachine import Event
@@ -229,31 +225,6 @@ class TestBlueprintAndMroFastPaths:
         sm = ErrSM()
         sm.send("error.boom")
         assert sm.b.is_active
-
-    def test_iter_blueprint_declarations_covers_all_kinds(self):
-        class Kind(Enum):
-            idle = 1
-            done = 2
-
-        with pytest.warns(NameClashWarning):
-
-            class SM(StateChart):
-                states = States.from_enum(Kind, initial=Kind.idle, final=Kind.done)
-                h = HistoryState()
-
-                class sub(State.Compound):
-                    inner = State(initial=True)
-                    step = inner.to.itself()
-
-                inner_ref = sub.inner
-                aliased = Event(states.idle.to(sub), id="enter_sub")
-                finish = sub.to(states.done)
-                default_h = h.to(states.idle)
-                send = sub.to.itself()
-
-        decls = list(iter_blueprint_declarations(SM.__own_blueprint__))
-        kinds = {d[0] for d in decls}
-        assert {"State", "History state", "State alias", "Event"} <= kinds
 
 
 class TestAmbiguousCallbackNamesFastPath:

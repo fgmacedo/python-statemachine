@@ -86,19 +86,12 @@ class Configuration:
     def states(self, new_configuration: "OrderedSet[State]"):
         n = len(new_configuration)
         if n == 1:
-            raw = next(iter(new_configuration)).value
-            resolved = OrderedSet((self._instance_states[raw],))
-            setattr(self._model, self._state_field, raw)
-            self._cache_pair = (raw, resolved)
+            self._write_single(next(iter(new_configuration)).value)
             return
         if n == 0:
-            self._cache_pair = None
-            setattr(self._model, self._state_field, None)
+            self._write_clear()
             return
-        values = OrderedSet(s.value for s in new_configuration)
-        resolved = OrderedSet(self._instance_states[v] for v in values)
-        setattr(self._model, self._state_field, values)
-        self._cache_pair = (values, resolved)
+        self._write_many(OrderedSet(s.value for s in new_configuration))
 
     # -- Incremental mutation (used by the engine) -----------------------------
 
@@ -192,26 +185,34 @@ class Configuration:
             return OrderedSet(raw)
         return OrderedSet([raw])
 
+    def _write_clear(self) -> None:
+        self._cache_pair = None
+        setattr(self._model, self._state_field, None)
+
+    def _write_single(self, raw: Any) -> None:
+        try:
+            resolved = OrderedSet((self._instance_states[raw],))
+        except KeyError:
+            self._cache_pair = None
+            raise InvalidStateValue(raw) from None
+        setattr(self._model, self._state_field, raw)
+        self._cache_pair = (raw, resolved)
+
+    def _write_many(self, values: OrderedSet[Any]) -> None:
+        try:
+            resolved = OrderedSet(self._instance_states[v] for v in values)
+        except KeyError as err:
+            self._cache_pair = None
+            raise InvalidStateValue(err.args[0]) from None
+        setattr(self._model, self._state_field, values)
+        self._cache_pair = (values, resolved)
+
     def _write_to_model(self, values: OrderedSet):
         """Denormalize: ``OrderedSet`` → ``None | scalar | OrderedSet`` for model."""
         n = len(values)
         if n == 0:
-            self._cache_pair = None
-            setattr(self._model, self._state_field, None)
-            return
-        if n == 1:
-            raw = next(iter(values))
-            if not isinstance(raw, MutableSet) and raw not in self._states_map:
-                self._cache_pair = None
-                raise InvalidStateValue(raw)
-            resolved = (
-                OrderedSet((self._instance_states[raw],))
-                if not isinstance(raw, MutableSet)
-                else None
-            )
-            setattr(self._model, self._state_field, raw)
-            self._cache_pair = (raw, resolved) if resolved is not None else None
-            return
-        resolved = OrderedSet(self._instance_states[v] for v in values)
-        setattr(self._model, self._state_field, values)
-        self._cache_pair = (values, resolved)
+            self._write_clear()
+        elif n == 1:
+            self._write_single(next(iter(values)))
+        else:
+            self._write_many(values)

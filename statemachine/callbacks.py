@@ -477,7 +477,7 @@ class CallbackWrapper:
         plan = getattr(callback, "_plan", None)
         if plan is not None:
             self._fn: Any = callback._fn  # type: ignore[attr-defined]
-            self._ctx_invoker: Callable[[Any, "DispatchContext"], Any] = plan.ctx_invoker
+            self._ctx_invoker: Callable[[Any, "DispatchContext"], Any] = callback._ctx_invoker  # type: ignore[attr-defined]
             self._needs_configurations: bool = plan.needs_configurations
         else:
             invoker = getattr(callback, "_ctx_invoker", None)
@@ -544,7 +544,7 @@ class CallbacksExecutor:
     )
 
     def __init__(self):
-        self.items: list[CallbackWrapper] = []
+        self.items: tuple[CallbackWrapper, ...] = ()
         self.items_already_seen: set[str] = set()
         self.can_call_noargs: bool = True
         self.needs_configurations: bool = False
@@ -556,7 +556,7 @@ class CallbacksExecutor:
         return iter(self.items)
 
     def __repr__(self):
-        return f"{type(self).__name__}({self.items!r})"
+        return f"{type(self).__name__}({list(self.items)!r})"
 
     def __str__(self):
         return ", ".join(str(c) for c in self)
@@ -575,7 +575,9 @@ class CallbacksExecutor:
             unique_key=key,
         )
 
-        insort(self.items, wrapper)
+        updated = list(self.items)
+        insort(updated, wrapper)
+        self.items = tuple(updated)
         simple_cond = wrapper._is_unconditional or wrapper._event_cond is not None
         if wrapper._raw_noargs is None or not simple_cond:
             self.can_call_noargs = False

@@ -1,16 +1,20 @@
 import asyncio
 import copy
 import gc
+import inspect
 import logging
 import pickle
+import sys
 import threading
 import weakref
 from queue import Empty
 from time import monotonic
+from unittest import mock
 
 import pytest
 from statemachine.engines.base import EventQueue
 from statemachine.event import BoundEvent
+from statemachine.event_data import EMPTY_KWARGS
 from statemachine.event_data import TriggerData
 from statemachine.exceptions import InvalidDefinition
 from statemachine.exceptions import TransitionNotAllowed
@@ -37,13 +41,26 @@ class FlatStateChart(StateChart):
 
 
 class TestBoundEventCachingAndLifecycle:
-    def test_bound_event_cached_in_instance_dict(self):
+    def test_bound_event_cached_in_bound_events_without_shadowing_class(self):
         sm = FlatToggle()
         first = sm.toggle
         second = sm.toggle
         assert first is second
         assert isinstance(first, BoundEvent)
-        assert object.__getattribute__(sm, "__dict__")["toggle"] is first
+        assert "toggle" not in object.__getattribute__(sm, "__dict__")
+        assert sm._bound_events["toggle"] is first
+
+        with mock.patch.object(FlatToggle, "toggle") as mocked_toggle:
+            mocked_toggle.return_value = "mocked"
+            assert sm.toggle() == "mocked"
+            mocked_toggle.assert_called_once_with()
+        assert sm.current_state_value == "off"
+
+        with mock.patch.object(FlatToggle, "toggle", Event("toggle", delay=25)):
+            assert sm.toggle.delay == 25
+            assert sm._bound_events["toggle"] is first
+
+        assert sm.toggle is first
         sm.toggle()
         assert sm.current_state_value == "on"
 
@@ -61,13 +78,14 @@ class TestBoundEventCachingAndLifecycle:
         gc.collect()
         assert ref() is None
 
-    def test_pickle_and_deepcopy_exclude_bound_events(self):
+    def test_pickle_and_deepcopy_preserve_user_bound_event_attrs(self):
         sm = FlatToggle()
         sm.toggle()
         sm.send("toggle")
         sm.toggle()
+        sm.saved_cb = sm.toggle
         assert sm.current_state_value == "on"
-        assert "toggle" in object.__getattribute__(sm, "__dict__")
+        assert "toggle" not in object.__getattribute__(sm, "__dict__")
         assert "toggle" in sm._bound_events
 
         sm_copy = copy.deepcopy(sm)
@@ -77,12 +95,14 @@ class TestBoundEventCachingAndLifecycle:
         assert sm_unpickled.current_state_value == "on"
         assert sm_copy.toggle is not sm.toggle
         assert sm_unpickled.toggle is not sm.toggle
+        assert hasattr(sm_copy, "saved_cb")
+        assert hasattr(sm_unpickled, "saved_cb")
 
-        sm_copy.toggle()
+        sm_copy.saved_cb()
         assert sm_copy.current_state_value == "off"
         assert sm.current_state_value == "on"
 
-        sm_unpickled.send("toggle")
+        sm_unpickled.saved_cb()
         assert sm_unpickled.current_state_value == "off"
         assert sm.current_state_value == "on"
 
@@ -122,22 +142,38 @@ class TestBoundEventCachingAndLifecycle:
                 sm.send("toggle", machine="custom")
             assert sm.current_state_value == "off"
 
-    def test_non_class_descriptor_events_not_cached_in_inst_dict(self):
+    def test_non_class_descriptor_events_not_cached_in_bound_events(self):
         sm = FlatToggle()
         anon = Event()
         assert anon.__get__(sm, FlatToggle)._sm is sm
-        assert anon.id not in object.__getattribute__(sm, "__dict__")
+        assert anon.id not in sm._bound_events
 
         external = Event("not_on_class")
         bound_ext = external.__get__(sm, FlatToggle)
         assert bound_ext._sm is sm
-        assert "not_on_class" not in object.__getattribute__(sm, "__dict__")
+        assert "not_on_class" not in sm._bound_events
+
+        dup = Event("toggle")
+        bound_dup = dup.__get__(sm, FlatToggle)
+        assert "toggle" not in sm._bound_events
 
         ev = FlatToggle._events["toggle"]
         bound1 = ev.__get__(sm, FlatToggle)
         bound2 = ev.__get__(sm, FlatToggle)
-        assert object.__getattribute__(sm, "__dict__")["toggle"] is bound1
-        assert bound2 is not bound1
+        assert sm._bound_events["toggle"] is bound1
+        assert bound2 is bound1
+        assert bound_dup is not bound1
+
+        class PlainHost:
+            ping = Event("ping")
+
+        host = PlainHost()
+        assert isinstance(host.ping, BoundEvent)
+        assert host.ping._sm is host
+
+        td_empty = sm.toggle.build_trigger(machine=sm)
+        assert td_empty.kwargs == {}
+        assert EMPTY_KWARGS == {}
 
     def test_send_explicit_delay_and_internal_overrides(self):
         class DelayedSM(StateMachine):
@@ -979,3 +1015,473 @@ class TestDirectSyncDispatch:
             assert await sm.send("toggle") == "turned_off"
 
         asyncio.run(run())
+
+
+class TestPublicContractRegressions:
+    async def test_event_data_identity_and_trigger_kwargs_mutation_across_microstep(
+        self, sm_runner
+    ):
+        class MicrostepDataSC(StateChart):
+            s1 = State(initial=True)
+            s2 = State(final=True)
+            go = s1.to(s2, cond="check_go")
+
+            def check_go(self, event_data):
+                event_data.from_cond = "ok"
+                event_data.trigger_data.kwargs["injected_in_cond"] = 1
+                return True
+
+            def before_go(self, event_data):
+                assert event_data.from_cond == "ok"
+                event_data.t0 = 42
+                event_data.trigger_data.kwargs["injected_in_before"] = 2
+                self.ed_before = event_data
+
+            def on_exit_s1(self, event_data):
+                self.ed_exit = event_data
+
+            def on_go(self, event_data, injected_in_cond=0, injected_in_before=0):
+                assert event_data is self.ed_before
+                assert event_data.t0 == 42
+                self.seen_on = (injected_in_cond, injected_in_before)
+
+            def on_enter_s2(self, injected_in_cond=0, injected_in_before=0):
+                self.seen_enter = (injected_in_cond, injected_in_before)
+
+            def after_go(self, event_data, injected_in_before=0):
+                self.ed_after = event_data
+                self.seen_after = injected_in_before
+
+        sm = await sm_runner.start(MicrostepDataSC)
+        await sm_runner.send(sm, "go")
+        assert sm.seen_on == (1, 2)
+        assert sm.seen_enter == (1, 2)
+        assert sm.seen_after == 2
+        assert sm.ed_exit is not sm.ed_before
+        assert sm.ed_after is not sm.ed_before
+
+    def test_direct_sync_event_data_identity_without_final_state_and_parallel_cond_reuse(self):
+        class DirectMicrostepSC(StateChart):
+            s1 = State(initial=True)
+            s2 = State()
+            go = s1.to(s2, cond="check_go") | s2.to(s1)
+
+            def check_go(self, event_data):
+                event_data.from_cond = 7
+                return True
+
+            def before_go(self, event_data):
+                assert event_data.from_cond == 7
+                event_data.t0 = 99
+                event_data.trigger_data.kwargs["extra"] = "hello"
+                self.ed_before = event_data
+
+            def on_go(self, event_data):
+                assert event_data is self.ed_before
+                assert event_data.t0 == 99
+
+            def on_enter_s2(self, extra="missing"):
+                self.seen_enter = extra
+
+        sm = DirectMicrostepSC()
+        sm.go()
+        assert sm.seen_enter == "hello"
+
+        class ParallelParamCondSC(StateChart):
+            class par(State.Parallel, initial=True):
+                class r1(State.Compound):
+                    a1 = State(initial=True)
+                    a2 = State()
+                    step = a1.to(a2, cond="ok_a", on="record_step")
+
+                class r2(State.Compound):
+                    b1 = State(initial=True)
+                    b2 = State()
+                    step = b1.to(b2, cond="ok_b")
+
+            def ok_a(self, event_data):
+                event_data.trigger_data.kwargs["shared_kw"] = "kept"
+                return True
+
+            def ok_b(self, shared_kw="lost"):
+                return shared_kw == "kept"
+
+            def record_step(self, shared_kw="lost"):
+                self.seen_kw = shared_kw
+
+        smp = ParallelParamCondSC()
+        smp.step()
+        assert smp.seen_kw == "kept"
+        assert {"a2", "b2"} <= set(smp.configuration_values)
+
+    async def test_async_self_sending_and_self_raising_machines_yield_to_event_loop(self):
+        class SelfSendingSC(StateChart):
+            a = State(initial=True)
+            done = State(final=True)
+            loop_ev = a.to.itself(on="requeue")
+            stop_ev = a.to(done)
+
+            def __init__(self):
+                self.turns = 0
+                super().__init__()
+
+            async def requeue(self):
+                self.turns += 1
+                await self.send("loop_ev")
+
+        sm = SelfSendingSC()
+        await sm.activate_initial_state()
+
+        async def stopper():
+            while sm.turns < 3:
+                await asyncio.sleep(0)
+            sm._engine.stop()
+
+        stopper_task = asyncio.create_task(stopper())
+        await asyncio.wait_for(sm.send("loop_ev"), timeout=1.0)
+        await stopper_task
+        assert sm.turns == 3
+
+        class SelfRaisingSC(StateChart):
+            a = State(initial=True)
+            kick = a.to.itself(on="reraise")
+
+            def __init__(self):
+                self.turns = 0
+                super().__init__()
+
+            async def reraise(self):
+                self.turns += 1
+                await self.raise_("kick")
+
+        sm_int = SelfRaisingSC()
+        await sm_int.activate_initial_state()
+
+        async def internal_stopper():
+            while sm_int.turns < 3:
+                await asyncio.sleep(0)
+            sm_int._engine.stop()
+
+        int_stopper_task = asyncio.create_task(internal_stopper())
+        await asyncio.wait_for(sm_int.send("kick"), timeout=1.0)
+        await int_stopper_task
+        assert sm_int.turns == 3
+
+    async def test_marked_coroutine_guard_returning_future_is_awaited(self):
+        def guard_future_false():
+            fut = asyncio.get_running_loop().create_future()
+            fut.set_result(False)
+            return fut
+
+        def guard_future_true():
+            fut = asyncio.get_running_loop().create_future()
+            fut.set_result(True)
+            return fut
+
+        def guard_immediate_false():
+            return False
+
+        inspect.markcoroutinefunction(guard_future_false)
+        inspect.markcoroutinefunction(guard_future_true)
+        inspect.markcoroutinefunction(guard_immediate_false)
+
+        class FutureGuardSC(StateChart):
+            s1 = State(initial=True)
+            s2 = State(final=True)
+            blocked = s1.to(s2, cond=guard_future_false)
+            blocked_imm_standalone = s1.to(s2, cond=guard_immediate_false)
+            blocked_expr = s1.to(s2, cond="not g_true")
+            blocked_imm = s1.to(s2, cond="not g_imm_false and g_false")
+            allowed = s1.to(s2, cond=guard_future_true)
+
+            g_true = staticmethod(guard_future_true)
+            g_false = staticmethod(guard_future_false)
+            g_imm_false = staticmethod(guard_immediate_false)
+
+            async def on_enter_s2(self):
+                pass
+
+        sm = FutureGuardSC()
+        await sm.activate_initial_state()
+        await sm.send("blocked")
+        assert sm.current_state_value == "s1"
+        await sm.send("blocked_imm_standalone")
+        assert sm.current_state_value == "s1"
+        await sm.send("blocked_expr")
+        assert sm.current_state_value == "s1"
+        await sm.send("blocked_imm")
+        assert sm.current_state_value == "s1"
+        await sm.send("allowed")
+        assert sm.current_state_value == "s2"
+
+        class FutureGuardWithPrepareSC(FutureGuardSC):
+            async def prepare_event(self):
+                return {}
+
+        sm_prep = FutureGuardWithPrepareSC()
+        await sm_prep.activate_initial_state()
+        await sm_prep.send("blocked")
+        assert sm_prep.current_state_value == "s1"
+
+    @staticmethod
+    def _build_concurrent_subclasses(mixin_cls: type, count: int) -> list[type[StateChart]]:
+        classes: list[type[StateChart]] = []
+        for idx in range(count):
+            s1 = State(initial=True)
+            s2 = State(final=True)
+            ns: dict[str, object] = {"s1": s1, "s2": s2, "go": s1.to(s2)}
+            if idx % 2 == 0:
+                ns["on_enter_s1"] = lambda self: None
+            classes.append(type(f"RealConcurrentSC_{idx}", (mixin_cls, StateChart), ns))
+        return classes
+
+    @staticmethod
+    def _mutate_shared_classes(targets: tuple[type, ...], counter: int) -> None:
+        attr = f"helper_{counter % 30}"
+        old_attr = f"helper_{(counter + 15) % 30}"
+        for target in targets:
+            setattr(target, attr, counter)
+            if hasattr(target, old_attr):
+                delattr(target, old_attr)
+
+    def test_concurrent_first_instantiation_does_not_fail_iterating_base_dict(self):
+        class SharedMixin:
+            pass
+
+        class SharedModel:
+            state = None
+
+        real_subclasses = self._build_concurrent_subclasses(SharedMixin, 40)
+        targets = (SharedMixin, SharedModel)
+        errors: list[BaseException] = []
+        stop = threading.Event()
+        barrier = threading.Barrier(5)
+
+        def mutator():
+            barrier.wait()
+            counter = 0
+            while not stop.is_set():
+                self._mutate_shared_classes(targets, counter)
+                counter += 1
+
+        def builder(slice_classes: list[type[StateChart]]):
+            barrier.wait()
+            try:
+                for idx, cls in enumerate(slice_classes):
+                    cls(model=SharedModel() if idx % 2 == 0 else None)
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        prev_interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-5)
+        try:
+            mut_thread = threading.Thread(target=mutator)
+            workers = [
+                threading.Thread(target=builder, args=(real_subclasses[i::4],)) for i in range(4)
+            ]
+            mut_thread.start()
+            for w in workers:
+                w.start()
+            for w in workers:
+                w.join()
+            stop.set()
+            mut_thread.join()
+        finally:
+            sys.setswitchinterval(prev_interval)
+
+        assert errors == []
+
+    def test_prequeued_external_event_runs_before_direct_dispatch_in_fifo_order(self):
+        order: list[str] = []
+
+        class OrderSM(StateMachine):
+            s1 = State(initial=True)
+            x = s1.to.itself(on="on_x")
+            y = s1.to.itself(on="on_y")
+
+            def on_x(self):
+                order.append("x")
+
+            def on_y(self):
+                order.append("y")
+
+        sm = OrderSM()
+        sm._engine.put(sm.x.build_trigger(machine=sm))
+        sm.y()
+        assert order == ["x", "y"]
+
+    def test_dekker_drain_prevents_stranding_event_queued_before_lock_release(self):
+        class StepSM(StateMachine):
+            s1 = State(initial=True)
+            s2 = State()
+            s3 = State(final=True)
+            step_a = s1.to(s2)
+            step_b = s2.to(s3)
+
+        sm = StepSM()
+        window_open = threading.Event()
+        contender_done = threading.Event()
+        orig_reset = sm._engine._reset_ctx
+        intercepted = False
+
+        def hooked_reset():
+            nonlocal intercepted
+            orig_reset()
+            if not intercepted:
+                intercepted = True
+                window_open.set()
+                contender_done.wait(timeout=2.0)
+
+        sm._engine._reset_ctx = hooked_reset  # type: ignore[method-assign]
+
+        def contender():
+            assert window_open.wait(timeout=2.0)
+            sm.step_b()
+            contender_done.set()
+
+        t = threading.Thread(target=contender)
+        t.start()
+        sm.step_a()
+        t.join(timeout=2.0)
+        sm._engine._reset_ctx = orig_reset  # type: ignore[method-assign]
+
+        assert sm.current_state_value == "s3"
+        assert sm._engine.external_queue.is_empty()
+
+    def test_queues_cleared_after_unhandled_errors_across_all_sync_paths(self):
+        class ClearOnErrorSM(StateMachine):
+            s1 = State(initial=True)
+            s2 = State()
+            s3 = State(final=True)
+            bad_on = s1.to(s2, on="queue_and_raise_runtime")
+            bad_on_def = s1.to(s2, on="queue_and_raise_def")
+            bad_after = s1.to(s2, after="queue_and_raise_runtime")
+            bad_after_def = s2.to(s1, after="queue_and_raise_def")
+            poison = s1.to(s3) | s2.to(s3)
+            ok = s1.to(s2) | s2.to(s1)
+
+            def queue_and_raise_runtime(self):
+                self.raise_("poison")
+                raise RuntimeError("boom")
+
+            def queue_and_raise_def(self):
+                self.raise_("poison")
+                raise InvalidDefinition("bad def")
+
+        sm = ClearOnErrorSM()
+        with pytest.raises(RuntimeError, match="boom"):
+            sm.bad_on()
+        assert sm._engine.internal_queue.is_empty()
+        sm.ok()
+        assert sm.current_state_value == "s2"
+        sm.ok()
+        assert sm.current_state_value == "s1"
+
+        with pytest.raises(InvalidDefinition, match="bad def"):
+            sm.bad_on_def()
+        assert sm._engine.internal_queue.is_empty()
+        sm.ok()
+        assert sm.current_state_value == "s2"
+        sm.ok()
+        assert sm.current_state_value == "s1"
+
+        with pytest.raises(RuntimeError, match="boom"):
+            sm.bad_after()
+        assert sm._engine.internal_queue.is_empty()
+        assert sm.current_state_value == "s2"
+
+        with pytest.raises(InvalidDefinition, match="bad def"):
+            sm.bad_after_def()
+        assert sm._engine.internal_queue.is_empty()
+        assert sm.current_state_value == "s1"
+
+        class ClearWithPrepareSM(ClearOnErrorSM):
+            def prepare_event(self):
+                return {}
+
+        sm_prep = ClearWithPrepareSM()
+        with pytest.raises(RuntimeError, match="boom"):
+            sm_prep.bad_on()
+        assert sm_prep._engine.internal_queue.is_empty()
+        sm_prep.ok()
+        assert sm_prep.current_state_value == "s2"
+
+    def test_error_execution_self_transition_raising_does_not_infinite_loop(self):
+        class SelfErrorHandlerSC(StateChart):
+            s1 = State(initial=True)
+            error_execution = s1.to(s1, on="broken_handler")
+
+            def __init__(self):
+                self.calls = 0
+                super().__init__()
+
+            def broken_handler(self):
+                self.calls += 1
+                if self.calls > 5:  # pragma: no cover
+                    raise InvalidDefinition("infinite loop in error.execution")
+                raise RuntimeError("handler failed")
+
+        sm = SelfErrorHandlerSC()
+        sm.send("error.execution")
+        assert sm.calls == 1
+        assert sm.current_state_value == "s1"
+
+    def test_subclass_model_property_and_custom_setattr_work_in_init(self):
+        class CustomModel:
+            state = None
+
+        class PropertyModelSC(StateChart):
+            s1 = State(initial=True)
+            s2 = State(final=True)
+            go = s1.to(s2)
+
+            def __init__(self):
+                object.__setattr__(self, "_seen_attrs", [])
+                super().__init__(model=CustomModel())
+
+            @property
+            def model(self):
+                return self._backing_model
+
+            @model.setter
+            def model(self, value):
+                self._backing_model = value
+
+            def __setattr__(self, name, value):
+                self._seen_attrs.append(name)
+                super().__setattr__(name, value)
+
+        sm = PropertyModelSC()
+        assert isinstance(sm.model, CustomModel)
+        assert "model" in sm._seen_attrs
+        assert sm.current_state_value == "s1"
+        sm.go()
+        assert sm.current_state_value == "s2"
+
+    def test_add_listener_during_callback_does_not_invoke_current_callback_twice(self):
+        calls: list[str] = []
+
+        class HighPriorityListener:
+            def on_transition(self):
+                calls.append("listener_generic")
+
+        class DynamicAddSM(StateMachine):
+            s1 = State(initial=True)
+            s2 = State()
+            go = s1.to(s2) | s2.to(s1)
+
+            def __init__(self):
+                self._added = False
+                super().__init__()
+
+            def on_go(self):
+                calls.append("on_go")
+                if not self._added:
+                    self._added = True
+                    self.add_listener(HighPriorityListener())
+
+        sm = DynamicAddSM()
+        sm.go()
+        assert calls == ["on_go"]
+        sm.go()
+        assert calls == ["on_go", "listener_generic", "on_go"]
