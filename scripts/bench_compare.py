@@ -6,17 +6,40 @@ import argparse
 import json
 import math
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
 
-def _load_medians(path: Path) -> dict[str, float]:
-    data = json.loads(path.read_text(encoding="utf-8"))
+def _resolve_within(base_dir: Path, user_path: str) -> Path | None:
+    """Return the canonical path when ``user_path`` stays confined inside ``base_dir``."""
+    root = base_dir.resolve()
+    target = (root / user_path).resolve()
+    if target.is_relative_to(root):
+        return target
+    return None
+
+
+def _resolve_report_path(user_path: str) -> Path:
+    """Resolve a report path confined to the working directory or OS temp directory."""
+    for allowed_dir in (Path.cwd(), Path(tempfile.gettempdir())):
+        safe_path = _resolve_within(allowed_dir, user_path)
+        if safe_path is not None:
+            return safe_path
+    raise ValueError(
+        f"Report path '{user_path}' must reside within the working directory or temp directory"
+    )
+
+
+def _load_medians(user_path: str) -> dict[str, float]:
+    """Load ``{benchmark_fullname: median_seconds}`` from a pytest-benchmark JSON file."""
+    safe_path = _resolve_report_path(user_path)
+    data = json.loads(safe_path.read_text(encoding="utf-8"))
     results: dict[str, float] = {}
     for entry in data.get("benchmarks", []):
         raw_name = entry.get("fullname") or entry.get("name")
         if not isinstance(raw_name, str) or not raw_name.strip():
-            raise ValueError(f"Benchmark entry in {path} is missing 'fullname'/'name'")
+            raise ValueError(f"Benchmark entry in {safe_path} is missing 'fullname'/'name'")
         stats: dict[str, Any] = entry["stats"]
         results[raw_name] = float(stats["median"])
     return results
@@ -52,11 +75,12 @@ def _escape_md_cell(text: str) -> str:
 
 
 def compare_reports(
-    base_path: Path,
-    head_path: Path,
+    base_path: str,
+    head_path: str,
     *,
     max_regression: float = 1.25,
 ) -> tuple[str, list[str], int]:
+    """Compare two pytest-benchmark JSON reports and return ``(markdown, regressions, shared)``."""
     if not math.isfinite(max_regression) or max_regression <= 0.0:
         raise ValueError(f"max_regression must be a finite positive number, got {max_regression}")
 
@@ -121,8 +145,8 @@ def compare_reports(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("base", type=Path, help="Baseline pytest-benchmark JSON file.")
-    parser.add_argument("head", type=Path, help="Candidate pytest-benchmark JSON file.")
+    parser.add_argument("base", type=str, help="Baseline pytest-benchmark JSON file.")
+    parser.add_argument("head", type=str, help="Candidate pytest-benchmark JSON file.")
     parser.add_argument(
         "--max-regression",
         type=float,
@@ -133,12 +157,6 @@ def main(argv: list[str] | None = None) -> int:
         "--warn-only",
         action="store_true",
         help="Emit GitHub Actions ::warning:: annotations on regressions instead of exiting 1.",
-    )
-    parser.add_argument(
-        "--output-markdown",
-        type=Path,
-        default=None,
-        help="Optional path to write the Markdown comparison table.",
     )
     args = parser.parse_args(argv)
 
@@ -153,8 +171,6 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     sys.stdout.write(markdown)
-    if args.output_markdown is not None:
-        args.output_markdown.write_text(markdown, encoding="utf-8")
 
     if shared_count == 0:
         sys.stderr.write("Error: no shared benchmarks found between base and head reports.\n")

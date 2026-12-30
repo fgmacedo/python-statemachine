@@ -139,7 +139,7 @@ class NestedStateFactory(type):
 
         (
             read_body_blueprint,
-            StateBodyOptions,
+            body_options_cls,
             opt_default,
             opt_initial,
             opt_parallel,
@@ -154,20 +154,20 @@ class NestedStateFactory(type):
             elif len(kwargs) == 1 and kwargs.get("initial") is True:
                 options = opt_initial
             else:
-                options = StateBodyOptions(**kwargs)
+                options = body_options_cls(**kwargs)
         elif len(bases) == 1 and bases[0] is State.Parallel:
             if not kwargs:
                 options = opt_parallel
             elif len(kwargs) == 1 and kwargs.get("initial") is True:
                 options = opt_parallel_initial
             else:
-                options = StateBodyOptions(parallel=True, **kwargs)
+                options = body_options_cls(parallel=True, **kwargs)
         else:
             inherited_kwargs: dict = {}
             for base in bases:
                 inherited_kwargs.update(getattr(base, "_factory_kwargs", {}))
             inherited_kwargs.update(kwargs)
-            options = StateBodyOptions(**inherited_kwargs)
+            options = body_options_cls(**inherited_kwargs)
 
         shell_token = _next_state_token()
         blueprint, _ = read_body_blueprint(

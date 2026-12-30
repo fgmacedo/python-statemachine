@@ -183,7 +183,7 @@ def _resolve_target_refs(
 ) -> tuple[StatePathRef, ...]:
     if not target_state_id:
         return ()
-    return tuple([_lookup_target_ref(tid, id_to_path) for tid in target_state_id.split()])
+    return tuple(_lookup_target_ref(tid, id_to_path) for tid in target_state_id.split())
 
 
 def _append_transition_event_item(

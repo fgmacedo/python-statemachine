@@ -45,7 +45,7 @@ _QUEUE_INIT_LOCK = Lock()
 
 
 def _noop_debug(*_args: Any, **_kwargs: Any) -> None:
-    pass
+    """No-op debug logger cached when ``DEBUG`` logging is disabled at engine init."""
 
 
 logger = logging.getLogger(__name__)

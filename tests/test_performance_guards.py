@@ -367,7 +367,6 @@ class TestBenchCompareTool:
         slow_file = tmp_path / "slow.json"
         empty_file = tmp_path / "empty.json"
         bad_entry_file = tmp_path / "bad.json"
-        md_out = tmp_path / "summary.md"
 
         base_file.write_text(
             json.dumps(
@@ -447,16 +446,13 @@ class TestBenchCompareTool:
                 str(fast_file),
                 "--max-regression",
                 "1.20",
-                "--output-markdown",
-                str(md_out),
             ]
         )
         assert rc_ok == 0
-        summary_text = md_out.read_text(encoding="utf-8")
+        summary_text = capsys.readouterr().out
         assert "`TestEvent::test_flat[a\\|b]`" in summary_text
         assert "`TestUML::test_uml_cycle`" in summary_text
         assert "| new |" in summary_text
-        capsys.readouterr()
 
         rc_fail = mod.main([str(fast_file), str(slow_file), "--max-regression", "1.20"])
         assert rc_fail == 1
@@ -477,3 +473,4 @@ class TestBenchCompareTool:
         assert mod.main([str(base_file), str(fast_file), "--max-regression", "0"]) == 2
         assert mod.main([str(base_file), str(fast_file), "--max-regression", "nan"]) == 2
         assert mod.main([str(base_file), str(bad_entry_file)]) == 2
+        assert mod.main(["/etc/hosts", str(fast_file)]) == 2

@@ -32,17 +32,20 @@ if TYPE_CHECKING:
 
 _EMPTY_TRANSITIONS: OrderedSet[Transition] = OrderedSet()
 
-_ExitStep = tuple[State, "CallbacksExecutor | None"]
+_OptionalExecutor = CallbacksExecutor | None
+_ExitStep = tuple[State, _OptionalExecutor]
 _EnterStep = tuple[
     State,
     Transition,
-    "CallbacksExecutor | None",
-    "Transition | None",
-    "CallbacksExecutor | None",
+    _OptionalExecutor,
+    Transition | None,
+    _OptionalExecutor,
 ]
 
 
 class _BoundStaticPlan:
+    """Per-instance binding of a :class:`StaticTransitionPlan` to resolved callback executors."""
+
     __slots__ = (
         "before_exec",
         "exit_steps",
@@ -95,6 +98,7 @@ class SyncEngine(BaseEngine):
         t_plan: StaticTransitionPlan,
         registry: "dict[str, CallbacksExecutor]",
     ) -> "_BoundStaticPlan | None":
+        """Return or build the per-instance :class:`_BoundStaticPlan` for static exits."""
         plans = self._bound_plans
         if plans is None:
             plans = {}
@@ -271,6 +275,7 @@ class SyncEngine(BaseEngine):
         return first_result
 
     def _dekker_drain(self) -> None:
+        """Drain triggers queued by concurrent threads while direct dispatch released the lock."""
         ext_q = self.external_queue
         while self.running and ext_q._queue is not None and not ext_q.is_empty():
             if not self._processing.acquire(blocking=False):
@@ -286,6 +291,7 @@ class SyncEngine(BaseEngine):
         args: tuple[Any, ...] = (),
         kwargs: dict[str, Any] = EMPTY_KWARGS,
     ) -> Any:
+        """Execute an uncontended external event directly, or enqueue when busy/reentrant."""
         if not self.running or _running_engine.get() is self:
             bound_event.put(*args, **kwargs)
             return self.processing_loop()
@@ -353,6 +359,7 @@ class SyncEngine(BaseEngine):
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
+        """Select and execute an external event directly from the raw model state."""
         sm = self.sm
         config = sm._config
         raw_val = getattr(config._model, config._state_field, None)
@@ -427,7 +434,7 @@ class SyncEngine(BaseEngine):
             ):
                 if val_exec is not None:
                     val_exec.call_noargs(event_str, None)
-                if cond_exec is None or cond_exec.all_noargs(event_str, self._on_error_handler()):
+                if cond_exec is None or cond_exec.all_noargs(self._on_error_handler()):
                     return transition
                 continue
             if ctx is None:
@@ -767,6 +774,7 @@ class SyncEngine(BaseEngine):
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
+        """Run ``before -> exit -> on -> enter -> after`` using prebound static plan executors."""
         sm = self.sm
         config = sm._config
         event_str = bound_event.id
@@ -992,22 +1000,19 @@ class SyncEngine(BaseEngine):
     ) -> OrderedSet[State]:
         """Compute and process the states to exit for the given transitions."""
         ordered_states, result = self._prepare_exit_states(enabled_transitions)
-        if not ordered_states:
-            return result
-        on_error = self._on_error_handler()
-
-        for info in ordered_states:
-            self._invoke_manager.cancel_for_state(info.state)
-            self._debug("%s Exiting state: %s", self._log_id, info.state)
-            self._call_state_callbacks(
-                info.state.exit.key,
-                info.transition,
-                trigger_data,
-                on_error,
-                source=info.state,
-            )
-            self._remove_state_from_configuration(info.state)
-
+        if ordered_states:
+            on_error = self._on_error_handler()
+            for info in ordered_states:
+                self._invoke_manager.cancel_for_state(info.state)
+                self._debug("%s Exiting state: %s", self._log_id, info.state)
+                self._call_state_callbacks(
+                    info.state.exit.key,
+                    info.transition,
+                    trigger_data,
+                    on_error,
+                    source=info.state,
+                )
+                self._remove_state_from_configuration(info.state)
         return result
 
     def enabled_events(self, *args, **kwargs):

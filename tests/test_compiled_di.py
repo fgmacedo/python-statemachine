@@ -636,7 +636,7 @@ class TestDirectDispatchDIAndPayloads:
         assert "b1" in records[1][1]
         assert records[2][1] == {"idle"}
         assert records[3][0] == {"idle"}
-        assert {"active", "r1", "a1", "r2", "b1"} == records[3][1]
+        assert records[3][1] == {"active", "r1", "a1", "r2", "b1"}
 
     def test_history_recording_in_direct_static_path(self):
         class RootHistSC(StateChart):

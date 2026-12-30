@@ -1,3 +1,12 @@
+"""Signature-compiled ``DispatchContext`` callers for callback dependency injection.
+
+Compiles a :class:`~statemachine.signature.SignatureAdapter` once per parameter-set into a
+specialized callable ``ctx_invoker(fn, ctx)`` that reads engine attributes (``state``,
+``source``, ``target``, ``event``, ``model``, ``machine``, ``event_data``, configurations)
+and caller payload (``args``, ``kwargs``) from :class:`~statemachine.event_data.DispatchContext`
+without constructing per-phase ``EventData`` or ``extended_kwargs`` dictionaries.
+"""
+
 from __future__ import annotations
 
 import threading
@@ -20,132 +29,178 @@ _P_DI_ATTR = 2
 _P_DI_EVENT_DATA = 3
 _P_DI_CONFIG = 4
 
+_MISSING: Any = object()
 _ParamSpec = tuple[int, str, Any]
 _ContextPlanKey = tuple[frozenset[str], frozenset[str], str | None]
 
 
 def _invoke_noargs(fn: Callable[..., Any], _ctx: Any) -> Any:
+    """Invoke a zero-parameter callback ignoring ``DispatchContext``."""
     return fn()
 
 
 def _direct_noargs(fn: Callable[..., Any], _args: tuple[Any, ...], _kwargs: dict[str, Any]) -> Any:
+    """Invoke a zero-parameter callback ignoring positional and keyword arguments."""
     return fn()
 
 
-def _build_uu_invoker(n0: str, n1: str) -> Callable[[Callable[..., Any], Any], Any]:
-    def _inv_uu(fn: Callable[..., Any], ctx: Any) -> Any:
+def _build_two_user_params_invoker(
+    name_0: str, name_1: str
+) -> Callable[[Callable[..., Any], Any], Any]:
+    """Build an invoker for ``fn(user_0, user_1)`` resolving from ``kwargs`` then ``args``.
+
+    Preserves Python default values when either argument is omitted by the event caller.
+    """
+
+    def _invoke_two_user_params(fn: Callable[..., Any], ctx: Any) -> Any:
         kw = ctx.kwargs
         args = ctx.args
         n_args = len(args)
-        has0 = True
-        if n0 in kw:
-            v0 = kw[n0]
+        has_0 = True
+        if name_0 in kw:
+            val_0 = kw[name_0]
         elif n_args > 0:
-            v0 = args[0]
+            val_0 = args[0]
         else:
-            has0 = False
-        has1 = True
-        if n1 in kw:
-            v1 = kw[n1]
+            has_0 = False
+        has_1 = True
+        if name_1 in kw:
+            val_1 = kw[name_1]
         elif n_args > 1:
-            v1 = args[1]
+            val_1 = args[1]
         else:
-            has1 = False
-        if has0:
-            return fn(v0, v1) if has1 else fn(v0)
-        if has1:
-            return fn(**{n1: v1})
+            has_1 = False
+        if has_0:
+            return fn(val_0, val_1) if has_1 else fn(val_0)
+        if has_1:
+            return fn(**{name_1: val_1})
         return fn()
 
-    return _inv_uu
+    return _invoke_two_user_params
 
 
-def _build_ud_invoker(n0: str, n1: str, g1: Any) -> Callable[[Callable[..., Any], Any], Any]:
-    def _inv_ud(fn: Callable[..., Any], ctx: Any) -> Any:
+def _build_user_and_di_invoker(
+    user_name: str, di_name: str, di_getter: Any
+) -> Callable[[Callable[..., Any], Any], Any]:
+    """Build an invoker for ``fn(user_0, di_1)`` where ``di_1`` is injected from ``ctx``."""
+
+    def _invoke_user_and_di(fn: Callable[..., Any], ctx: Any) -> Any:
         kw = ctx.kwargs
-        if n0 in kw:
-            return fn(kw[n0], g1(ctx))
+        if user_name in kw:
+            return fn(kw[user_name], di_getter(ctx))
         args = ctx.args
         if args:
-            return fn(args[0], g1(ctx))
-        return fn(**{n1: g1(ctx)})
+            return fn(args[0], di_getter(ctx))
+        return fn(**{di_name: di_getter(ctx)})
 
-    return _inv_ud
+    return _invoke_user_and_di
 
 
-def _build_du_invoker(g0: Any, n1: str) -> Callable[[Callable[..., Any], Any], Any]:
-    def _inv_du(fn: Callable[..., Any], ctx: Any) -> Any:
+def _build_di_and_user_invoker(
+    di_getter: Any, user_name: str
+) -> Callable[[Callable[..., Any], Any], Any]:
+    """Build an invoker for ``fn(di_0, user_1)`` resolving ``user_1`` from ``kwargs``/``args``."""
+
+    def _invoke_di_and_user(fn: Callable[..., Any], ctx: Any) -> Any:
         kw = ctx.kwargs
-        if n1 in kw:
-            return fn(g0(ctx), kw[n1])
+        if user_name in kw:
+            return fn(di_getter(ctx), kw[user_name])
         args = ctx.args
         if len(args) > 1:
-            return fn(g0(ctx), args[1])
-        return fn(g0(ctx))
+            return fn(di_getter(ctx), args[1])
+        return fn(di_getter(ctx))
 
-    return _inv_du
+    return _invoke_di_and_user
 
 
-def _build_pair_invoker(
-    p0: _ParamSpec, p1: _ParamSpec
+def _build_two_param_invoker(
+    param_0: _ParamSpec, param_1: _ParamSpec
 ) -> Callable[[Callable[..., Any], Any], Any]:
-    c0, n0, g0 = p0
-    c1, n1, g1 = p1
-    if c0 == _P_USER and c1 == _P_USER:
-        return _build_uu_invoker(n0, n1)
-    if c0 == _P_USER and c1 == _P_DI_ATTR:
-        return _build_ud_invoker(n0, n1, g1)
-    return _build_du_invoker(g0, n1)
+    """Select a specialized two-parameter invoker for user/DI positional pairs."""
+    code_0, name_0, getter_0 = param_0
+    code_1, name_1, getter_1 = param_1
+    if code_0 == _P_USER and code_1 == _P_USER:
+        return _build_two_user_params_invoker(name_0, name_1)
+    if code_0 == _P_USER and code_1 == _P_DI_ATTR:
+        return _build_user_and_di_invoker(name_0, name_1, getter_1)
+    return _build_di_and_user_invoker(getter_0, name_1)
 
 
-def _build_param_invoker(  # noqa: C901
+def _resolve_positional_spec(
+    spec: _ParamSpec,
+    index: int,
+    ctx: Any,
+    args: tuple[Any, ...],
+    n_args: int,
+    kw: dict[str, Any],
+) -> Any:
+    """Resolve one positional spec from ``ctx``, ``kw``, or ``args[index]`` (else ``_MISSING``)."""
+    code, name, getter = spec
+    if code == _P_DI_ATTR:
+        return getter(ctx)
+    if code == _P_USER:
+        if name in kw:
+            return kw[name]
+        return args[index] if index < n_args else _MISSING
+    if code == _P_POS_ONLY:
+        return args[index] if index < n_args else _MISSING
+    if code == _P_DI_EVENT_DATA:
+        return ctx.get_event_data()
+    if ctx.has_configs:
+        return getter(ctx)
+    if name in kw:
+        return kw[name]
+    return args[index] if index < n_args else _MISSING
+
+
+def _resolve_kwonly_spec(spec: _ParamSpec, ctx: Any, kw: dict[str, Any]) -> Any:
+    """Resolve one keyword-only parameter from ``ctx`` or ``kw`` (else ``_MISSING``)."""
+    code, name, getter = spec
+    if code == _P_DI_ATTR:
+        return getter(ctx)
+    if code == _P_USER:
+        return kw[name] if name in kw else _MISSING
+    if code == _P_DI_EVENT_DATA:
+        return ctx.get_event_data()
+    if ctx.has_configs:
+        return getter(ctx)
+    return kw[name] if name in kw else _MISSING
+
+
+def _put_kwarg(call_kwargs: dict[str, Any] | None, name: str, val: Any) -> dict[str, Any]:
+    """Insert ``name=val`` into lazily allocated ``call_kwargs``."""
+    if call_kwargs is None:
+        return {name: val}
+    call_kwargs[name] = val
+    return call_kwargs
+
+
+def _build_general_param_invoker(
     pos_specs: tuple[_ParamSpec, ...],
     kw_specs: tuple[_ParamSpec, ...],
     var_pos_index: int,
 ) -> Callable[[Callable[..., Any], Any], Any]:
+    """Build an invoker for mixed DI, user, defaulted, ``*args``, and keyword-only signatures.
+
+    Once an optional positional parameter is omitted (``gap=True``), subsequent resolved
+    positional parameters are passed by keyword so earlier default values stay intact.
+    """
     n_pos = len(pos_specs)
 
-    def _inv_params(fn: Callable[..., Any], ctx: Any) -> Any:  # noqa: C901
+    def _invoke_params(fn: Callable[..., Any], ctx: Any) -> Any:
         args = ctx.args
         kw = ctx.kwargs
         n_args = len(args)
         call_args: list[Any] = []
         call_kwargs: dict[str, Any] | None = None
         gap = False
-        for i, (code, name, getter) in enumerate(pos_specs):
-            if code == _P_DI_ATTR:
-                val = getter(ctx)
-            elif code == _P_USER:
-                if name in kw:
-                    val = kw[name]
-                elif i < n_args:
-                    val = args[i]
-                else:
-                    gap = True
-                    continue
-            elif code == _P_POS_ONLY:
-                if i < n_args:
-                    val = args[i]
-                else:
-                    gap = True
-                    continue
-            elif code == _P_DI_EVENT_DATA:
-                val = ctx.get_event_data()
-            else:
-                if ctx.has_configs:
-                    val = getter(ctx)
-                elif name in kw:
-                    val = kw[name]
-                elif i < n_args:
-                    val = args[i]
-                else:
-                    gap = True
-                    continue
-            if gap:
-                if call_kwargs is None:
-                    call_kwargs = {name: val}
-                else:
-                    call_kwargs[name] = val
+
+        for index, spec in enumerate(pos_specs):
+            val = _resolve_positional_spec(spec, index, ctx, args, n_args, kw)
+            if val is _MISSING:
+                gap = True
+            elif gap:
+                call_kwargs = _put_kwarg(call_kwargs, spec[1], val)
             else:
                 call_args.append(val)
 
@@ -156,33 +211,30 @@ def _build_param_invoker(  # noqa: C901
             # Matches SignatureAdapter._bind where an excess positional arg consumes the first
             # keyword-only parameter when there is no *args.
             kw_slice = kw_specs[1:] if (var_pos_index < 0 and n_args > n_pos) else kw_specs
-            for code, name, getter in kw_slice:
-                if code == _P_DI_ATTR:
-                    val = getter(ctx)
-                elif code == _P_USER:
-                    if name in kw:
-                        val = kw[name]
-                    else:
-                        continue
-                elif code == _P_DI_EVENT_DATA:
-                    val = ctx.get_event_data()
-                else:
-                    if ctx.has_configs:
-                        val = getter(ctx)
-                    elif name in kw:
-                        val = kw[name]
-                    else:
-                        continue
-                if call_kwargs is None:
-                    call_kwargs = {name: val}
-                else:
-                    call_kwargs[name] = val
+            for spec in kw_slice:
+                val = _resolve_kwonly_spec(spec, ctx, kw)
+                if val is not _MISSING:
+                    call_kwargs = _put_kwarg(call_kwargs, spec[1], val)
 
-        if call_kwargs is None:
-            return fn(*call_args)
-        return fn(*call_args, **call_kwargs)
+        return fn(*call_args) if call_kwargs is None else fn(*call_args, **call_kwargs)
 
-    return _inv_params
+    return _invoke_params
+
+
+def _classify_named_param(
+    name: str,
+    di_attrs: frozenset[str],
+    config_attrs: frozenset[str],
+    event_data_attr: str | None,
+) -> tuple[_ParamSpec, bool, bool]:
+    """Classify a named parameter into ``(spec, is_base_di, needs_configurations)``."""
+    if name in di_attrs:
+        return (_P_DI_ATTR, name, attrgetter(name)), True, False
+    if event_data_attr is not None and name == event_data_attr:
+        return (_P_DI_EVENT_DATA, name, None), False, False
+    if name in config_attrs:
+        return (_P_DI_CONFIG, name, attrgetter(name)), False, True
+    return (_P_USER, name, None), False, False
 
 
 def _classify_parameters(
@@ -191,6 +243,7 @@ def _classify_parameters(
     config_attrs: frozenset[str],
     event_data_attr: str | None,
 ) -> tuple[tuple[_ParamSpec, ...], tuple[_ParamSpec, ...], int, bool, bool, bool]:
+    """Partition ``params`` into positional/keyword specs and dispatch capability flags."""
     pos_specs: list[_ParamSpec] = []
     kw_specs: list[_ParamSpec] = []
     var_pos_index = -1
@@ -198,41 +251,30 @@ def _classify_parameters(
     all_di_pos = True
     needs_configurations = False
 
-    for p in params:
-        kind = p.kind
-        name = p.name
+    for param in params:
+        kind = param.kind
+        name = param.name
         if kind == Parameter.VAR_POSITIONAL:
             var_pos_index = len(pos_specs)
             all_di_pos = False
-            continue
-        if kind == Parameter.VAR_KEYWORD:
+        elif kind == Parameter.VAR_KEYWORD:
             has_var_kw = True
             needs_configurations = True
             all_di_pos = False
-            continue
-        if kind == Parameter.POSITIONAL_ONLY:
+        elif kind == Parameter.POSITIONAL_ONLY:
             pos_specs.append((_P_POS_ONLY, name, None))
             all_di_pos = False
-            continue
-
-        if name in di_attrs:
-            spec: _ParamSpec = (_P_DI_ATTR, name, attrgetter(name))
-        elif event_data_attr is not None and name == event_data_attr:
-            spec = (_P_DI_EVENT_DATA, name, None)
-            all_di_pos = False
-        elif name in config_attrs:
-            needs_configurations = True
-            spec = (_P_DI_CONFIG, name, attrgetter(name))
-            all_di_pos = False
         else:
-            spec = (_P_USER, name, None)
-            all_di_pos = False
-
-        if kind == Parameter.KEYWORD_ONLY:
-            kw_specs.append(spec)
-            all_di_pos = False
-        else:
-            pos_specs.append(spec)
+            spec, is_base_di, needs_cfg = _classify_named_param(
+                name, di_attrs, config_attrs, event_data_attr
+            )
+            needs_configurations = needs_configurations or needs_cfg
+            if kind == Parameter.KEYWORD_ONLY:
+                kw_specs.append(spec)
+                all_di_pos = False
+            else:
+                pos_specs.append(spec)
+                all_di_pos = all_di_pos and is_base_di
 
     return (
         tuple(pos_specs),
@@ -244,34 +286,39 @@ def _classify_parameters(
     )
 
 
-def _build_di_invoker(pos_t: tuple[_ParamSpec, ...]) -> Callable[[Callable[..., Any], Any], Any]:
+def _build_di_only_invoker(
+    pos_t: tuple[_ParamSpec, ...],
+) -> Callable[[Callable[..., Any], Any], Any]:
+    """Build an invoker for callbacks whose parameters are all base DI attributes on ``ctx``."""
     names = tuple(name for _, name, _ in pos_t)
     if len(names) == 1:
         getter_one = attrgetter(names[0])
 
-        def _inv_di1(fn: Callable[..., Any], ctx: Any) -> Any:
+        def _invoke_one_di(fn: Callable[..., Any], ctx: Any) -> Any:
             return fn(getter_one(ctx))
 
-        return _inv_di1
+        return _invoke_one_di
     getter_many = attrgetter(*names)
 
-    def _inv_din(fn: Callable[..., Any], ctx: Any) -> Any:
+    def _invoke_many_di(fn: Callable[..., Any], ctx: Any) -> Any:
         return fn(*getter_many(ctx))
 
-    return _inv_din
+    return _invoke_many_di
 
 
-def _build_single_user_invoker(u_name: str) -> Callable[[Callable[..., Any], Any], Any]:
-    def _inv_u1(fn: Callable[..., Any], ctx: Any) -> Any:
+def _build_one_user_param_invoker(user_name: str) -> Callable[[Callable[..., Any], Any], Any]:
+    """Build an invoker for ``fn(user_0)`` resolving from ``kwargs[user_0]`` or ``args[0]``."""
+
+    def _invoke_one_user_param(fn: Callable[..., Any], ctx: Any) -> Any:
         kw = ctx.kwargs
-        if u_name in kw:
-            return fn(kw[u_name])
+        if user_name in kw:
+            return fn(kw[user_name])
         args = ctx.args
         if args:
             return fn(args[0])
         return fn()
 
-    return _inv_u1
+    return _invoke_one_user_param
 
 
 def _select_ctx_invoker(
@@ -283,24 +330,25 @@ def _select_ctx_invoker(
     params_tuple: tuple[Parameter, ...],
     bind_cache: dict[BindCacheKey, BindTemplate],
 ) -> Callable[[Callable[..., Any], Any], Any]:
+    """Pick the fastest ``(fn, ctx) -> result`` invoker matching the classified signature."""
     if has_var_kw:
 
-        def _inv_varkw(fn: Callable[..., Any], ctx: Any) -> Any:
+        def _invoke_with_varkw(fn: Callable[..., Any], ctx: Any) -> Any:
             ca, ckw = bind_call_with_cache(
                 params_tuple, bind_cache, ctx.args, ctx.build_extended_kwargs()
             )
             return fn(*ca, **ckw)
 
-        return _inv_varkw
+        return _invoke_with_varkw
 
     if var_pos_index >= 0:
-        return _build_param_invoker(pos_t, kw_t, var_pos_index)
+        return _build_general_param_invoker(pos_t, kw_t, var_pos_index)
 
     if all_di_pos:
-        return _build_di_invoker(pos_t)
+        return _build_di_only_invoker(pos_t)
 
     if len(pos_t) == 1 and not kw_t and pos_t[0][0] == _P_USER:
-        return _build_single_user_invoker(pos_t[0][1])
+        return _build_one_user_param_invoker(pos_t[0][1])
 
     if (
         len(pos_t) == 2
@@ -308,13 +356,13 @@ def _select_ctx_invoker(
         and pos_t[0][0] in (_P_USER, _P_DI_ATTR)
         and pos_t[1][0] in (_P_USER, _P_DI_ATTR)
     ):
-        return _build_pair_invoker(pos_t[0], pos_t[1])
+        return _build_two_param_invoker(pos_t[0], pos_t[1])
 
-    return _build_param_invoker(pos_t, kw_t, -1)
+    return _build_general_param_invoker(pos_t, kw_t, -1)
 
 
 class CompiledContextPlan:
-    """Pre-compiled DispatchContext argument binding plan for a :class:`SignatureAdapter`."""
+    """Pre-compiled ``DispatchContext`` argument binding plan for a :class:`SignatureAdapter`."""
 
     __slots__ = (
         "is_noargs",
@@ -378,6 +426,7 @@ def compile_context_plan(
     config_attrs: frozenset[str] = CONFIG_DI_ATTRS,
     event_data_attr: str | None = "event_data",
 ) -> CompiledContextPlan:
+    """Return a cached :class:`CompiledContextPlan` for ``adapter`` and the given DI attributes."""
     key: _ContextPlanKey = (di_attrs, config_attrs, event_data_attr)
     entries = _PLAN_CACHE.get(adapter)
     if entries is not None:

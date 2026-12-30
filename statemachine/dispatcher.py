@@ -303,6 +303,8 @@ class Listeners:
 
 
 class _CompiledCallback:
+    """Callable wrapper backed by a :class:`CompiledContextPlan` for fast engine dispatch."""
+
     __slots__ = (
         "_fn",
         "_plan",
@@ -338,6 +340,8 @@ def _invoke_attr(cb: "_AttrCallback", _ctx: Any) -> Any:
 
 
 class _AttrCallback:
+    """Callable wrapper reading a bound attribute or property via :func:`operator.attrgetter`."""
+
     __slots__ = (
         "_getter",
         "_obj",

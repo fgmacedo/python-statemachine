@@ -272,22 +272,19 @@ class AsyncEngine(BaseEngine):
         self, enabled_transitions: "list[Transition]", trigger_data: TriggerData
     ) -> "OrderedSet[State]":
         ordered_states, result = self._prepare_exit_states(enabled_transitions)
-        if not ordered_states:
-            return result
-        on_error = self._on_error_handler()
-
-        for info in ordered_states:
-            self._invoke_manager.cancel_for_state(info.state)
-            self._debug("%s Exiting state: %s", self._log_id, info.state)
-            await self._async_call_state_callbacks(
-                info.state.exit.key,
-                info.transition,
-                trigger_data,
-                on_error,
-                source=info.state,
-            )
-            self._remove_state_from_configuration(info.state)
-
+        if ordered_states:
+            on_error = self._on_error_handler()
+            for info in ordered_states:
+                self._invoke_manager.cancel_for_state(info.state)
+                self._debug("%s Exiting state: %s", self._log_id, info.state)
+                await self._async_call_state_callbacks(
+                    info.state.exit.key,
+                    info.transition,
+                    trigger_data,
+                    on_error,
+                    source=info.state,
+                )
+                self._remove_state_from_configuration(info.state)
         return result
 
     async def _enter_states(

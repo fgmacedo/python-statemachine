@@ -595,6 +595,7 @@ class CallbacksExecutor:
         ctx: "DispatchContext",
         on_error: "Callable[[Exception], None] | None" = None,
     ) -> list[Any]:
+        """Execute matching callbacks synchronously against ``ctx`` via compiled invokers."""
         results: list[Any] = []
         event_str = ctx.event_str
         for cb in self.items:
@@ -682,6 +683,7 @@ class CallbacksExecutor:
         event_str: "str | None",
         on_error: "Callable[[Exception], None] | None" = None,
     ) -> list[Any]:
+        """Execute zero-argument callbacks directly without touching ``DispatchContext``."""
         results = []
         for cb in self.items:
             if cb._is_unconditional or cb._event_cond == event_str:
@@ -698,9 +700,9 @@ class CallbacksExecutor:
 
     def all_noargs(
         self,
-        event_str: "str | None",
         on_error: "Callable[[Exception], None] | None" = None,
     ) -> bool:
+        """Evaluate zero-argument guard callbacks directly and short-circuit on falsy return."""
         for cb in self.items:
             fn = cb._raw_noargs
             assert fn is not None

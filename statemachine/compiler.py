@@ -94,6 +94,7 @@ class CompiledStateChart:
     )
 
     def initial_transition_for(self, state: State) -> Transition:
+        """Return a cached synthetic ``__initial__`` transition targeting ``state``."""
         sid = id(state)
         cached = self._initial_transitions_by_state.get(sid)
         if cached is not None:
@@ -107,6 +108,7 @@ class CompiledStateChart:
         return init_t
 
     def default_initial_transitions(self) -> list[Transition]:
+        """Return the cached singleton ``__initial__`` transition list for ``initial_state``."""
         cached = self._default_initial_transitions
         if cached is not None:
             return cached
@@ -116,6 +118,7 @@ class CompiledStateChart:
         return cached
 
     def default_initial_entry_states(self) -> "tuple[State, ...] | None":
+        """Return cached document-ordered initial entry states for callback-free sync setup."""
         cached = self._default_initial_entry_states
         if cached is not _MISSING:
             return cast("tuple[State, ...] | None", cached)
@@ -124,6 +127,7 @@ class CompiledStateChart:
         return result
 
     def match_event(self, state: State, event_str: str) -> tuple[Transition, ...]:
+        """Return transitions matching ``event_str`` from ``state`` and its ancestors."""
         sid = id(state)
         key = (sid, event_str)
         cached = self._event_match_cache.get(key)
@@ -142,6 +146,7 @@ class CompiledStateChart:
         return matched
 
     def eventless_transitions(self, state: State) -> tuple[Transition, ...]:
+        """Return cached eventless transitions reachable from ``state`` and its ancestors."""
         sid = id(state)
         cached = self._eventless_chain_cache.get(sid)
         if cached is None:
@@ -155,6 +160,7 @@ class CompiledStateChart:
         allow_empty_regions: bool = False,
         complete_on_enclosing_target: bool = False,
     ) -> "StaticTransitionPlan | None":
+        """Return a memoized :class:`StaticTransitionPlan` for ``transition``, or ``None``."""
         if not transition.source._sealed and not transition._specs._sealed:
             return build_static_transition_plan(
                 self.root,

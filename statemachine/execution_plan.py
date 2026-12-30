@@ -1,3 +1,11 @@
+"""SCXML/UML transition topology and static execution-plan builders.
+
+Provides the single source of truth for Least Common Compound Ancestor (LCCA), transition
+domain resolution, entry-set expansion, initial entry states, and static non-history
+transition plans shared by :class:`~statemachine.compiler.CompiledStateChart` and
+:class:`~statemachine.engines.base.BaseEngine`.
+"""
+
 from collections.abc import Callable
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -12,12 +20,23 @@ from .transition import Transition
 
 @dataclass(frozen=True, unsafe_hash=True, eq=True)
 class StateTransition:
+    """Pairs a state to enter or exit with the transition driving that step.
+
+    Equality and hashing depend only on ``state`` so ordered sets deduplicate per state.
+    """
+
     transition: Transition = field(compare=False)
     state: State
 
 
 @dataclass(frozen=True, slots=True)
 class StaticTransitionPlan:
+    """Precomputed entry, exit, domain, and history metadata for a non-history transition.
+
+    ``ordered_exit`` is ``None`` when exiting states depend on the active runtime
+    configuration (such as parallel ancestors or ``allow_empty_regions``).
+    """
+
     domain: "State | None"
     ordered_entry: tuple[StateTransition, ...]
     entry_states: tuple[State, ...]
@@ -33,6 +52,7 @@ class StaticTransitionPlan:
 
 
 def find_lcca(states: list[State]) -> "State | None":
+    """Return the Least Common Compound Ancestor containing all ``states``, or ``None``."""
     head, *tail = states
     for ancestor in head.ancestors():
         if ancestor.is_compound and all(state.is_descendant(ancestor) for state in tail):
@@ -41,6 +61,7 @@ def find_lcca(states: list[State]) -> "State | None":
 
 
 def enclosing_target_domain(transition: Transition) -> "State | None":
+    """Return the UML/PSSM domain when a descendant transition targets its enclosing composite."""
     if len(transition.targets) != 1:
         return None
     target = transition.targets[0]
@@ -57,6 +78,7 @@ def enclosing_target_domain(transition: Transition) -> "State | None":
 
 
 def chain_named_transitions(state: State) -> tuple[Transition, ...]:
+    """Return named transitions from ``state`` up through its non-root ancestors."""
     result: list[Transition] = []
     cur: "State | None" = state
     while cur is not None and not cur._is_root:
@@ -68,6 +90,7 @@ def chain_named_transitions(state: State) -> tuple[Transition, ...]:
 
 
 def chain_eventless_transitions(state: State) -> tuple[Transition, ...]:
+    """Return automatic (eventless) transitions from ``state`` through its non-root ancestors."""
     result: list[Transition] = []
     cur: "State | None" = state
     while cur is not None and not cur._is_root:
@@ -84,6 +107,7 @@ def resolve_transition_domain(
     complete_on_enclosing_target: bool = False,
     get_effective_targets: "Callable[[Transition], Iterable[State]] | None" = None,
 ) -> "State | None":
+    """Return the lowest compound state bounding all states exited or entered by ``transition``."""
     targets = transition.targets
     if not targets:
         return None
@@ -113,6 +137,7 @@ def add_parallel_regions_to_enter(
     states_for_default_entry: OrderedSet[StateTransition],
     on_history: "Callable[[StateTransition], None] | None" = None,
 ) -> bool:
+    """Enter every sibling region of parallel state ``info.state`` not already covered."""
     for child in info.state.states:
         if not any(s.state.is_descendant(child) for s in states_to_enter):
             child_info = StateTransition(transition=info.transition, state=child)
@@ -129,6 +154,7 @@ def add_compound_initial_to_enter(
     states_for_default_entry: OrderedSet[StateTransition],
     on_history: "Callable[[StateTransition], None] | None" = None,
 ) -> bool:
+    """Expand a compound state's ``initial`` transition targets into ``states_to_enter``."""
     state = info.state
     init_t = next((t for t in state.transitions if t.initial), None)
     if init_t is None:
@@ -155,6 +181,7 @@ def add_descendants_to_enter(
     states_for_default_entry: OrderedSet[StateTransition],
     on_history: "Callable[[StateTransition], None] | None" = None,
 ) -> bool:
+    """Add ``info.state`` and its default descendants; return ``False`` on unhandled history."""
     state = info.state
     if state.is_history:
         if on_history is None:
@@ -180,6 +207,7 @@ def add_ancestors_to_enter(
     states_for_default_entry: OrderedSet[StateTransition],
     on_history: "Callable[[StateTransition], None] | None" = None,
 ) -> bool:
+    """Add ancestors between ``info.state`` and ``ancestor`` (expanding parallel regions)."""
     for anc in info.state.ancestors(parent=ancestor):
         anc_info = StateTransition(transition=info.transition, state=anc)
         states_to_enter.add(anc_info)
@@ -199,6 +227,7 @@ def populate_entry_set(
     states_for_default_entry: OrderedSet[StateTransition],
     on_history: "Callable[[StateTransition], None] | None" = None,
 ) -> bool:
+    """Populate ``states_to_enter`` for ``transition``; return ``False`` on unhandled history."""
     if (
         domain is not None
         and not domain._is_root
@@ -234,6 +263,7 @@ def populate_entry_set(
 def compute_default_initial_entry_states(
     initial_state: "State | None",
 ) -> "tuple[State, ...] | None":
+    """Return document-ordered default initial states when free of history and final states."""
     if initial_state is None:
         return None
     states_to_enter: OrderedSet[StateTransition] = OrderedSet()
@@ -255,6 +285,7 @@ def build_static_transition_plan(
     allow_empty_regions: bool = False,
     complete_on_enclosing_target: bool = False,
 ) -> "StaticTransitionPlan | None":
+    """Compile a static transition plan, or return ``None`` if entry reaches a history state."""
     if any(t.is_history for t in transition.targets):
         return None
 

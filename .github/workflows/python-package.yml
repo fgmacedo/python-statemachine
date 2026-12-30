@@ -88,17 +88,20 @@ jobs:
     - name: Benchmark PR HEAD
       run: |
         cp scripts/bench_compare.py /tmp/bench_compare.py
-        uv sync --locked --all-extras --dev
-        uv run pytest tests/test_profiling.py --benchmark-only --benchmark-disable-gc --benchmark-json=/tmp/bench-head.json
+        uv sync --locked --no-build --no-install-project --all-extras --dev
+        PYTHONPATH=. uv run --no-sync pytest tests/test_profiling.py --benchmark-only --benchmark-disable-gc --benchmark-json=/tmp/bench-head.json
     - name: Benchmark PR base
       run: |
         unset UV_EXCLUDE_NEWER
         git checkout --detach HEAD^1
-        uv sync --frozen --all-extras --dev
-        uv run --no-sync pytest tests/test_profiling.py --benchmark-only --benchmark-disable-gc --benchmark-json=/tmp/bench-base.json
+        uv sync --frozen --no-build --no-install-project --all-extras --dev
+        PYTHONPATH=. uv run --no-sync pytest tests/test_profiling.py --benchmark-only --benchmark-disable-gc --benchmark-json=/tmp/bench-base.json
     - name: Compare HEAD against base
       run: |
         rc=0
-        python3 /tmp/bench_compare.py /tmp/bench-base.json /tmp/bench-head.json --max-regression 1.35 --warn-only --output-markdown /tmp/bench-summary.md || rc=$?
-        test -f /tmp/bench-summary.md && cat /tmp/bench-summary.md >> "$GITHUB_STEP_SUMMARY"
+        python3 /tmp/bench_compare.py /tmp/bench-base.json /tmp/bench-head.json --max-regression 1.35 --warn-only > /tmp/bench-summary.md || rc=$?
+        if [ -f /tmp/bench-summary.md ]; then
+          cat /tmp/bench-summary.md
+          grep -v '^::warning ' /tmp/bench-summary.md >> "$GITHUB_STEP_SUMMARY" || true
+        fi
         exit "$rc"

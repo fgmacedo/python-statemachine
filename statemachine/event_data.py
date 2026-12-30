@@ -180,6 +180,7 @@ class DispatchContext:
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> None:
+        """Bind a direct unqueued event call without allocating ``TriggerData`` upfront."""
         self.event = event
         self.event_str = event.id
         self.args = args
@@ -189,6 +190,7 @@ class DispatchContext:
         self.has_configs = False
 
     def reset_payload(self) -> None:
+        """Clear transient event and payload references at the end of an engine step."""
         self.event = None
         self.event_str = None
         self.transition = None
@@ -204,6 +206,7 @@ class DispatchContext:
         self.has_configs = False
 
     def set_from_trigger(self, td: TriggerData) -> None:
+        """Populate event and payload slots from an already-queued :class:`TriggerData`."""
         ev = td.event
         self.event = ev
         self.event_str = str(ev) if ev is not None else None
@@ -220,6 +223,7 @@ class DispatchContext:
         target: "State | None" = None,
         source: "State | None" = None,
     ) -> None:
+        """Update ``transition``, ``state``, ``source``, and ``target`` for the active phase."""
         self.transition = transition
         st = transition.source
         src = st
@@ -237,6 +241,7 @@ class DispatchContext:
             self._event_data = None
 
     def get_trigger_data(self) -> TriggerData:
+        """Return or lazily construct the :class:`TriggerData` for the current event."""
         td = self.trigger_data
         if td is None:
             ev = self.event
@@ -248,6 +253,7 @@ class DispatchContext:
         return td
 
     def get_event_data(self) -> EventData:
+        """Return or lazily construct the :class:`EventData` for the active transition phase."""
         ed = self._event_data
         if ed is None:
             ed = EventData(trigger_data=self.get_trigger_data(), transition=self.transition)
@@ -258,6 +264,7 @@ class DispatchContext:
         return ed
 
     def build_extended_kwargs(self) -> dict[str, Any]:
+        """Build the full ``extended_kwargs`` dictionary for ``**kwargs`` or dynamic conditions."""
         kw: dict[str, Any] = self.get_event_data().extended_kwargs
         if self.has_configs:
             kw["previous_configuration"] = self.previous_configuration
