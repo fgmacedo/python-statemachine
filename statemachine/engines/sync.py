@@ -1,6 +1,8 @@
+from collections.abc import Callable
 from collections.abc import MutableSet
 from time import monotonic
 from time import sleep
+from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 
@@ -22,15 +24,150 @@ from ..transition import Transition
 from .base import _ERROR_EXECUTION
 from .base import _PLAN_MISSING
 from .base import BaseEngine
-from .base import _BoundStaticPlan
 from .base import _processing_step
 from .base import _running_engine
 
+if TYPE_CHECKING:
+    from ..statemachine import StateChart
+
 _EMPTY_TRANSITIONS: OrderedSet[Transition] = OrderedSet()
+
+_ExitStep = tuple[State, "CallbacksExecutor | None"]
+_EnterStep = tuple[
+    State,
+    Transition,
+    "CallbacksExecutor | None",
+    "Transition | None",
+    "CallbacksExecutor | None",
+]
+
+
+class _BoundStaticPlan:
+    __slots__ = (
+        "before_exec",
+        "exit_steps",
+        "exit_execs",
+        "on_exec",
+        "enter_steps",
+        "enter_execs",
+        "after_exec",
+        "invoke_states",
+        "has_mid_callbacks",
+    )
+
+    def __init__(
+        self,
+        before_exec: "CallbacksExecutor | None",
+        exit_steps: "tuple[_ExitStep, ...]",
+        on_exec: "CallbacksExecutor | None",
+        enter_steps: "tuple[_EnterStep, ...]",
+        after_exec: "CallbacksExecutor | None",
+        invoke_states: "tuple[State, ...]",
+    ) -> None:
+        self.before_exec = before_exec
+        self.exit_steps = exit_steps
+        self.exit_execs = tuple((st, ex) for st, ex in exit_steps if ex is not None)
+        self.on_exec = on_exec
+        self.enter_steps = enter_steps
+        self.enter_execs = tuple(
+            entry for entry in enter_steps if entry[2] is not None or entry[4] is not None
+        )
+        self.after_exec = after_exec
+        self.invoke_states = invoke_states
+        self.has_mid_callbacks = bool(self.exit_execs or on_exec is not None or self.enter_execs)
 
 
 class SyncEngine(BaseEngine):
     _is_sync: bool = True
+
+    def __init__(self, sm: "StateChart"):
+        super().__init__(sm)
+        self._bound_plans: "dict[int, _BoundStaticPlan] | None" = None
+
+    def _on_callbacks_changed(self) -> None:
+        super()._on_callbacks_changed()
+        if self._bound_plans is not None:
+            self._bound_plans.clear()
+
+    def _get_bound_plan(
+        self,
+        transition: Transition,
+        t_plan: StaticTransitionPlan,
+        registry: "dict[str, CallbacksExecutor]",
+    ) -> "_BoundStaticPlan | None":
+        plans = self._bound_plans
+        if plans is None:
+            plans = {}
+            self._bound_plans = plans
+        tid = id(transition)
+        bplan = plans.get(tid)
+        if bplan is not None:
+            return bplan
+        if t_plan.ordered_exit is None:
+            return None
+
+        before_exec = registry.get(transition.before.key)
+        on_exec = registry.get(transition.on.key)
+        after_exec = registry.get(transition.after.key)
+
+        exit_steps: tuple[_ExitStep, ...] = tuple(
+            (info.state, registry.get(info.state.exit.key)) for info in t_plan.ordered_exit
+        )
+
+        init_transitions = t_plan.initial_transitions
+        enter_steps: list[_EnterStep] = []
+        invoke_states: list[State] = []
+        for info in t_plan.ordered_entry:
+            target = info.state
+            if target.invoke.key in registry:
+                invoke_states.append(target)
+            enter_ex = registry.get(target.enter.key)
+            init_t = init_transitions.get(target) if init_transitions else None
+            init_ex = registry.get(init_t.on.key) if init_t is not None else None
+            enter_steps.append((target, info.transition, enter_ex, init_t, init_ex))
+
+        bplan = _BoundStaticPlan(
+            before_exec=before_exec,
+            exit_steps=exit_steps,
+            on_exec=on_exec,
+            enter_steps=tuple(enter_steps),
+            after_exec=after_exec,
+            invoke_states=tuple(invoke_states),
+        )
+        plans[tid] = bplan
+        return bplan
+
+    def _refresh_bound_plan(
+        self,
+        transition: Transition,
+        t_plan: StaticTransitionPlan,
+        bplan: _BoundStaticPlan,
+        gen: int,
+    ) -> "tuple[_BoundStaticPlan, int]":
+        if self._callbacks_generation == gen:
+            return bplan, gen
+        refreshed = self._get_bound_plan(transition, t_plan, self.sm._callbacks._registry)
+        assert refreshed is not None
+        return refreshed, self._callbacks_generation
+
+    def _record_static_history(self, t_plan: StaticTransitionPlan, raw_val: Any) -> None:
+        if t_plan.ordered_exit is not None:
+            for state in t_plan.exited_with_history:
+                self._record_history(state)
+            if t_plan.records_root_history:
+                self._record_history(self._root)
+        else:
+            states_map = self.sm.states_map
+            exited = sorted(
+                (states_map[v] for v in raw_val),
+                key=lambda s: s.document_order,
+                reverse=True,
+            )
+            for state in exited:
+                if state.history:
+                    self._record_history(state)
+            if self._root.history and any(s._parent is self._root for s in exited):
+                self._record_history(self._root)
 
     def start(self, **kwargs):
         if self.sm.current_state_value is not None:
@@ -78,6 +215,7 @@ class SyncEngine(BaseEngine):
                 with _processing_step(self):
                     self._enter_states(transitions, trigger_data, OrderedSet(), OrderedSet())
             finally:
+                self._reset_ctx()
                 self._processing.release()
         return self.processing_loop()
 
@@ -108,6 +246,7 @@ class SyncEngine(BaseEngine):
         try:
             return self._run_locked_body(first_result)
         finally:
+            self._reset_ctx()
             _running_engine.reset(token)
 
     def _run_locked_body(self, first_result: Any) -> Any:
@@ -202,11 +341,9 @@ class SyncEngine(BaseEngine):
                 or self._root_parallel_final_pending is not None
                 or not self.running
             ):
-                self._run_locked_body(result)
+                result = self._run_locked_body(result)
         finally:
-            ctx = self._ctx
-            if ctx is not None and ctx.event is not None:
-                ctx.reset_payload()
+            self._reset_ctx()
             _running_engine.reset(token)
         return result
 
@@ -380,6 +517,12 @@ class SyncEngine(BaseEngine):
         if (
             t_plan is None
             or bound_event.id == _ERROR_EXECUTION
+            or t_plan.has_final
+            or (
+                not t_plan.is_root_domain
+                and not t_plan.unchanged_config
+                and type(raw_val) is not OrderedSet
+            )
             or (
                 t_plan.ordered_exit is None
                 and not (t_plan.is_root_domain and type(raw_val) is OrderedSet)
@@ -398,8 +541,6 @@ class SyncEngine(BaseEngine):
                 self._record_static_history(t_plan, raw_val)
             if not t_plan.unchanged_config:
                 self._apply_static_config(self.sm._config, t_plan, raw_val)
-            if t_plan.has_final:
-                self._handle_static_finals(t_plan, None)
             return None
 
         bplan = self._get_bound_plan(transition, t_plan, registry)
@@ -409,7 +550,199 @@ class SyncEngine(BaseEngine):
             transition, t_plan, bplan, bound_event, raw_val, args, kwargs
         )
 
-    def _execute_static_transition(  # noqa: C901
+    def _invoke_exec(
+        self,
+        executor: CallbacksExecutor,
+        event_str: str,
+        on_error: "Callable[[Exception], None] | None",
+        get_ctx: "Callable[[], DispatchContext]",
+        transition: Transition,
+        *,
+        target: "State | None" = None,
+        source: "State | None" = None,
+        extra_configs: "tuple[OrderedSet[State], OrderedSet[State]] | None" = None,
+    ) -> list[Any]:
+        if self._has_prepare:
+            td = get_ctx().get_trigger_data()
+            call_args, call_kw = self._get_args_kwargs(
+                transition, td, target=target, source=source
+            )
+            if extra_configs is not None:
+                call_kw = {
+                    **call_kw,
+                    "previous_configuration": extra_configs[0],
+                    "new_configuration": extra_configs[1],
+                }
+            return executor.call(*call_args, on_error=on_error, **call_kw)
+        if executor.can_call_noargs:
+            return executor.call_noargs(event_str, on_error)
+        ctx = get_ctx()
+        ctx.set_transition(transition, target=target, source=source)
+        if extra_configs is not None:
+            ctx.previous_configuration = extra_configs[0]
+            ctx.new_configuration = extra_configs[1]
+            ctx.has_configs = True
+            try:
+                return executor.call_ctx(ctx, on_error)
+            finally:
+                ctx.has_configs = False
+        return executor.call_ctx(ctx, on_error)
+
+    def _compute_static_configurations(
+        self,
+        t_plan: StaticTransitionPlan,
+        raw_val: Any,
+    ) -> "tuple[OrderedSet[State], OrderedSet[State]]":
+        config = self.sm._config
+        prev_cfg = (
+            OrderedSet(config._instance_states[v] for v in raw_val)
+            if type(raw_val) is OrderedSet
+            else OrderedSet((config._instance_states[raw_val],))
+        )
+        if t_plan.unchanged_config:
+            return prev_cfg, prev_cfg
+        if t_plan.is_root_domain:
+            return prev_cfg, OrderedSet(t_plan.entry_states)
+        new_cfg = OrderedSet(s for s in prev_cfg if s.value not in t_plan.exit_values)
+        new_cfg.update(t_plan.entry_states)
+        return prev_cfg, new_cfg
+
+    def _run_static_exit(
+        self,
+        transition: Transition,
+        t_plan: StaticTransitionPlan,
+        bplan: _BoundStaticPlan,
+        non_atomic: bool,
+        event_str: str,
+        on_error: "Callable[[Exception], None] | None",
+        get_ctx: "Callable[[], DispatchContext]",
+    ) -> None:
+        if not non_atomic:
+            for state, ex in bplan.exit_execs:
+                self._invoke_exec(ex, event_str, on_error, get_ctx, transition, source=state)
+            return
+
+        config = self.sm._config
+        is_single_root = t_plan.is_root_domain and len(bplan.exit_steps) == 1
+        for state, exit_ex in bplan.exit_steps:
+            if exit_ex is not None:
+                self._invoke_exec(exit_ex, event_str, on_error, get_ctx, transition, source=state)
+            if is_single_root:
+                config.set_single_value(None)
+            else:
+                config.discard(state)
+
+    def _run_static_enter(
+        self,
+        t_plan: StaticTransitionPlan,
+        bplan: _BoundStaticPlan,
+        non_atomic: bool,
+        raw_val: Any,
+        event_str: str,
+        on_error: "Callable[[Exception], None] | None",
+        get_ctx: "Callable[[], DispatchContext]",
+    ) -> None:
+        config = self.sm._config
+        if not non_atomic:
+            if not t_plan.unchanged_config:
+                self._apply_static_config(config, t_plan, raw_val)
+            for target, trans, enter_ex, init_t, init_ex in bplan.enter_execs:
+                if enter_ex is not None:
+                    self._invoke_exec(enter_ex, event_str, on_error, get_ctx, trans, target=target)
+                if init_ex is not None:
+                    self._invoke_exec(
+                        init_ex, event_str, on_error, get_ctx, cast(Transition, init_t)
+                    )
+            return
+
+        is_single_entry = t_plan.is_root_domain and len(bplan.enter_steps) == 1
+        for target, trans, enter_ex, init_t, init_ex in bplan.enter_steps:
+            if is_single_entry:
+                config.set_single_value(target.value)
+            else:
+                config.add(target)
+            if enter_ex is not None:
+                self._invoke_exec(enter_ex, event_str, on_error, get_ctx, trans, target=target)
+            if init_ex is not None:
+                self._invoke_exec(init_ex, event_str, on_error, get_ctx, cast(Transition, init_t))
+
+    def _run_static_after(
+        self,
+        transition: Transition,
+        after_exec: CallbacksExecutor,
+        event_str: str,
+        get_ctx: "Callable[[], DispatchContext]",
+    ) -> None:
+        try:
+            self._invoke_exec(
+                after_exec,
+                event_str,
+                None,
+                get_ctx,
+                transition,
+                target=transition.target,
+            )
+        except InvalidDefinition:
+            self.clear()
+            raise
+        except Exception as e:
+            if self.sm.catch_errors_as_events:
+                self._send_error_execution(e, get_ctx().get_trigger_data())
+            else:
+                self.clear()
+                raise
+
+    def _run_static_phases(
+        self,
+        transition: Transition,
+        t_plan: StaticTransitionPlan,
+        bplan: _BoundStaticPlan,
+        raw_val: Any,
+        event_str: str,
+        on_error: "Callable[[Exception], None] | None",
+        get_ctx: "Callable[[], DispatchContext]",
+    ) -> "tuple[list[Any], _BoundStaticPlan]":
+        result: list[Any] = []
+        gen = self._callbacks_generation
+
+        if bplan.before_exec is not None:
+            result += self._invoke_exec(bplan.before_exec, event_str, None, get_ctx, transition)
+            bplan, gen = self._refresh_bound_plan(transition, t_plan, bplan, gen)
+
+        if self._compiled.has_history:
+            self._record_static_history(t_plan, raw_val)
+
+        non_atomic = not self.sm.atomic_configuration_update and bplan.has_mid_callbacks
+        self._run_static_exit(transition, t_plan, bplan, non_atomic, event_str, on_error, get_ctx)
+        bplan, gen = self._refresh_bound_plan(transition, t_plan, bplan, gen)
+
+        if bplan.on_exec is not None:
+            extra_configs = (
+                self._compute_static_configurations(t_plan, raw_val)
+                if (bplan.on_exec.needs_configurations or self._has_prepare)
+                else None
+            )
+            result += self._invoke_exec(
+                bplan.on_exec,
+                event_str,
+                on_error,
+                get_ctx,
+                transition,
+                extra_configs=extra_configs,
+            )
+            bplan, gen = self._refresh_bound_plan(transition, t_plan, bplan, gen)
+
+        self._run_static_enter(t_plan, bplan, non_atomic, raw_val, event_str, on_error, get_ctx)
+        bplan, gen = self._refresh_bound_plan(transition, t_plan, bplan, gen)
+
+        if bplan.invoke_states:
+            td_kwargs = get_ctx().get_trigger_data().kwargs
+            for state in bplan.invoke_states:
+                self._invoke_manager.mark_for_invoke(state, td_kwargs)
+
+        return result, bplan
+
+    def _execute_static_transition(
         self,
         transition: Transition,
         t_plan: StaticTransitionPlan,
@@ -424,11 +757,7 @@ class SyncEngine(BaseEngine):
         event_str = bound_event.id
         self._microstep_count += 1
         on_error = self._on_error_handler()
-        result: list[Any] = []
-        has_final = t_plan.has_final
-        entry_results_by_state: dict[State, list[Any]] | None = {} if has_final else None
         ctx: DispatchContext | None = None
-        non_atomic = not sm.atomic_configuration_update and bplan.has_mid_callbacks
 
         def _get_ctx() -> DispatchContext:
             nonlocal ctx
@@ -437,136 +766,10 @@ class SyncEngine(BaseEngine):
                 ctx.set_payload(bound_event, args, kwargs)
             return ctx
 
-        def _run_enter_callbacks(
-            target: State,
-            trans: Transition,
-            enter_ex: CallbacksExecutor | None,
-            init_t: Transition | None,
-            init_ex: CallbacksExecutor | None,
-        ) -> None:
-            if enter_ex is not None:
-                if enter_ex.can_call_noargs:
-                    enter_res = enter_ex.call_noargs(event_str, on_error)
-                else:
-                    c = _get_ctx()
-                    c.set_transition(trans, target=target)
-                    enter_res = enter_ex.call_ctx(c, on_error)
-                if entry_results_by_state is not None and target.final and enter_res:
-                    entry_results_by_state[target] = enter_res
-            if init_ex is not None:
-                if init_ex.can_call_noargs:
-                    init_ex.call_noargs(event_str, on_error)
-                else:
-                    c = _get_ctx()
-                    c.set_transition(cast(Transition, init_t))
-                    init_ex.call_ctx(c, on_error)
-
         try:
-            before_exec = bplan.before_exec
-            if before_exec is not None:
-                if before_exec.can_call_noargs:
-                    result += before_exec.call_noargs(event_str, None)
-                else:
-                    c = _get_ctx()
-                    c.set_transition(transition)
-                    result += before_exec.call_ctx(c, None)
-
-            if self._compiled.has_history:
-                self._record_static_history(t_plan, raw_val)
-
-            if non_atomic:
-                ordered_exit = t_plan.ordered_exit
-                assert ordered_exit is not None
-                exit_map = dict(bplan.exit_execs) if bplan.exit_execs else None
-                is_single_root = t_plan.is_root_domain and len(ordered_exit) == 1
-                for info in ordered_exit:
-                    st = info.state
-                    if exit_map is not None:
-                        ex = exit_map.get(st)
-                        if ex is not None:
-                            if ex.can_call_noargs:
-                                ex.call_noargs(event_str, on_error)
-                            else:
-                                c = _get_ctx()
-                                c.set_transition(transition, source=st)
-                                ex.call_ctx(c, on_error)
-                    if is_single_root:
-                        config.set_single_value(None)
-                    else:
-                        config.discard(st)
-            else:
-                for state, ex in bplan.exit_execs:
-                    if ex.can_call_noargs:
-                        ex.call_noargs(event_str, on_error)
-                    else:
-                        c = _get_ctx()
-                        c.set_transition(transition, source=state)
-                        ex.call_ctx(c, on_error)
-
-            on_exec = bplan.on_exec
-            if on_exec is not None:
-                if on_exec.can_call_noargs:
-                    result += on_exec.call_noargs(event_str, on_error)
-                else:
-                    c = _get_ctx()
-                    c.set_transition(transition)
-                    if on_exec.needs_configurations:
-                        prev_cfg = (
-                            OrderedSet(config._instance_states[v] for v in raw_val)
-                            if type(raw_val) is OrderedSet
-                            else config._single_set_for(raw_val)
-                        )
-                        c.previous_configuration = prev_cfg
-                        if t_plan.unchanged_config:
-                            c.new_configuration = prev_cfg
-                        elif t_plan.is_root_domain:
-                            c.new_configuration = OrderedSet(t_plan.entry_states)
-                        else:
-                            new_cfg = OrderedSet(
-                                s for s in prev_cfg if s.value not in t_plan.exit_values
-                            )
-                            new_cfg.update(t_plan.entry_states)
-                            c.new_configuration = new_cfg
-                        c.has_configs = True
-                    try:
-                        result += on_exec.call_ctx(c, on_error)
-                    finally:
-                        c.has_configs = False
-
-            if non_atomic:
-                enter_map = (
-                    {t: (tr, ex, it, iex) for t, tr, ex, it, iex in bplan.enter_execs}
-                    if bplan.enter_execs
-                    else None
-                )
-                is_single_entry = t_plan.is_root_domain and len(t_plan.ordered_entry) == 1
-                for info in t_plan.ordered_entry:
-                    target = info.state
-                    if is_single_entry:
-                        config.set_single_value(target.value)
-                    else:
-                        config.add(target)
-                    if enter_map is not None:
-                        entry = enter_map.get(target)
-                        if entry is not None:
-                            _run_enter_callbacks(target, *entry)
-            else:
-                if not t_plan.unchanged_config:
-                    self._apply_static_config(config, t_plan, raw_val)
-
-                for target, trans, enter_ex, init_t, init_ex in bplan.enter_execs:
-                    _run_enter_callbacks(target, trans, enter_ex, init_t, init_ex)
-
-            if bplan.has_invoke:
-                td_kwargs = _get_ctx().get_trigger_data().kwargs
-                registry = sm._callbacks._registry
-                for info in t_plan.ordered_entry:
-                    if info.state.invoke.key in registry:
-                        self._invoke_manager.mark_for_invoke(info.state, td_kwargs)
-
-            if has_final:
-                self._handle_static_finals(t_plan, entry_results_by_state)
-
+            result, bplan = self._run_static_phases(
+                transition, t_plan, bplan, raw_val, event_str, on_error, _get_ctx
+            )
         except InvalidDefinition:
             config.restore_raw_value(raw_val)
             self.clear()
@@ -579,24 +782,8 @@ class SyncEngine(BaseEngine):
             self.clear()
             raise
 
-        after_exec = bplan.after_exec
-        if after_exec is not None:
-            try:
-                if after_exec.can_call_noargs:
-                    after_exec.call_noargs(event_str, None)
-                else:
-                    c = _get_ctx()
-                    c.set_transition(transition, target=transition.target)
-                    after_exec.call_ctx(c, None)
-            except InvalidDefinition:
-                self.clear()
-                raise
-            except Exception as e:
-                if sm.catch_errors_as_events:
-                    self._send_error_execution(e, _get_ctx().get_trigger_data())
-                else:
-                    self.clear()
-                    raise
+        if bplan.after_exec is not None:
+            self._run_static_after(transition, bplan.after_exec, event_str, _get_ctx)
 
         if not result:
             return None
@@ -793,8 +980,6 @@ class SyncEngine(BaseEngine):
         if not ordered_states:
             return result
         on_error = self._on_error_handler()
-        ev = trigger_data.event
-        ev_str = str(ev) if ev is not None else None
 
         for info in ordered_states:
             self._invoke_manager.cancel_for_state(info.state)
@@ -803,7 +988,6 @@ class SyncEngine(BaseEngine):
                 info.state.exit.key,
                 info.transition,
                 trigger_data,
-                ev_str,
                 on_error,
                 source=info.state,
             )

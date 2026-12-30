@@ -1,3 +1,7 @@
+import gc
+import pickle
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 
 import pytest
@@ -5,6 +9,7 @@ from statemachine._body_scope import _active_scopes
 from statemachine._body_scope import current_body_scope
 from statemachine._body_scope import pop_body_scope
 from statemachine._body_scope import push_body_scope
+from statemachine.blueprint import StateBodyOptions
 from statemachine.blueprint import _state_to_blueprint
 from statemachine.blueprint import iter_blueprint_declarations
 from statemachine.callback_names import ambiguous_callback_names
@@ -22,6 +27,7 @@ from statemachine.exceptions import InvalidDefinition
 from statemachine.exceptions import NameClashWarning
 from statemachine.factory import root_state
 from statemachine.graph import visit_connected_states
+from statemachine.model import Model
 from statemachine.states import States
 from statemachine.transition import Transition
 
@@ -194,6 +200,30 @@ class TestBlueprintAndMroFastPaths:
         assert merged_root.transitions is base_root.transitions
         assert merged_root.events is base_root.events
 
+        with pytest.raises(AttributeError):
+            Sub.__blueprint__.name = "Mutated"  # type: ignore[misc]
+        with pytest.raises(AttributeError):
+            merged_root.id = "mutated"  # type: ignore[misc]
+        with pytest.raises(AttributeError):
+            merged_root.transitions[0].order = 99  # type: ignore[misc]
+        with pytest.raises(AttributeError):
+            StateBodyOptions().initial = True  # type: ignore[misc]
+
+    def test_expanded_prefix_transition_lowering_and_history_immutability(self):
+        class ErrSM(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            h = HistoryState()
+            default_h = h.to(a)
+            error_boom = a.to(b)
+
+        with pytest.raises(AttributeError):
+            ErrSM.__own_blueprint__.history[0].id = "mutated"  # type: ignore[misc]
+
+        sm = ErrSM()
+        sm.send("error.boom")
+        assert sm.b.is_active
+
     def test_iter_blueprint_declarations_covers_all_kinds(self):
         class Kind(Enum):
             idle = 1
@@ -303,7 +333,7 @@ class TestFinalTransitionValidationAndGraphHelpers:
         assert visited == {"a", "b", "c"}
 
 
-class TestStep1CompileArchOptimizations:
+class TestCompiledInitialAndBlueprintPaths:
     def test_default_initial_entry_states_all_topologies_and_caching(self):
         class Atomic(StateChart):
             a = State(initial=True)
@@ -503,7 +533,7 @@ class TestStep1CompileArchOptimizations:
         from statemachine.io import create_machine_class_from_definition
 
         cls = create_machine_class_from_definition(
-            "IOEdgeBench",
+            "IOCompoundHistory",
             states={
                 "p": {
                     "initial": True,
@@ -532,7 +562,13 @@ class TestStep1CompileArchOptimizations:
             )
 
 
-class TestStep2LazyIndexEventAndSpecMaterialization:
+class _PicklableBoundEventSM(StateChart):
+    a = State(initial=True)
+    b = State(final=True)
+    go = a.to(b)
+
+
+class TestLazyCallbackIndexAndSpecMaterialization:
     def test_lazy_callback_index_skipped_on_callback_free_machine_and_materialized_on_demand(self):
         class CleanSM(StateChart):
             a = State(initial=True)
@@ -628,3 +664,96 @@ class TestStep2LazyIndexEventAndSpecMaterialization:
         direct = InstanceState(SM.a, sm, {})
         assert direct == SM.a
         assert direct.is_active is True
+
+    def test_detached_bound_event_model_binding_pickle_and_machine_kwarg(self):
+        assert "_cached_mro_attrs" not in Model.__dict__
+
+        class SM(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+        fn = SM().go
+        gc.collect()
+        fn()
+        assert fn._sm is not None
+        assert fn._sm.b.is_active
+
+        m = Model()
+        SM(model=m).bind_events_to(m)
+        gc.collect()
+        m.go()  # type: ignore[attr-defined]
+        assert m.state == "b"
+
+        sm = _PicklableBoundEventSM()
+        bev = pickle.loads(pickle.dumps(sm.go))
+        del sm
+        gc.collect()
+        bev()
+        assert bev._sm is not None
+        assert bev._sm.b.is_active
+
+        sm2 = SM()
+        with pytest.raises(TypeError, match="machine"):
+            sm2.go(machine="custom")
+
+    def test_custom_dir_and_getattr_callbacks_are_not_skipped(self):
+        class DynamicDirSM(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+            def __init__(self):
+                self.calls: list[str] = []
+                super().__init__()
+
+            def __dir__(self):
+                return [*super().__dir__(), "on_go", "on_enter_b"]
+
+            def __getattr__(self, name: str):
+                if name in ("on_go", "on_enter_b"):
+                    return lambda: self.calls.append(name)
+                raise AttributeError(name)
+
+        sm = DynamicDirSM()
+        sm.go()
+        assert sm.calls == ["on_go", "on_enter_b"]
+
+    def test_concurrent_first_instantiation_builds_callback_index_safely(self):
+        class ConcurrentSM(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b, before="before_go")
+
+            def __init__(self):
+                self.log: list[str] = []
+                super().__init__()
+
+            def on_enter_a(self):
+                self.log.append("enter_a")
+
+            def before_go(self):
+                self.log.append("before_go")
+
+            def on_go(self):
+                self.log.append("on_go")
+
+            def on_enter_b(self):
+                self.log.append("enter_b")
+
+        assert "_all_conventional_names" not in ConcurrentSM.__dict__
+        barrier = threading.Barrier(8)
+
+        def worker() -> list[str]:
+            barrier.wait(timeout=5)
+            sm = ConcurrentSM()
+            sm.go()
+            return sm.log
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(worker) for _ in range(8)]
+            results = [f.result(timeout=5) for f in futures]
+
+        assert results == [["enter_a", "before_go", "on_go", "enter_b"]] * 8
+        ConcurrentSM._build_callback_index()
+        ConcurrentSM._refresh_mro_attrs_cache()

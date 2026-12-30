@@ -36,7 +36,7 @@ class FlatStateChart(StateChart):
     toggle = off.to(on) | on.to(off)
 
 
-class TestBoundEventCachingAndWeakref:
+class TestBoundEventCachingAndLifecycle:
     def test_bound_event_cached_in_instance_dict(self):
         sm = FlatToggle()
         first = sm.toggle
@@ -47,20 +47,19 @@ class TestBoundEventCachingAndWeakref:
         sm.toggle()
         assert sm.current_state_value == "on"
 
-    def test_bound_event_uses_weakref_no_cycle(self):
+    def test_detached_bound_event_works_and_machine_collects_after_drop(self):
         sm = FlatToggle()
         ref = weakref.ref(sm)
-        bound = sm.toggle
-        sm.toggle()
-        sm.send("toggle")
-        assert bound._sm is sm
-
+        fn = sm.toggle
         del sm
         gc.collect()
+        assert ref() is not None
+        fn()
+        assert ref().current_state_value == "on"  # type: ignore[union-attr]
+
+        del fn
+        gc.collect()
         assert ref() is None
-        assert bound._sm is None
-        with pytest.raises(AssertionError):
-            bound()
 
     def test_pickle_and_deepcopy_exclude_bound_events(self):
         sm = FlatToggle()
@@ -92,18 +91,36 @@ class TestBoundEventCachingAndWeakref:
         bound_pickled = pickle.loads(pickle.dumps(sm.toggle))
         assert bound_pickled._sm is not None
 
-    def test_send_bound_events_cache_cap_and_non_str(self):
+    def test_bound_events_only_cache_declared_events_and_reject_non_str(self):
         sm = FlatStateChart()
         for i in range(270):
             sm.send(f"unknown_{i}")
-        assert len(sm._bound_events) == 256
+        assert len(sm._bound_events) == 0
+
+        dynamic_bound = sm._bind_event(Event("done.invoke.dynamic"))
+        assert dynamic_bound == "done.invoke.dynamic"
+        assert len(sm._bound_events) == 0
 
         bound_toggle = sm._bind_event(Event("toggle"))
         assert bound_toggle == "toggle"
-        assert len(sm._bound_events) == 256
+        assert list(sm._bound_events) == ["toggle"]
+
+        sm.send("toggle")
+        assert list(sm._bound_events) == ["toggle"]
 
         with pytest.raises(InvalidDefinition):
             sm.send(123)  # type: ignore[arg-type]
+
+    def test_machine_kwarg_raises_type_error_upfront(self):
+        for cls in (FlatToggle, FlatStateChart):
+            sm = cls()
+            with pytest.raises(TypeError, match="multiple values for keyword argument 'machine'"):
+                sm.toggle(machine="custom")
+            assert sm.current_state_value == "off"
+
+            with pytest.raises(TypeError, match="multiple values for keyword argument 'machine'"):
+                sm.send("toggle", machine="custom")
+            assert sm.current_state_value == "off"
 
     def test_non_class_descriptor_events_not_cached_in_inst_dict(self):
         sm = FlatToggle()
@@ -187,8 +204,8 @@ class TestLazyEventQueue:
         assert q.is_empty() is True
 
 
-class TestConfigurationFastHelpers:
-    def test_configuration_fast_helpers(self):
+class TestConfigurationHelpersAndIsolation:
+    def test_configuration_update_helpers(self):
         class ParallelSM(StateChart):
             class active(State.Parallel, initial=True):
                 class r1(State.Compound):
@@ -227,6 +244,19 @@ class TestConfigurationFastHelpers:
         assert sm.configuration_values == OrderedSet(["active", "r1", "a1"])
         cfg.restore_raw_value("idle")
         assert sm.current_state_value == "idle"
+
+    def test_mutating_configuration_does_not_persist_across_transitions(self):
+        class TwoStep(StateMachine):
+            s1 = State(initial=True)
+            s2 = State()
+            go = s1.to(s2)
+            back = s2.to(s1)
+
+        sm = TwoStep()
+        sm.configuration.add(sm.s2)
+        sm.go()
+        sm.back()
+        assert list(sm.configuration) == [sm.s1]
 
 
 class TestDirectSyncDispatch:
@@ -278,14 +308,14 @@ class TestDirectSyncDispatch:
         assert sm.back() == 42
         assert sm.current_state_value == "s1"
 
-        # Unchanged config with empty callback registry
+    def test_internal_self_transition_with_empty_registry(self):
         class SilentOnly(StateMachine):
             s1 = State(initial=True)
             noop = s1.to.itself(internal=True)
 
-        sm_silent = SilentOnly()
-        assert sm_silent.noop() is None
-        assert sm_silent.current_state_value == "s1"
+        sm = SilentOnly()
+        assert sm.noop() is None
+        assert sm.current_state_value == "s1"
 
     def test_guards_and_validators_paths(self):
         class GuardedSM(StateMachine):
@@ -340,7 +370,40 @@ class TestDirectSyncDispatch:
         assert sm.go() is None
         assert sm.current_state_value == "s1"
 
-    def test_parameterized_callbacks_fallback_to_microstep(self):
+    def test_failing_cond_queues_event_and_returns_its_result(self):
+        class CondQueuesOther(StateChart):
+            s1 = State(initial=True)
+            s2 = State(final=True)
+            try_go = s1.to(s2, cond="fail_and_send")
+            other = s1.to(s2, on="produce")
+
+            def fail_and_send(self):
+                self.send("other")
+                return False
+
+            def produce(self):
+                return "from_other"
+
+        sm = CondQueuesOther()
+        assert sm.try_go() == "from_other"
+        assert sm.current_state_value == "s2"
+
+    def test_external_model_with_scalar_child_state(self):
+        class CompoundSM(StateChart):
+            class comp(State.Compound, initial=True):
+                child_a = State(initial=True)
+                child_b = State()
+                go = child_a.to(child_b) | child_b.to(child_a)
+
+        class ExternalModel:
+            state = "child_a"
+
+        model = ExternalModel()
+        sm = CompoundSM(model=model)
+        sm.go()
+        assert model.state == "child_b"
+
+    def test_parameterized_callbacks_dispatch(self):
         class ParamSM(StateMachine):
             s1 = State(initial=True)
             s2 = State()
@@ -368,7 +431,7 @@ class TestDirectSyncDispatch:
         sm3.t_after()
         assert sm3.seen_after == "s2"
 
-    def test_parameterized_exit_enter_and_initial_callbacks_fallback(self):
+    def test_parameterized_exit_enter_and_compound_initial(self):
         class ExitArgSM(StateMachine):
             s1 = State(initial=True)
             s2 = State()
@@ -639,7 +702,7 @@ class TestDirectSyncDispatch:
         sm3.escape()
         assert sm3.current_state_value == "idle"
 
-    def test_history_final_invoke_eventless_prepare_empty_regions_debug(self, caplog):
+    def test_history_final_invoke_eventless_uml_and_debug(self, caplog):
         class HistSM(StateChart):
             class comp(State.Compound, initial=True):
                 a = State(initial=True)

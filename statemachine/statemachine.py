@@ -393,7 +393,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         inst_dict: dict[str, Any] = object.__getattribute__(self, "__dict__")
         engine = inst_dict.get("_engine")
         if engine is not None:
-            engine._has_prepare = engine._prepare_key in registry
+            engine._on_callbacks_changed()
         return self
 
     def _register_callbacks(self, listeners: list[object], check_names: bool = True):
@@ -421,7 +421,11 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
             self._check_listener_names(tail_listeners, stacklevel=3)
         if listeners:
             self._listeners.update({id(listener): listener for listener in listeners})
-        machine_listener = Listener.from_obj(self, skip_attrs=self._protected_attrs)
+        machine_listener = Listener.from_obj(
+            self,
+            skip_attrs=self._protected_attrs,
+            mro_attrs=cls._get_mro_attrs(),
+        )
         base_listeners = Listeners.from_listeners((machine_listener, *tail_listeners))
 
         if not self._scoped_specs:
@@ -598,10 +602,12 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         cached = self._bound_events.get(event)
         if cached is not None:
             return cached
-        bound = cast(BoundEvent, self.__class__._events.get(event, event).__get__(self, None))
-        if len(self._bound_events) < 256:
+        declared = self.__class__._events.get(event)
+        if declared is not None:
+            bound = cast(BoundEvent, declared.__get__(self, None))
             self._bound_events[bound.id] = bound
-        return bound
+            return bound
+        return cast(BoundEvent, event.__get__(self, None))
 
     @property
     def allowed_events(self) -> "list[Event]":
@@ -666,13 +672,14 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
             event_instance = bound_events.get(event)
             if event_instance is None:
                 event_instance = BoundEvent.for_machine(self, event)
-                if len(bound_events) < 256:
-                    bound_events[event_instance.id] = event_instance
+                if event in self.__class__._events:
+                    bound_events[event] = event_instance
             if (
                 send_id is None
                 and not event_instance.delay
                 and not event_instance.internal
                 and self._engine._is_sync
+                and (not kwargs or "machine" not in kwargs)
             ):
                 return self._engine.dispatch_external(event_instance, args, kwargs)  # type: ignore[union-attr]
         else:

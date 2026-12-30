@@ -191,6 +191,10 @@ class DispatchContext:
     def reset_payload(self) -> None:
         self.event = None
         self.event_str = None
+        self.transition = None
+        self.state = None
+        self.source = None
+        self.target = None
         self.args = ()
         self.kwargs = EMPTY_KWARGS
         self.trigger_data = None

@@ -201,8 +201,7 @@ _ANY_STATE_REF = AnyStateRef()
 StateRef = StatePathRef | StateTokenRef | AnyStateRef
 
 
-@dataclass(slots=True)
-class TransitionBlueprint:
+class TransitionBlueprint(NamedTuple):
     """Specification of a single transition."""
 
     source: StateRef
@@ -217,22 +216,10 @@ class TransitionBlueprint:
     order: int = 0
 
     def with_events(self, events: tuple[str, ...]) -> "TransitionBlueprint":
-        return TransitionBlueprint(
-            source=self.source,
-            targets=self.targets,
-            events=events,
-            unnamed_events=self.unnamed_events,
-            inline_event_specs=self.inline_event_specs,
-            internal=self.internal,
-            initial=self.initial,
-            callbacks=self.callbacks,
-            scope_id=self.scope_id,
-            order=self.order,
-        )
+        return self._replace(events=events)
 
 
-@dataclass(slots=True)
-class HistoryBlueprint:
+class HistoryBlueprint(NamedTuple):
     """Specification of a :class:`HistoryState`."""
 
     id: str
@@ -243,8 +230,7 @@ class HistoryBlueprint:
     token: "int | None" = None
 
 
-@dataclass(slots=True)
-class StateBlueprint:
+class StateBlueprint(NamedTuple):
     """Specification of a state (root, compound, parallel, or atomic)."""
 
     id: str
@@ -288,91 +274,45 @@ class StateBlueprint:
         extra_attrs: tuple[tuple[str, Any], ...] = (),
         from_enum: bool = False,
     ) -> "StateBlueprint":
-        bp = object.__new__(cls)
-        bp.id = id
-        bp.name = name
-        bp.value = value
-        bp.initial = initial
-        bp.final = final
-        bp.parallel = parallel
-        bp.states = ()
-        bp.history = ()
-        bp.transitions = ()
-        bp.events = ()
-        bp.event_aliases = ()
-        bp.state_aliases = ()
-        bp.unnamed_events = ()
-        bp.callbacks = callbacks
-        bp.state_callbacks = ()
-        bp.event_callbacks = ()
-        bp.methods = ()
-        bp.token = token
-        bp.scope_id = None
-        bp.origin_scopes = origin_scopes
-        bp.state_cls = state_cls
-        bp.extra_attrs = extra_attrs
-        bp.from_enum = from_enum
-        return bp
+        return _tuple_new(
+            cls,
+            (
+                id,
+                name,
+                value,
+                initial,
+                final,
+                parallel,
+                (),
+                (),
+                (),
+                (),
+                (),
+                (),
+                (),
+                callbacks,
+                (),
+                (),
+                (),
+                token,
+                None,
+                origin_scopes,
+                state_cls,
+                extra_attrs,
+                from_enum,
+            ),
+        )
 
     def with_id_and_scope(self, new_id: str, scope_id: int) -> "StateBlueprint":
-        cp = object.__new__(StateBlueprint)
-        cp.id = new_id
-        cp.name = self.name
-        cp.value = self.value
-        cp.initial = self.initial
-        cp.final = self.final
-        cp.parallel = self.parallel
-        cp.states = self.states
-        cp.history = self.history
-        cp.transitions = self.transitions
-        cp.events = self.events
-        cp.event_aliases = self.event_aliases
-        cp.state_aliases = self.state_aliases
-        cp.unnamed_events = self.unnamed_events
-        cp.callbacks = self.callbacks
-        cp.state_callbacks = self.state_callbacks
-        cp.event_callbacks = self.event_callbacks
-        cp.methods = self.methods
-        cp.token = self.token
-        cp.scope_id = self.scope_id
-        cp.origin_scopes = self.origin_scopes | {scope_id}
-        cp.state_cls = self.state_cls
-        cp.extra_attrs = self.extra_attrs
-        cp.from_enum = self.from_enum
-        return cp
+        return self._replace(id=new_id, origin_scopes=self.origin_scopes | {scope_id})
 
     def with_origin_scopes(self, extra_scopes: frozenset[int]) -> "StateBlueprint":
         if extra_scopes <= self.origin_scopes:
             return self
-        return StateBlueprint(
-            id=self.id,
-            name=self.name,
-            value=self.value,
-            initial=self.initial,
-            final=self.final,
-            parallel=self.parallel,
-            states=self.states,
-            history=self.history,
-            transitions=self.transitions,
-            events=self.events,
-            event_aliases=self.event_aliases,
-            state_aliases=self.state_aliases,
-            unnamed_events=self.unnamed_events,
-            callbacks=self.callbacks,
-            state_callbacks=self.state_callbacks,
-            event_callbacks=self.event_callbacks,
-            methods=self.methods,
-            token=self.token,
-            scope_id=self.scope_id,
-            origin_scopes=self.origin_scopes | extra_scopes,
-            state_cls=self.state_cls,
-            extra_attrs=self.extra_attrs,
-            from_enum=self.from_enum,
-        )
+        return self._replace(origin_scopes=self.origin_scopes | extra_scopes)
 
 
-@dataclass(slots=True)
-class StateChartBlueprint:
+class StateChartBlueprint(NamedTuple):
     """Complete, format-neutral blueprint of a statechart."""
 
     name: str
@@ -383,7 +323,6 @@ class StateChartBlueprint:
     validate_final_reachability: bool = True
     validate_callback_name_conflicts: bool = True
     allow_empty_regions: bool = False
-    complete_on_enclosing_target: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -508,17 +447,20 @@ def _transition_to_blueprint(
         else ()
     )
 
-    return TransitionBlueprint(
-        source=_ref_for_state(transition.source, known_tokens),
-        targets=target_refs,
-        events=events_tuple,
-        unnamed_events=unnamed_tuple,
-        inline_event_specs=inline_specs_tuple,
-        internal=transition.internal,
-        initial=transition.initial,
-        callbacks=callbacks,
-        scope_id=scope_id,
-        order=transition._order,
+    return _tuple_new(
+        TransitionBlueprint,
+        (
+            _ref_for_state(transition.source, known_tokens),
+            target_refs,
+            events_tuple,
+            unnamed_tuple,
+            inline_specs_tuple,
+            transition.internal,
+            transition.initial,
+            callbacks,
+            scope_id,
+            transition._order,
+        ),
     )
 
 
@@ -692,8 +634,7 @@ def _all_descendant_tokens(bp: StateBlueprint) -> set[int]:
     return tokens
 
 
-@dataclass(slots=True)
-class StateBodyOptions:
+class StateBodyOptions(NamedTuple):
     """Optional state metadata and inline callbacks passed to :func:`read_body_blueprint`."""
 
     value: Any = None
@@ -827,36 +768,40 @@ class _BodyBlueprintReader:
         if len(self.transitions) > 1:
             self.transitions.sort(key=_TRANSITION_ORDER)
         state_callbacks, event_callbacks = self._collect_scope_callbacks()
+        opts = self.options
         own_callbacks = (
             ()
-            if self.options in _PREBUILT_EMPTY_CALLBACK_OPTIONS
-            else _collect_inline_callbacks(self.options)
+            if (
+                opts.enter is None
+                and opts.exit is None
+                and opts.invoke is None
+                and opts.donedata is None
+            )
+            else _collect_inline_callbacks(opts)
         )
 
-        blueprint = object.__new__(StateBlueprint)
-        blueprint.id = self.state_id
-        blueprint.name = self.name
-        blueprint.value = self.options.value
-        blueprint.initial = self.options.initial
-        blueprint.final = self.options.final
-        blueprint.parallel = self.options.parallel
-        blueprint.states = tuple(child_states)
-        blueprint.history = tuple(child_histories) if child_histories else ()
-        blueprint.transitions = tuple(self.transitions) if self.transitions else ()
-        blueprint.events = tuple(self.events) if self.events else ()
-        blueprint.event_aliases = tuple(self.event_aliases) if self.event_aliases else ()
-        blueprint.state_aliases = tuple(self.state_aliases) if self.state_aliases else ()
-        blueprint.unnamed_events = tuple(self.unnamed_events) if self.unnamed_events else ()
-        blueprint.callbacks = own_callbacks
-        blueprint.state_callbacks = state_callbacks
-        blueprint.event_callbacks = event_callbacks
-        blueprint.methods = tuple(self.methods) if self.methods else ()
-        blueprint.token = self.token
-        blueprint.scope_id = self.scope_id
-        blueprint.origin_scopes = own_origin_scopes
-        blueprint.state_cls = State
-        blueprint.extra_attrs = ()
-        blueprint.from_enum = False
+        blueprint = StateBlueprint(
+            id=self.state_id,
+            name=self.name,
+            value=opts.value,
+            initial=opts.initial,
+            final=opts.final,
+            parallel=opts.parallel,
+            states=tuple(child_states),
+            history=tuple(child_histories),
+            transitions=tuple(self.transitions),
+            events=tuple(self.events),
+            event_aliases=tuple(self.event_aliases),
+            state_aliases=tuple(self.state_aliases),
+            unnamed_events=tuple(self.unnamed_events),
+            callbacks=own_callbacks,
+            state_callbacks=state_callbacks,
+            event_callbacks=event_callbacks,
+            methods=tuple(self.methods),
+            token=self.token,
+            scope_id=self.scope_id,
+            origin_scopes=own_origin_scopes,
+        )
         return blueprint, self.history_default_attrs
 
     def _register_state_entry(self, sid: str, st: State) -> None:
@@ -938,17 +883,7 @@ class _BodyBlueprintReader:
             )
         self.history_default_attrs.append(attr_name)
         for t in raw_transitions:
-            if id(t) not in self.bound_transition_index:
-                self.bound_transition_index[id(t)] = len(self.transitions)
-                self.transitions.append(
-                    _transition_to_blueprint(
-                        t,
-                        extra_events=(),
-                        scope_id=self.scope_id,
-                        machine_owned_funcs=self.machine_owned_funcs,
-                        known_tokens=self.seen_tokens,
-                    )
-                )
+            self._record_bare_transition(t)
 
     def _bind_transition_events(self, t: Transition, expanded_ids: tuple[str, ...]) -> None:
         tid = id(t)
@@ -968,7 +903,7 @@ class _BodyBlueprintReader:
                 extra_events=expanded_ids,
                 scope_id=self.scope_id,
                 machine_owned_funcs=self.machine_owned_funcs,
-                known_tokens=self.seen_tokens,
+                known_tokens=self.all_known_tokens,
             )
         )
 
@@ -1008,63 +943,28 @@ class _BodyBlueprintReader:
             key, _as_transition_list(val._transitions), specs, is_explicit_event_obj=True
         )
 
-    def _try_fast_add_transition(self, key: str, val: "Transition | TransitionList") -> bool:
-        if key.startswith(_EXPANDED_EVENT_PREFIXES):
-            return False
-        if isinstance(val, TransitionList):
-            ts = val.transitions
-            if len(ts) != 1:
-                return False
-            t = ts[0]
+    def _add_transition_item(self, key: str, val: "Transition | TransitionList") -> None:
+        raw_transitions = _as_transition_list(val)
+        if not key.startswith(_EXPANDED_EVENT_PREFIXES):
+            if len(raw_transitions) == 1 and not raw_transitions[0].source.is_history:
+                self.events.append(EventSpec._bare(key))
+                self._bind_transition_events(raw_transitions[0], (key,))
+                return
+            specs = [EventSpec._bare(key)]
         else:
-            t = val
-        tid = id(t)
-        if t.source.is_history or tid in self.bound_transition_index or t._events._items:
-            return False
-        self.events.append(EventSpec._bare(key))
-        self.bound_transition_index[tid] = len(self.transitions)
-        raw_targets = t._targets
-        known = self.all_known_tokens
-        target_refs: tuple[StateRef, ...] = (
-            (_ref_for_state(raw_targets[0], known),)
-            if len(raw_targets) == 1
-            else tuple(_ref_for_state(tgt, known) for tgt in raw_targets)
-        )
-        spec_items = t._specs._items
-        callbacks = (
-            _bindings_from_specs(spec_items, machine_owned_funcs=self.machine_owned_funcs)
-            if spec_items
-            else ()
-        )
-        tbp = object.__new__(TransitionBlueprint)
-        tbp.source = _ref_for_state(t.source, known)
-        tbp.targets = target_refs
-        tbp.events = (key,)
-        tbp.unnamed_events = ()
-        tbp.inline_event_specs = ()
-        tbp.internal = t.internal
-        tbp.initial = t.initial
-        tbp.callbacks = callbacks
-        tbp.scope_id = self.scope_id
-        tbp.order = t._order
-        self.transitions.append(tbp)
-        return True
+            specs = [EventSpec._bare(eid) for eid in _expand_event_id(key)]
+        self._add_named_transitions(key, raw_transitions, specs, is_explicit_event_obj=False)
 
     def _process_non_state_items(self) -> None:
         for key, val in self.non_state_items:
             if isinstance(val, (Transition, TransitionList)):
-                if self._try_fast_add_transition(key, val):
-                    continue
-                specs = [EventSpec(id=eid) for eid in _expand_event_id(key)]
-                self._add_named_transitions(
-                    key, _as_transition_list(val), specs, is_explicit_event_obj=False
-                )
+                self._add_transition_item(key, val)
             elif isinstance(val, Event):
                 self._process_event_item(key, val)
             elif is_unbounded_reference(val):
                 self.methods.append((val.attr_name, val))
                 if getattr(val, "is_event", False):
-                    specs = [EventSpec(id=eid) for eid in _expand_event_id(key)]
+                    specs = [EventSpec._bare(eid) for eid in _expand_event_id(key)]
                     self._add_named_transitions(
                         key,
                         _as_transition_list(getattr(val, "_transitions", None)),
@@ -1272,7 +1172,6 @@ def merge_mro_blueprints(
     validate_final_reachability: bool = True,
     validate_callback_name_conflicts: bool = True,
     allow_empty_regions: bool = False,
-    complete_on_enclosing_target: bool = False,
 ) -> StateChartBlueprint:
     """Merge per-class own blueprints in MRO order (base-first) without duplicating diamonds.
 
@@ -1291,7 +1190,6 @@ def merge_mro_blueprints(
             validate_final_reachability=validate_final_reachability,
             validate_callback_name_conflicts=validate_callback_name_conflicts,
             allow_empty_regions=allow_empty_regions,
-            complete_on_enclosing_target=complete_on_enclosing_target,
         )
 
     merged_states: list[StateBlueprint] = []
@@ -1355,5 +1253,4 @@ def merge_mro_blueprints(
         validate_final_reachability=validate_final_reachability,
         validate_callback_name_conflicts=validate_callback_name_conflicts,
         allow_empty_regions=allow_empty_regions,
-        complete_on_enclosing_target=complete_on_enclosing_target,
     )

@@ -14,7 +14,6 @@ from typing import Any
 from typing import cast
 
 from ..callbacks import CallbackGroup
-from ..callbacks import CallbacksExecutor
 from ..event import BoundEvent
 from ..event_data import DispatchContext
 from ..event_data import EventData
@@ -194,44 +193,6 @@ class EventQueue:
 _ERROR_EXECUTION = "error.execution"
 
 
-_EnterExecEntry = tuple[
-    State,
-    Transition,
-    "CallbacksExecutor | None",
-    "Transition | None",
-    "CallbacksExecutor | None",
-]
-
-
-class _BoundStaticPlan:
-    __slots__ = (
-        "before_exec",
-        "exit_execs",
-        "on_exec",
-        "enter_execs",
-        "after_exec",
-        "has_invoke",
-        "has_mid_callbacks",
-    )
-
-    def __init__(
-        self,
-        before_exec: "CallbacksExecutor | None",
-        exit_execs: "tuple[tuple[State, CallbacksExecutor], ...]",
-        on_exec: "CallbacksExecutor | None",
-        enter_execs: "tuple[_EnterExecEntry, ...]",
-        after_exec: "CallbacksExecutor | None",
-        has_invoke: bool,
-    ) -> None:
-        self.before_exec = before_exec
-        self.exit_execs = exit_execs
-        self.on_exec = on_exec
-        self.enter_execs = enter_execs
-        self.after_exec = after_exec
-        self.has_invoke = has_invoke
-        self.has_mid_callbacks = bool(exit_execs or on_exec is not None or enter_execs)
-
-
 class BaseEngine:
     _is_sync: bool = False
 
@@ -250,14 +211,11 @@ class BaseEngine:
         self._microstep_count: int = 0
         self._debug_enabled: bool = logger.isEnabledFor(logging.DEBUG)
         self._log_id = f"[{cls.__name__}]" if self._debug_enabled else ""
-        prep_key: "str | None" = cls.__dict__.get("_prepare_key")
-        if prep_key is None:
-            prep_key = CallbackGroup.PREPARE.build_key(cls._specs)
-            type.__setattr__(cls, "_prepare_key", prep_key)
-        self._prepare_key = prep_key
+        self._prepare_key: str = CallbackGroup.PREPARE.build_key(sm._specs)
         self._has_prepare: bool = (
             bool(sm._callbacks._registry) and self._prepare_key in sm._callbacks
         )
+        self._callbacks_generation: int = 0
         self._debug = logger.debug if self._debug_enabled else _noop_debug
         self._root_parallel_final_pending: "State | None" = None
         self._allow_empty_regions: bool = sm.allow_empty_regions
@@ -267,8 +225,10 @@ class BaseEngine:
         )
         self._compiled = cls._compiled
         self._ctx: "DispatchContext | None" = None
-        self._bound_plans: "dict[int, _BoundStaticPlan] | None" = None
-        self._bound_plans_version: int = -1
+
+    def _on_callbacks_changed(self) -> None:
+        self._callbacks_generation += 1
+        self._has_prepare = self._prepare_key in self.sm._callbacks
 
     def _ensure_ctx(self) -> DispatchContext:
         ctx = self._ctx
@@ -277,96 +237,10 @@ class BaseEngine:
             self._ctx = ctx
         return ctx
 
-    def _get_bound_plan(
-        self,
-        transition: Transition,
-        t_plan: StaticTransitionPlan,
-        registry: "dict[str, CallbacksExecutor]",
-    ) -> "_BoundStaticPlan | None":
-        ver = self.sm._callbacks._version
-        plans = self._bound_plans
-        if plans is None:
-            plans = {}
-            self._bound_plans = plans
-            self._bound_plans_version = ver
-        elif self._bound_plans_version != ver:
-            plans.clear()
-            self._bound_plans_version = ver
-        tid = id(transition)
-        bplan = plans.get(tid)
-        if bplan is not None:
-            return bplan
-        if t_plan.ordered_exit is None:
-            return None
-
-        before_exec = registry.get(transition.before.key)
-        on_exec = registry.get(transition.on.key)
-        after_exec = registry.get(transition.after.key)
-
-        exit_execs = tuple(
-            (info.state, ex)
-            for info in t_plan.ordered_exit
-            if (ex := registry.get(info.state.exit.key)) is not None
-        )
-
-        init_transitions = t_plan.initial_transitions
-        enter_list = []
-        has_invoke = False
-        for info in t_plan.ordered_entry:
-            target = info.state
-            if target.invoke.key in registry:
-                has_invoke = True
-            enter_ex = registry.get(target.enter.key)
-            init_t = init_transitions.get(target) if init_transitions else None
-            init_ex = registry.get(init_t.on.key) if init_t is not None else None
-            if enter_ex is not None or init_ex is not None:
-                enter_list.append((target, info.transition, enter_ex, init_t, init_ex))
-
-        bplan = _BoundStaticPlan(
-            before_exec=before_exec,
-            exit_execs=exit_execs,
-            on_exec=on_exec,
-            enter_execs=tuple(enter_list),
-            after_exec=after_exec,
-            has_invoke=has_invoke,
-        )
-        plans[tid] = bplan
-        return bplan
-
-    def _record_static_history(self, t_plan: StaticTransitionPlan, raw_val: Any) -> None:
-        if t_plan.ordered_exit is not None:
-            for state in t_plan.exited_with_history:
-                self._record_history(state)
-            if t_plan.records_root_history:
-                self._record_history(self._root)
-        else:
-            states_map = self.sm.states_map
-            exited = sorted(
-                (states_map[v] for v in raw_val),
-                key=lambda s: s.document_order,
-                reverse=True,
-            )
-            for state in exited:
-                if state.history:
-                    self._record_history(state)
-            if self._root.history and any(s._parent is self._root for s in exited):
-                self._record_history(self._root)
-
-    def _handle_static_finals(
-        self,
-        t_plan: StaticTransitionPlan,
-        entry_results_by_state: "dict[State, list[Any]] | None",
-    ) -> None:
-        pending_parallels: dict[State, tuple[tuple, dict]] = {}
-        for info in t_plan.ordered_entry:
-            target = info.state
-            if target.final:
-                on_entry_res = (
-                    entry_results_by_state.get(target, []) if entry_results_by_state else []
-                )
-                self._handle_final_state(target, on_entry_res, pending_parallels)
-        if pending_parallels:
-            self._complete_parallels(pending_parallels)
+    def _reset_ctx(self) -> None:
+        ctx = self._ctx
+        if ctx is not None:
+            ctx.reset_payload()
 
     def _transition_plan(self, transition: Transition) -> "StaticTransitionPlan | None":
         if not self._may_have_empty_regions:
@@ -495,15 +369,8 @@ class BaseEngine:
     def _initial_transitions(self, trigger_data):
         if not self.sm.start_configuration_values:
             return self._compiled.default_initial_transitions()
-        empty_state = State()
-        empty_state._parent = self._root
         configuration = self.sm._get_initial_configuration()
-        transitions = [
-            Transition(empty_state, state, event="__initial__") for state in configuration
-        ]
-        for transition in transitions:
-            transition._specs.clear()
-        return transitions
+        return [self._compiled.initial_transition_for(state) for state in configuration]
 
     def _transition_conflict_set(self, transition: Transition) -> OrderedSet[StateTransition]:
         exit_set = self._compute_exit_set([transition])
@@ -773,16 +640,11 @@ class BaseEngine:
         result = []
         registry = self.sm._callbacks._registry
         has_prepare = self._has_prepare
-        event = trigger_data.event
-        ev_str = str(event) if event is not None else None
         for transition in enabled_transitions:
             key = get_key(transition)
             executor = registry.get(key)
             if not has_prepare:
                 if executor is None:
-                    continue
-                if executor.can_call_noargs:
-                    result += executor.call_noargs(ev_str, on_error)
                     continue
                 ctx = self._ensure_ctx()
                 ctx.set_from_trigger(trigger_data)
@@ -1009,7 +871,6 @@ class BaseEngine:
         key: str,
         transition: Transition,
         trigger_data: TriggerData,
-        ev_str: "str | None",
         on_error: "Callable[[Exception], None] | None",
         target: "State | None" = None,
         source: "State | None" = None,
@@ -1018,8 +879,6 @@ class BaseEngine:
         if not self._has_prepare:
             if executor is None:
                 return []
-            if executor.can_call_noargs:
-                return executor.call_noargs(ev_str, on_error)
             ctx = self._ensure_ctx()
             ctx.set_from_trigger(trigger_data)
             ctx.set_transition(transition, target=target, source=source)
@@ -1082,15 +941,13 @@ class BaseEngine:
         )
         pending_parallels: dict[State, tuple[tuple, dict]] = {}
         registry = self.sm._callbacks._registry
-        ev = trigger_data.event
-        ev_str = str(ev) if ev is not None else None
         for info in ordered_states:
             target = info.state
             self._debug("%s Entering state: %s", self._log_id, target)
             self._add_state_to_configuration(target)
 
             on_entry_result = self._call_state_callbacks(
-                target.enter.key, info.transition, trigger_data, ev_str, on_error, target=target
+                target.enter.key, info.transition, trigger_data, on_error, target=target
             )
 
             initial_transition = initial_transitions.get(target)
@@ -1099,7 +956,6 @@ class BaseEngine:
                     initial_transition.on.key,
                     initial_transition,
                     trigger_data,
-                    ev_str,
                     on_error_initial,
                 )
 

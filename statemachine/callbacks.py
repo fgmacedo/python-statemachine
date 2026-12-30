@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from bisect import insort
 from collections.abc import Callable
 from enum import IntEnum
@@ -273,6 +274,9 @@ class SpecListGrouper:
         return (item for item in self.list if item.group == self.group)
 
 
+_SPEC_MATERIALIZE_LOCK = threading.Lock()
+
+
 class CallbackSpecList:
     """List of {ref}`CallbackSpec` instances"""
 
@@ -307,11 +311,15 @@ class CallbackSpecList:
         self._pending_setup = None
         return self
 
+    def defer_setup(self, fn: Callable[[], None]) -> None:
+        self._pending_setup = fn
+
     def _materialize(self) -> None:
-        setup = self._pending_setup
-        if setup is not None:
-            self._pending_setup = None
-            setup()
+        with _SPEC_MATERIALIZE_LOCK:
+            setup = self._pending_setup
+            if setup is not None:
+                setup()
+                self._pending_setup = None
 
     @property
     def items(self) -> list[CallbackSpec]:
@@ -447,10 +455,8 @@ class CallbackWrapper:
         "_callback",
         "_fn",
         "_ctx_invoker",
-        "_needs_event_data",
         "_needs_configurations",
         "_raw_noargs",
-        "_raw_async_noargs",
         "_iscoro",
         "condition",
         "_is_unconditional",
@@ -472,24 +478,18 @@ class CallbackWrapper:
         if plan is not None:
             self._fn: Any = callback._fn  # type: ignore[attr-defined]
             self._ctx_invoker: Callable[[Any, "DispatchContext"], Any] = plan.ctx_invoker
-            self._needs_event_data: bool = plan.needs_event_data
             self._needs_configurations: bool = plan.needs_configurations
         else:
             invoker = getattr(callback, "_ctx_invoker", None)
             if invoker is not None:
                 self._fn = callback
                 self._ctx_invoker = invoker
-                self._needs_event_data = False
                 self._needs_configurations = False
             else:
                 self._fn = callback
                 self._ctx_invoker = _invoke_fallback
-                self._needs_event_data = True
                 self._needs_configurations = True
         self._raw_noargs: "Callable[[], Any] | None" = getattr(callback, "_raw_noargs", None)
-        self._raw_async_noargs: "Callable[[], Any] | None" = getattr(
-            callback, "_raw_async_noargs", None
-        )
         self._iscoro = getattr(callback, "is_coroutine", False)
         self.condition = condition
         if condition is allways_true:
@@ -540,20 +540,14 @@ class CallbacksExecutor:
         "items",
         "items_already_seen",
         "can_call_noargs",
-        "can_async_call_noargs",
-        "needs_event_data",
         "needs_configurations",
-        "_registry_ref",
     )
 
     def __init__(self):
         self.items: list[CallbackWrapper] = []
         self.items_already_seen: set[str] = set()
         self.can_call_noargs: bool = True
-        self.can_async_call_noargs: bool = True
-        self.needs_event_data: bool = False
         self.needs_configurations: bool = False
-        self._registry_ref: "CallbacksRegistry | None" = None
 
     def __bool__(self) -> bool:
         return bool(self.items)
@@ -585,14 +579,8 @@ class CallbacksExecutor:
         simple_cond = wrapper._is_unconditional or wrapper._event_cond is not None
         if wrapper._raw_noargs is None or not simple_cond:
             self.can_call_noargs = False
-        if (wrapper._raw_noargs is None and wrapper._raw_async_noargs is None) or not simple_cond:
-            self.can_async_call_noargs = False
-        if wrapper._needs_event_data:
-            self.needs_event_data = True
         if wrapper._needs_configurations:
             self.needs_configurations = True
-        if self._registry_ref is not None:
-            self._registry_ref._version += 1
 
     @staticmethod
     def _matches_ctx(cb: CallbackWrapper, event_str: "str | None", ctx: "DispatchContext") -> bool:
@@ -729,61 +717,6 @@ class CallbacksExecutor:
                 raise
         return True
 
-    async def async_call_noargs(
-        self,
-        event_str: "str | None",
-        on_error: "Callable[[Exception], None] | None" = None,
-    ) -> list[Any]:
-        if on_error is None:
-            matching = [
-                cb for cb in self.items if cb._is_unconditional or cb._event_cond == event_str
-            ]
-            if not matching:
-                return []
-            if len(matching) == 1:
-                return [await self._invoke_one_async_noargs(matching[0])]
-            return await asyncio.gather(*(self._invoke_one_async_noargs(cb) for cb in matching))
-
-        results = []
-        for cb in self.items:
-            if cb._is_unconditional or cb._event_cond == event_str:  # pragma: no branch
-                try:
-                    results.append(await self._invoke_one_async_noargs(cb))
-                except Exception as e:
-                    on_error(e)
-        return results
-
-    @staticmethod
-    async def _invoke_one_async_noargs(cb: CallbackWrapper) -> Any:
-        async_fn = cb._raw_async_noargs
-        if async_fn is not None:
-            val = await async_fn()
-        else:
-            sync_fn = cb._raw_noargs
-            assert sync_fn is not None
-            val = sync_fn()
-            if iscoroutine(val) if cb.meta.group == CallbackGroup.COND else isawaitable(val):
-                val = await val
-        if cb.expected_value is not None:
-            return bool(val) == cb.expected_value
-        return val
-
-    async def async_all_noargs(
-        self,
-        event_str: "str | None",
-        on_error: "Callable[[Exception], None] | None" = None,
-    ) -> bool:
-        for cb in self.items:
-            try:
-                if not await self._invoke_one_async_noargs(cb):
-                    return False
-            except Exception as e:
-                if on_error is not None:
-                    on_error(e)
-                    return False
-                raise
-        return True
-
     async def async_call(
         self, *args, on_error: "Callable[[Exception], None] | None" = None, **kwargs
     ) -> list[Any]:
@@ -865,18 +798,16 @@ class CallbacksExecutor:
 
 
 class CallbacksRegistry:
-    __slots__ = ("_registry", "has_async_callbacks", "_version")
+    __slots__ = ("_registry", "has_async_callbacks")
 
     def __init__(self) -> None:
         self._registry: dict[str, CallbacksExecutor] = {}
         self.has_async_callbacks: bool = False
-        self._version: int = 0
 
     def __getitem__(self, key: str) -> CallbacksExecutor:
         executor = self._registry.get(key)
         if executor is None:
             executor = CallbacksExecutor()
-            executor._registry_ref = self
             self._registry[key] = executor
         return executor
 

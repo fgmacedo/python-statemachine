@@ -7,38 +7,54 @@ from statemachine.blueprint import StatePathRef
 from statemachine.blueprint import TransitionBlueprint
 from statemachine.compiler import compile_blueprint
 from statemachine.io import create_machine_class_from_definition
+from statemachine.transition import Transition
 
 from statemachine import State
 from statemachine import StateChart
 from statemachine import StateMachine
 
 
-def test_compiled_match_event_prefix_wildcard_and_cache_cap(monkeypatch):
+def test_compiled_match_event_unknown_misses_and_fifo_eviction(monkeypatch):
     monkeypatch.setattr(compiler_mod, "_MAX_EVENT_MATCH_CACHE", 2)
 
     class ErrorChart(StateChart):
         allow_event_without_transition = True
 
         idle = State(initial=True)
+        working = State()
         failed = State(final=True)
 
+        start = idle.to(working)
+        finish = working.to(failed)
         on_err = idle.to(failed, event="error")
 
     compiled = ErrorChart._compiled
     idle = ErrorChart.idle
 
+    assert compiled.match_event(idle, "errors") == ()
+    assert compiled.match_event(idle, "done.invoke.idle.uuid-1") == ()
+    assert compiled.match_event(idle, "done.invoke.idle.uuid-2") == ()
+    assert len(compiled._event_match_cache) == 0
+
+    assert compiled.match_event(idle, "finish") == ()
+    assert (id(idle), "finish") in compiled._event_match_cache
+    assert len(compiled._event_match_cache) == 1
+
     first = compiled.match_event(idle, "error.execution")
     second = compiled.match_event(idle, "error.execution")
     assert first is second
     assert len(first) == 1
-
-    assert compiled.match_event(idle, "errors") == ()
-    assert compiled.match_event(idle, "unknown.1") == ()
-    assert compiled.match_event(idle, "unknown.2") == ()
     assert len(compiled._event_match_cache) == 2
 
+    third = compiled.match_event(idle, "error.communication")
+    assert len(third) == 1
+    assert len(compiled._event_match_cache) == 2
+    assert (id(idle), "finish") not in compiled._event_match_cache
+    assert (id(idle), "error.execution") in compiled._event_match_cache
+    assert (id(idle), "error.communication") in compiled._event_match_cache
 
-def test_compiled_transition_plan_cache_hits():
+
+def test_compiled_transition_plan_cache_hits_and_ephemeral_non_caching():
     class Simple(StateChart):
         a = State(initial=True)
         b = State(final=True)
@@ -46,6 +62,17 @@ def test_compiled_transition_plan_cache_hits():
 
     compiled = Simple._compiled
     (t,) = list(Simple.a.transitions)
+
+    init_a1 = compiled.initial_transition_for(Simple.a)
+    init_a2 = compiled.initial_transition_for(Simple.a)
+    assert init_a1 is init_a2
+    assert init_a1._specs._sealed is True
+    assert compiled.default_initial_transitions() == [init_a1]
+    assert compiled.default_initial_transitions() is compiled.default_initial_transitions()
+
+    init_b = compiled.initial_transition_for(Simple.b)
+    assert init_b is not init_a1
+    assert compiled.initial_transition_for(Simple.b) is init_b
 
     p1 = compiled.transition_plan(t)
     p2 = compiled.transition_plan(t)
@@ -55,6 +82,19 @@ def test_compiled_transition_plan_cache_hits():
     c1 = compiled.transition_plan(t, allow_empty_regions=True)
     c2 = compiled.transition_plan(t, allow_empty_regions=True)
     assert c1 is c2
+
+    ephemeral_src = State()
+    ephemeral_src._parent = compiled.root
+    ephemeral_t = Transition(ephemeral_src, Simple.b, event="__initial__")
+    default_count = len(compiled._default_plan_cache)
+    custom_count = len(compiled._custom_plan_cache)
+
+    ephemeral_p1 = compiled.transition_plan(ephemeral_t)
+    ephemeral_p2 = compiled.transition_plan(ephemeral_t, allow_empty_regions=True)
+    assert ephemeral_p1 is not None
+    assert ephemeral_p2 is not None
+    assert len(compiled._default_plan_cache) == default_count
+    assert len(compiled._custom_plan_cache) == custom_count
 
 
 def test_parallel_sibling_explicit_initial_history_and_compound_wrapper():
@@ -211,6 +251,9 @@ def test_metaclass_dynamic_callback_attach_and_delete_invalidates_mro_cache():
 
     del BaseChart.on_go  # type: ignore[attr-defined]
     assert "_cached_mro_attrs" not in SubChart.__dict__
+    attrs1 = SubChart._get_mro_attrs()
+    attrs2 = SubChart._get_mro_attrs()
+    assert attrs1 is attrs2
     sm3 = SubChart()
     sm3.go()
     assert calls == ["SubChart"]

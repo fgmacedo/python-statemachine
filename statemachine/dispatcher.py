@@ -12,12 +12,11 @@ from weakref import ProxyTypes
 from .callbacks import SPECS_ALL
 from .callbacks import SpecReference
 from .callbacks import allways_true
+from .context_plan import CompiledContextPlan
+from .context_plan import compile_context_plan
 from .event import Event
-from .event_data import BASE_DI_ATTRS
-from .event_data import CONFIG_DI_ATTRS
 from .exceptions import InvalidDefinition
 from .i18n import _
-from .signature import CompiledContextPlan
 from .signature import SignatureAdapter
 from .signature import returns_coroutine
 from .spec_parser import UnsupportedExpression
@@ -29,6 +28,9 @@ if TYPE_CHECKING:
     from .callbacks import CallbackSpec
     from .callbacks import CallbackSpecList
     from .callbacks import CallbacksRegistry
+
+
+_OBJECT_ATTRS: frozenset[str] = frozenset(object.__dict__.keys())
 
 
 @dataclass
@@ -46,16 +48,23 @@ class Listener:
     overrides: "Mapping[str, Any] | None" = None
 
     @classmethod
-    def from_obj(cls, obj, skip_attrs=None) -> "Listener":
+    def from_obj(
+        cls,
+        obj,
+        skip_attrs=None,
+        *,
+        mro_attrs: "frozenset[str] | set[str] | None" = None,
+    ) -> "Listener":
         if isinstance(obj, Listener):
             return obj
         if skip_attrs is None:
             skip_attrs = frozenset()
         kind = type(obj)
         if kind.__dir__ is object.__dir__ and kind not in ProxyTypes:
-            mro_attrs = getattr(kind, "_cached_mro_attrs", None)
             if mro_attrs is None:
-                mro_attrs = set().union(*(c.__dict__.keys() for c in kind.__mro__))
+                mro_attrs = (
+                    set().union(*(c.__dict__.keys() for c in kind.__mro__[:-1])) | _OBJECT_ATTRS
+                )
             try:
                 inst_dict = object.__getattribute__(obj, "__dict__")
             except AttributeError:
@@ -301,7 +310,6 @@ class _CompiledCallback:
         "_doc",
         "is_coroutine",
         "_raw_noargs",
-        "_raw_async_noargs",
         "unique_key",
     )
 
@@ -312,12 +320,9 @@ class _CompiledCallback:
         self.__name__ = meta.__name__
         self._doc = meta.__doc__
         self.is_coroutine = is_coroutine
-        if plan.is_noargs:
-            self._raw_noargs: "Callable[[], Any] | None" = None if is_coroutine else fn
-            self._raw_async_noargs: "Callable[[], Any] | None" = fn if is_coroutine else None
-        else:
-            self._raw_noargs = None
-            self._raw_async_noargs = None
+        self._raw_noargs: "Callable[[], Any] | None" = (
+            fn if plan.is_noargs and not is_coroutine else None
+        )
         self.unique_key: str = ""
 
     @property
@@ -338,23 +343,16 @@ class _AttrCallback:
         "_obj",
         "__name__",
         "is_coroutine",
-        "_raw_noargs",
-        "_raw_async_noargs",
         "unique_key",
     )
 
     _ctx_invoker = staticmethod(_invoke_attr)
 
     def __init__(self, attribute: str, obj: Any, is_coroutine: bool = False) -> None:
-        getter = attrgetter(attribute)
-        self._getter = getter
+        self._getter = attrgetter(attribute)
         self._obj = obj
         self.__name__ = attribute
         self.is_coroutine = is_coroutine
-        self._raw_noargs: "Callable[[], Any] | None" = (
-            None if is_coroutine else partial(getter, obj)
-        )
-        self._raw_async_noargs: "Callable[[], Any] | None" = None
         self.unique_key: str = ""
 
     def __call__(self, /, *args: Any, **kwargs: Any) -> Any:
@@ -363,7 +361,7 @@ class _AttrCallback:
 
 def callable_method(a_callable) -> Callable:
     sig = SignatureAdapter.from_callable(a_callable)
-    plan = sig.compile_context_plan(BASE_DI_ATTRS, CONFIG_DI_ATTRS, "event_data")
+    plan = compile_context_plan(sig)
     return _CompiledCallback(a_callable, plan, sig.is_coroutine)
 
 

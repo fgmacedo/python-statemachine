@@ -1,4 +1,3 @@
-import weakref
 from itertools import count
 from typing import TYPE_CHECKING
 from typing import Any
@@ -41,6 +40,18 @@ def _expand_event_id(key: str) -> list[str]:
     if key.startswith("error_"):
         return [key, key.replace("_", ".")]
     return [key]
+
+
+def _event_match_parts(eid: str) -> tuple[str, str]:
+    if eid == "*":
+        stripped = ""
+    elif eid.endswith(".*"):
+        stripped = eid[:-2]
+    elif eid.endswith("."):
+        stripped = eid[:-1]
+    else:
+        stripped = eid
+    return stripped, f"{stripped}." if stripped else ""
 
 
 _event_data_kwargs = {
@@ -92,7 +103,7 @@ class Event(AddCallbacksMixin, str):
     internal: bool = False
     """Indicates if the events should be placed on the internal event queue."""
 
-    _sm_ref: "weakref.ReferenceType[StateChart] | None" = None
+    _sm: "StateChart | None" = None
 
     _transitions: "TransitionList | None" = None
     _has_real_id = False
@@ -150,18 +161,10 @@ class Event(AddCallbacksMixin, str):
         if transitions:
             instance._transitions = transitions  # type: ignore[assignment]
         instance._has_real_id = _has_real_id
-        instance._sm_ref = weakref.ref(_sm) if _sm is not None else None
+        if _sm is not None:
+            instance._sm = _sm
         instance._token = 0 if _has_real_id else _next_event_token()
-        if id == "*":
-            stripped = ""
-        elif id.endswith(".*"):
-            stripped = id[:-2]
-        elif id.endswith("."):
-            stripped = id[:-1]
-        else:
-            stripped = id
-        instance._match_exact = stripped
-        instance._match_prefix = f"{stripped}." if stripped else ""
+        instance._match_exact, instance._match_prefix = _event_match_parts(id)
         return instance
 
     @classmethod
@@ -183,33 +186,8 @@ class Event(AddCallbacksMixin, str):
             d["internal"] = spec.internal
             d["_explicit_internal"] = spec.internal
         d["_has_real_id"] = True
-        if eid == "*":
-            stripped = ""
-        elif eid.endswith(".*"):
-            stripped = eid[:-2]
-        elif eid.endswith("."):
-            stripped = eid[:-1]
-        else:
-            stripped = eid
-        d["_match_exact"] = stripped
-        d["_match_prefix"] = f"{stripped}." if stripped else ""
+        d["_match_exact"], d["_match_prefix"] = _event_match_parts(eid)
         return instance
-
-    @property
-    def _sm(self) -> "StateChart | None":
-        ref = self._sm_ref
-        return ref() if ref is not None else None
-
-    def __getstate__(self) -> dict[str, Any]:
-        state = self.__dict__.copy()
-        ref = state.pop("_sm_ref", None)
-        state["_sm"] = ref() if ref is not None else None
-        return state
-
-    def __setstate__(self, state: dict[str, Any]) -> None:
-        sm = state.pop("_sm", None)
-        self.__dict__.update(state)
-        self._sm_ref = weakref.ref(sm) if sm is not None else None
 
     def __repr__(self):
         return (
@@ -299,7 +277,7 @@ class Event(AddCallbacksMixin, str):
             sm is not None
             and not self.delay
             and not self.internal
-            and (not kwargs or "send_id" not in kwargs)
+            and (not kwargs or ("send_id" not in kwargs and "machine" not in kwargs))
         ):
             engine = sm._engine
             if engine._is_sync:

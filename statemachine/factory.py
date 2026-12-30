@@ -1,4 +1,5 @@
 import re
+import threading
 import warnings
 from typing import Any
 from typing import Generic
@@ -51,7 +52,6 @@ _INTERNAL_METADATA_ATTRS: frozenset[str] = frozenset(
         "_all_conventional_names",
         "_has_class_callbacks",
         "_compiled",
-        "_prepare_key",
     }
 )
 
@@ -104,6 +104,7 @@ _PROTECTED_API_ATTRS: frozenset[str] = (
 )
 
 _MISSING = object()
+_CALLBACK_INDEX_LOCK = threading.Lock()
 
 _REBUILT_INTERNAL_KEYS: frozenset[str] = _INTERNAL_METADATA_ATTRS
 
@@ -195,7 +196,6 @@ class StateMachineMetaclass(type):
     _specs_by_convention: dict[str, tuple[tuple[int, Any, str], ...]]
     _all_conventional_names: frozenset[str]
     _has_class_callbacks: bool
-    _prepare_key: str
 
     @classmethod
     def __prepare__(mcs, _name, _bases, /, **kwargs):  # type: ignore[override]
@@ -287,7 +287,6 @@ class StateMachineMetaclass(type):
             validate_final_reachability=cls.validate_final_reachability,
             validate_callback_name_conflicts=cls.validate_callback_name_conflicts,
             allow_empty_regions=bool(getattr(cls, "allow_empty_regions", False)),
-            complete_on_enclosing_target=bool(getattr(cls, "complete_on_enclosing_target", False)),
         )
         clash_blueprints = [
             *_direct_plain_mixin_blueprints(cls, ancestors),
@@ -369,6 +368,8 @@ class StateMachineMetaclass(type):
         return False
 
     def _may_have_class_callbacks(cls) -> bool:
+        if cls.__dir__ is not object.__dir__:
+            return True
         if cls._scoped_specs or cls._compiled.has_inline_callbacks:
             return True
         protected = cls._protected_attrs
@@ -380,39 +381,58 @@ class StateMachineMetaclass(type):
                     return True
         return False
 
-    def _build_callback_index(cls) -> None:
-        non_convention: list[tuple[Any, Any, str]] = []
-        by_convention: dict[str, list[tuple[int, Any, str]]] = {}
-        order_idx = 0
-        nodes: list[tuple[Any, CallbackSpecList]] = [(cls, cls._specs)]
-        for visited in iterate_root_states_and_transitions(cls._root_state):
-            nodes.append((visited, visited._specs))
-
-        group_names = _GROUP_NAMES
-        for owner, specs in nodes:
-            specs_suffix = f"@{id(specs)}"
-            for spec in specs.items:
-                executor_key = f"{group_names[spec.group]}{specs_suffix}"
-                if spec.is_convention:
-                    by_convention.setdefault(spec.func, []).append((order_idx, spec, executor_key))
-                else:
-                    non_convention.append((owner, spec, executor_key))
-                order_idx += 1
-
-        type.__setattr__(cls, "_non_convention_specs", tuple(non_convention))
-        type.__setattr__(
-            cls, "_specs_by_convention", {k: tuple(v) for k, v in by_convention.items()}
-        )
-        type.__setattr__(cls, "_all_conventional_names", frozenset(by_convention.keys()))
-        cls._refresh_mro_attrs_cache()
-
-    def _refresh_mro_attrs_cache(cls) -> None:
+    def _get_mro_attrs(cls) -> frozenset[str]:
+        cached: "frozenset[str] | None" = cls.__dict__.get("_cached_mro_attrs")
+        if cached is not None:
+            return cached
         mro_attrs: frozenset[str] = frozenset().union(*(c.__dict__.keys() for c in cls.__mro__))
         type.__setattr__(cls, "_cached_mro_attrs", mro_attrs)
+        return mro_attrs
+
+    def _build_callback_index(cls) -> None:
+        with _CALLBACK_INDEX_LOCK:
+            if "_all_conventional_names" in cls.__dict__:
+                return
+            non_convention: list[tuple[Any, Any, str]] = []
+            by_convention: dict[str, list[tuple[int, Any, str]]] = {}
+            order_idx = 0
+            nodes: list[tuple[Any, CallbackSpecList]] = [(cls, cls._specs)]
+            for visited in iterate_root_states_and_transitions(cls._root_state):
+                nodes.append((visited, visited._specs))
+
+            group_names = _GROUP_NAMES
+            for owner, specs in nodes:
+                specs_suffix = f"@{id(specs)}"
+                for spec in specs.items:
+                    executor_key = f"{group_names[spec.group]}{specs_suffix}"
+                    if spec.is_convention:
+                        by_convention.setdefault(spec.func, []).append(
+                            (order_idx, spec, executor_key)
+                        )
+                    else:
+                        non_convention.append((owner, spec, executor_key))
+                    order_idx += 1
+
+            non_conv_tuple = tuple(non_convention)
+            specs_by_conv = {k: tuple(v) for k, v in by_convention.items()}
+            all_conv_names = frozenset(by_convention.keys())
+
+            type.__setattr__(cls, "_non_convention_specs", non_conv_tuple)
+            type.__setattr__(cls, "_specs_by_convention", specs_by_conv)
+            cls._refresh_mro_attrs_cache(all_conv_names)
+            type.__setattr__(cls, "_all_conventional_names", all_conv_names)
+
+    def _refresh_mro_attrs_cache(cls, conventional_names: "frozenset[str] | None" = None) -> None:
+        mro_attrs: frozenset[str] = frozenset().union(*(c.__dict__.keys() for c in cls.__mro__))
+        type.__setattr__(cls, "_cached_mro_attrs", mro_attrs)
+        conv_names = (
+            cls._all_conventional_names if conventional_names is None else conventional_names
+        )
         has_cbs = bool(
-            cls._non_convention_specs
+            cls.__dir__ is not object.__dir__
+            or cls._non_convention_specs
             or cls._scoped_specs
-            or ((mro_attrs - cls._protected_attrs) & cls._all_conventional_names)
+            or ((cls._get_mro_attrs() - cls._protected_attrs) & conv_names)
         )
         type.__setattr__(cls, "_has_class_callbacks", has_cbs)
 

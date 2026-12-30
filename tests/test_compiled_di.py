@@ -1,11 +1,15 @@
+import gc
 import itertools
 import threading
 import weakref
 
 import pytest
 from statemachine.callbacks import CallbackGroup
+from statemachine.callbacks import CallbackPriority
 from statemachine.callbacks import CallbacksExecutor
 from statemachine.callbacks import CallbackSpec
+from statemachine.callbacks import CallbackSpecList
+from statemachine.context_plan import compile_context_plan
 from statemachine.dispatcher import attr_method
 from statemachine.dispatcher import callable_method
 from statemachine.event_data import BASE_DI_ATTRS
@@ -160,12 +164,38 @@ class TestCompiledContextPlanEquivalence:
             return a, state
 
         sig = SignatureAdapter.from_callable(sample)
-        p1 = sig.compile_context_plan(BASE_DI_ATTRS, CONFIG_DI_ATTRS, "event_data")
-        p2 = sig.compile_context_plan(BASE_DI_ATTRS, CONFIG_DI_ATTRS, "event_data")
+        p1 = compile_context_plan(sig, BASE_DI_ATTRS, CONFIG_DI_ATTRS, "event_data")
+        p2 = compile_context_plan(sig, BASE_DI_ATTRS, CONFIG_DI_ATTRS, "event_data")
         assert p1 is p2
 
-        p3 = sig.compile_context_plan(frozenset({"a"}))
+        p3 = compile_context_plan(sig, frozenset({"a"}))
         assert p3 is not p1
+
+    def test_signature_adapter_and_plan_collect_without_cyclic_gc(self):
+        gc.collect()
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+
+            def dynamic_fn(a, state, **kwargs):
+                return a, state, kwargs
+
+            sig = SignatureAdapter.from_callable(dynamic_fn)
+            plan = compile_context_plan(sig)
+            fn_ref = weakref.ref(dynamic_fn)
+            sig_ref = weakref.ref(sig)
+            plan_ref = weakref.ref(plan)
+
+            del plan
+            del sig
+            del dynamic_fn
+
+            assert fn_ref() is None
+            assert sig_ref() is None
+            assert plan_ref() is None
+        finally:
+            if was_enabled:
+                gc.enable()
 
     def test_compiled_callback_doc_and_attr_callback_invoker(self):
         def documented():
@@ -208,8 +238,46 @@ class TestCompiledContextPlanEquivalence:
         assert ext["new_configuration"] == ctx.new_configuration
 
 
+class TestCallbackSpecListMaterializeThreadSafety:
+    def test_concurrent_materialize_runs_setup_once_and_sees_populated_items(self):
+        spec_list = CallbackSpecList()
+        calls = 0
+        entered = threading.Event()
+        release = threading.Event()
+
+        def setup():
+            nonlocal calls
+            calls += 1
+            entered.set()
+            release.wait(timeout=2.0)
+            spec_list._add_convention("on_enter_s1", CallbackGroup.ENTER, CallbackPriority.GENERIC)
+
+        spec_list.defer_setup(setup)
+
+        observed: list[int] = []
+        n_threads = 8
+        barrier = threading.Barrier(n_threads)
+
+        def worker():
+            barrier.wait()
+            observed.append(len(spec_list.items))
+
+        threads = [threading.Thread(target=worker) for _ in range(n_threads)]
+        for t in threads:
+            t.start()
+        assert entered.wait(timeout=2.0)
+        release.set()
+        for t in threads:
+            t.join()
+
+        assert calls == 1
+        assert observed == [1] * n_threads
+        spec_list._materialize()
+        assert calls == 1
+
+
 class TestCallbacksExecutorCtx:
-    async def test_custom_condition_and_error_paths_sync_and_async(self):
+    async def test_custom_condition_and_error_paths(self):
         sm = _SimpleToggle()
         tr = sm.states_map["off"].transitions[0]
         ev = sm._bind_event(next(iter(tr.events)))
@@ -219,7 +287,6 @@ class TestCallbacksExecutorCtx:
 
         errors: list[Exception] = []
 
-        # Plain callable without _plan or _ctx_invoker hits _invoke_fallback
         def plain_cb(*args, **kwargs):
             return kwargs["state"].id
 
@@ -268,11 +335,21 @@ class TestCallbacksExecutorCtx:
         assert await ex.async_call_ctx(ctx, on_error=errors.append) == ["off", "off"]
         assert len(errors) == 1
 
-        # on_error=None with 0, 1, and >1 matching async callbacks
+    async def test_async_call_ctx_empty_and_multi_without_error_handler(self):
+        sm = _SimpleToggle()
+        tr = sm.states_map["off"].transitions[0]
+        ev = sm._bind_event(next(iter(tr.events)))
+        ctx = DispatchContext(sm)
+        ctx.set_payload(ev, (), {})
+        ctx.set_transition(tr)
+
+        def plain_cb(*args, **kwargs):
+            return kwargs["state"].id
+
         ex_empty = CallbacksExecutor()
         ex_empty.add(
             "skip",
-            CallbackSpec("skip", CallbackGroup.ON, cond=cond_false),
+            CallbackSpec("skip", CallbackGroup.ON, cond=lambda *a, **k: False),
             lambda: plain_cb,
         )
         ex_empty.add(
@@ -285,7 +362,11 @@ class TestCallbacksExecutorCtx:
         assert await ex_empty.async_call_ctx(ctx, on_error=None) == []
 
         ex_multi = CallbacksExecutor()
-        ex_multi.add("c1", CallbackSpec("c1", CallbackGroup.ON, cond=cond_true), lambda: plain_cb)
+        ex_multi.add(
+            "c1",
+            CallbackSpec("c1", CallbackGroup.ON, cond=lambda *a, **k: True),
+            lambda: plain_cb,
+        )
         ex_multi.add(
             "c2",
             CallbackSpec("c2", CallbackGroup.ON, cond=ev.is_same_event),
@@ -293,8 +374,18 @@ class TestCallbacksExecutorCtx:
         )
         assert await ex_multi.async_call_ctx(ctx, on_error=None) == ["off", "off"]
 
-        # all_ctx / async_all_ctx error handling (with and without on_error)
-        errors.clear()
+    async def test_all_ctx_and_async_all_ctx_errors_and_unless(self):
+        sm = _SimpleToggle()
+        tr = sm.states_map["off"].transitions[0]
+        ev = sm._bind_event(next(iter(tr.events)))
+        ctx = DispatchContext(sm)
+        ctx.set_payload(ev, (), {})
+        ctx.set_transition(tr)
+
+        def failing_cb(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        errors: list[Exception] = []
         ex_cond = CallbacksExecutor()
         ex_cond.add("bad", CallbackSpec("bad", CallbackGroup.COND), lambda: failing_cb)
         assert ex_cond.all_ctx(ctx, on_error=errors.append) is False
@@ -308,7 +399,6 @@ class TestCallbacksExecutorCtx:
         with pytest.raises(RuntimeError, match="boom"):
             await ex_cond.async_all_ctx(ctx, on_error=None)
 
-        # expected_value=False (unless) in async_all_ctx
         ex_unless = CallbacksExecutor()
         ex_unless.add(
             "u",
@@ -370,7 +460,6 @@ class TestDirectDispatchDIAndPayloads:
         assert sm.completed.is_active
         assert sm.is_terminated
 
-        # Positional-arg invocation on sync OrderSM directly
         sync_model = OrderModel()
         sync_sm = OrderSM(model=weakref.proxy(sync_model))
         assert sync_sm.add_item(50) == 50
@@ -382,13 +471,13 @@ class TestDirectDispatchDIAndPayloads:
         sync_sm.ship()
         assert sync_sm.is_terminated
 
-    def test_non_atomic_visibility_and_compound_non_atomic_callbacks(self):
+    def test_non_atomic_flat_visibility(self):
         seen: list[tuple[str, set[str]]] = []
 
         class NonAtomicFlat(StateChart):
             a = State(initial=True)
-            b = State(final=True)
-            go = a.to(b)
+            b = State()
+            go = a.to(b) | b.to(a)
 
             def on_exit_a(self, machine):
                 seen.append(("exit_a", set(machine.configuration_values)))
@@ -403,7 +492,7 @@ class TestDirectDispatchDIAndPayloads:
         sm.go()
         assert seen == [("exit_a", {"a"}), ("on_go", set()), ("enter_b", {"b"})]
 
-        # Non-atomic compound transition (multi-state exit & entry with init callback)
+    def test_non_atomic_compound_callbacks_and_init(self):
         comp_log: list[str] = []
 
         class NonAtomicCompound(StateChart):
@@ -414,7 +503,7 @@ class TestDirectDispatchDIAndPayloads:
 
             class c2(State.Compound):
                 t1 = State()
-                t2 = State(final=True)
+                t2 = State()
                 finish = t1.to(t2)
 
             c2.to(c2.t1, initial=True, on="on_init_c2")
@@ -446,7 +535,7 @@ class TestDirectDispatchDIAndPayloads:
         ]
         assert set(sm2.configuration_values) == {"c2", "t1"}
 
-    def test_non_atomic_final_donedata_and_partial_exit_and_init(self):
+    def test_non_atomic_final_donedata(self):
         class NonAtomicFinalDone(StateChart):
             class outer(State.Compound, initial=True):
                 a = State(initial=True)
@@ -466,20 +555,21 @@ class TestDirectDispatchDIAndPayloads:
             def capture(self, result):
                 self.captured = result
 
-        sm3 = NonAtomicFinalDone()
-        sm3.go(val=99)
-        assert sm3.done.is_active
-        assert sm3.captured == 99
+        sm = NonAtomicFinalDone()
+        sm.go(val=99)
+        assert sm.done.is_active
+        assert sm.captured == 99
 
-        # Non-atomic compound where only parent has exit callback (s1 has no exit cb)
+    def test_non_atomic_partial_exit_and_noarg_init(self):
         partial_exit_log: list[str] = []
 
         class NonAtomicPartialExit(StateChart):
             class c1(State.Compound, initial=True):
                 s1 = State(initial=True)
 
-            out = State(final=True)
+            out = State()
             leave = c1.s1.to(out)
+            back = out.to(c1)
 
             def on_exit_c1(self):
                 partial_exit_log.append("exit_c1")
@@ -488,7 +578,6 @@ class TestDirectDispatchDIAndPayloads:
         sm_pe.leave()
         assert partial_exit_log == ["exit_c1"]
 
-        # Non-atomic compound with noarg init callback
         init_seen: list[str] = []
 
         class NonAtomicNoargInit(StateChart):
@@ -496,8 +585,8 @@ class TestDirectDispatchDIAndPayloads:
 
             class c(State.Compound):
                 x = State()
-                y = State(final=True)
-                done_x = x.to(y)
+                y = State()
+                done_x = x.to(y) | y.to(x)
 
             c.to(c.x, initial=True, on="init_noarg")
             go = a.to(c)
@@ -505,8 +594,8 @@ class TestDirectDispatchDIAndPayloads:
             def init_noarg(self):
                 init_seen.append("init_noarg")
 
-        sm4 = NonAtomicNoargInit()
-        sm4.go()
+        sm_ni = NonAtomicNoargInit()
+        sm_ni.go()
         assert init_seen == ["init_noarg"]
 
     def test_previous_and_new_configuration_di_on_all_domains(self):
@@ -549,8 +638,7 @@ class TestDirectDispatchDIAndPayloads:
         assert records[3][0] == {"idle"}
         assert {"active", "r1", "a1", "r2", "b1"} == records[3][1]
 
-    def test_history_recording_and_final_parallels_and_invoke_in_static_path(self):
-        # 1. History with root history and compound history on direct path (both no-cb and with-cb)
+    def test_history_recording_in_direct_static_path(self):
         class RootHistSC(StateChart):
             s1 = State(initial=True)
             s2 = State()
@@ -579,7 +667,6 @@ class TestDirectDispatchDIAndPayloads:
         sm_rhc.reenter()
         assert "b" in sm_rhc.configuration_values
 
-        # With callback on leave-free atomic step inside history compound
         log: list[str] = []
 
         class HistWithCbSC(StateChart):
@@ -603,7 +690,24 @@ class TestDirectDispatchDIAndPayloads:
         sm_hc.reenter()
         assert "b" in sm_hc.configuration_values
 
-        # 2. Parallel final completion via direct static path (both no-cb and with-cb donedata)
+        class AtomicLeaveCompHist(StateChart):
+            class comp(State.Compound, initial=True):
+                a = State(initial=True)
+                b = State()
+                h = HistoryState()
+                step = a.to(b)
+
+            out = State()
+            leave_from_b = comp.b.to(out)
+            reenter = out.to(comp.h)
+
+        sm_ah = AtomicLeaveCompHist()
+        sm_ah.step()
+        sm_ah.leave_from_b()
+        sm_ah.reenter()
+        assert "b" in sm_ah.configuration_values
+
+    def test_parallel_final_and_initial_final_done_state_ordering(self):
         class ParallelFinalNoCb(StateChart):
             class p(State.Parallel, initial=True):
                 class r1(State.Compound):
@@ -656,25 +760,6 @@ class TestDirectDispatchDIAndPayloads:
         assert sm_pfc.done.is_active
         assert sm_pfc.payload == (0, 20)
 
-        # Compound state exited via atomic source (populates t_plan.exited_with_history)
-        class AtomicLeaveCompHist(StateChart):
-            class comp(State.Compound, initial=True):
-                a = State(initial=True)
-                b = State()
-                h = HistoryState()
-                step = a.to(b)
-
-            out = State()
-            leave_from_b = comp.b.to(out)
-            reenter = out.to(comp.h)
-
-        sm_ah = AtomicLeaveCompHist()
-        sm_ah.step()
-        sm_ah.leave_from_b()
-        sm_ah.reenter()
-        assert "b" in sm_ah.configuration_values
-
-        # Compound state with initial final child (exercises non-final + final in ordered_entry)
         class CompWithFinalInit(StateChart):
             a = State(initial=True)
 
@@ -687,7 +772,41 @@ class TestDirectDispatchDIAndPayloads:
         sm_cfi.go()
         assert "done_inner" in sm_cfi.configuration_values
 
-        # Fallback microstep exception path (e.g. history-target transition raising)
+        order: list[str] = []
+
+        class ParallelInitialFinalOrder(StateChart):
+            idle = State(initial=True)
+
+            class p(State.Parallel):
+                class r1(State.Compound):
+                    f1 = State(initial=True, final=True)
+
+                class r2(State.Compound):
+                    b1 = State(initial=True)
+                    b2 = State()
+                    b3 = State()
+
+                    def on_enter_b1(self):
+                        self.raise_("ev_r2")
+
+                    done_state_r1 = b1.to(b2, on="on_done_r1")
+                    ev_r2 = b1.to(b3, on="on_ev_r2")
+
+            go = idle.to(p)
+            reset = p.to(idle)
+
+            def on_done_r1(self):
+                order.append("done.state.r1")
+
+            def on_ev_r2(self):
+                order.append("ev_r2")
+
+        sm_ord = ParallelInitialFinalOrder()
+        sm_ord.go()
+        assert order == ["done.state.r1"]
+        assert "b2" in sm_ord.configuration_values
+
+    def test_fallback_microstep_exception_and_invoke_in_static_path(self):
         class HistFailSM(StateMachine):
             class comp(State.Compound, initial=True):
                 a = State(initial=True)
@@ -705,7 +824,6 @@ class TestDirectDispatchDIAndPayloads:
         with pytest.raises(RuntimeError, match="hist_boom"):
             sm_hf.restore()
 
-        # 3. Invoke triggered from direct static path (compound entry with invoke on child)
         invoked_val: list[int] = []
         done_ev = threading.Event()
 
@@ -748,6 +866,46 @@ class TestDirectDispatchDIAndPayloads:
         sm.add_listener(LateListener())
         sm.go()
         assert seen == ["base", "base", "late:a"]
+
+    def test_add_listener_mid_transition_refreshes_plan_and_prepare(self):
+        seen: list[str] = []
+        invoked = threading.Event()
+
+        class DynamicListener:
+            def prepare_event(self):
+                seen.append("prepare")
+                return {"tag": "from_prepare"}
+
+            def on_enter_b(self, tag=""):
+                seen.append(f"enter_b:{tag}")
+
+            def on_invoke_b(self):
+                invoked.set()
+
+            def after_go(self, tag=""):
+                seen.append(f"after_go:{tag}")
+
+        class MidTransitionSM(StateChart):
+            a = State(initial=True)
+            b = State()
+            go = a.to(b) | b.to(a)
+
+            def before_go(self):
+                seen.append("before_go")
+                self.add_listener(DynamicListener())
+
+            def on_go(self, tag="", new_configuration=None):
+                assert new_configuration is not None
+                seen.append(f"on_go:{tag}:{len(new_configuration)}")
+
+        sm = MidTransitionSM()
+        sm.go()
+        assert invoked.wait(timeout=2.0)
+        assert seen[0] == "before_go"
+        assert "prepare" in seen
+        assert "on_go:from_prepare:1" in seen
+        assert "enter_b:from_prepare" in seen
+        assert "after_go:from_prepare" in seen
 
     def test_error_handling_direct_path_with_payload_and_after_di(self):
         class ErrDirectSC(StateChart):
@@ -849,7 +1007,6 @@ class TestDirectDispatchDIAndPayloads:
             ("enter", "paid", "pay"),
         ]
 
-        # Async with prepare_event
         class AsyncPrepSM(StateMachine):
             a = State(initial=True)
             b = State()
@@ -943,3 +1100,84 @@ class TestDirectDispatchDIAndPayloads:
         sm_prep.send("step1", send_id="q3")
         assert sm_prep.b.is_active
         assert seen[-1] == "prep:step1"
+
+
+class TestDispatchContextPayloadReclamation:
+    async def test_async_engine_releases_payload_without_gc(self):
+        class Payload:
+            pass
+
+        class AsyncPayloadSM(StateMachine):
+            a = State(initial=True)
+            b = State()
+            go = a.to(b) | b.to(a)
+
+            async def on_go(self, item):
+                return item is not None
+
+        sm = AsyncPayloadSM()
+        await sm.activate_initial_state()
+        gc.collect()
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            obj = Payload()
+            ref = weakref.ref(obj)
+            assert await sm.go(item=obj) is True
+            del obj
+            assert ref() is None
+        finally:
+            if was_enabled:
+                gc.enable()
+
+    def test_sync_queued_eventless_and_init_release_payload_without_gc(self):
+        class Payload:
+            pass
+
+        class SyncPayloadSM(StateMachine):
+            a = State(initial=True)
+            b = State()
+            go = a.to(b) | b.to(a)
+
+            def on_enter_a(self, init_data=None):
+                return init_data is not None
+
+            def on_go(self, item=None):
+                return item is not None
+
+        class EventlessPayloadSM(StateChart):
+            a = State(initial=True)
+            b = State()
+            c = State()
+            go = a.to(b)
+            b.to(c)
+            reset = c.to(a)
+
+            def on_go(self, item=None):
+                return item is not None
+
+        gc.collect()
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            init_obj = Payload()
+            init_ref = weakref.ref(init_obj)
+            sm = SyncPayloadSM(init_data=init_obj)
+            del init_obj
+            assert init_ref() is None
+
+            q_obj = Payload()
+            q_ref = weakref.ref(q_obj)
+            assert sm.send("go", item=q_obj, send_id="s1") is True
+            del q_obj
+            assert q_ref() is None
+
+            ev_sm = EventlessPayloadSM()
+            ev_obj = Payload()
+            ev_ref = weakref.ref(ev_obj)
+            assert ev_sm.go(item=ev_obj) is True
+            del ev_obj
+            assert ev_ref() is None
+        finally:
+            if was_enabled:
+                gc.enable()

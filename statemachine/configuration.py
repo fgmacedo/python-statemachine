@@ -27,7 +27,6 @@ class Configuration:
         "_state_field",
         "_states_map",
         "_cache_pair",
-        "_single_state_sets",
     )
 
     def __init__(
@@ -42,14 +41,6 @@ class Configuration:
         self._state_field = state_field
         self._states_map = states_map
         self._cache_pair: "tuple[Any, OrderedSet[State]] | None" = None
-        self._single_state_sets: "dict[Any, OrderedSet[State]]" = {}
-
-    def _single_set_for(self, raw_val: Any) -> "OrderedSet[State]":
-        single = self._single_state_sets.get(raw_val)
-        if single is None:
-            single = OrderedSet((self._instance_states[raw_val],))
-            self._single_state_sets[raw_val] = single
-        return single
 
     # -- Raw value (persisted on the model) ------------------------------------
 
@@ -87,7 +78,7 @@ class Configuration:
         if isinstance(raw, MutableSet):
             result = OrderedSet(self._instance_states[v] for v in raw)
         else:
-            result = self._single_set_for(raw)
+            result = OrderedSet((self._instance_states[raw],))
         self._cache_pair = (raw, result)
         return result
 
@@ -96,7 +87,7 @@ class Configuration:
         n = len(new_configuration)
         if n == 1:
             raw = next(iter(new_configuration)).value
-            resolved = self._single_set_for(raw)
+            resolved = OrderedSet((self._instance_states[raw],))
             setattr(self._model, self._state_field, raw)
             self._cache_pair = (raw, resolved)
             return
@@ -112,12 +103,12 @@ class Configuration:
     # -- Incremental mutation (used by the engine) -----------------------------
 
     def set_single_value(self, raw: Any) -> None:
-        """Fast-path update for a known single active state value."""
+        """Update the model to a single active state value."""
         setattr(self._model, self._state_field, raw)
         self._cache_pair = None
 
     def set_many_states(self, states: "Sequence[State]") -> None:
-        """Fast-path update for a known multi-state configuration (len >= 2)."""
+        """Update the model to a multi-state configuration (len >= 2)."""
         values: OrderedSet[Any] = OrderedSet.__new__(OrderedSet)
         values._d = {s.value: None for s in states}
         setattr(self._model, self._state_field, values)
@@ -129,7 +120,7 @@ class Configuration:
         exit_values: "frozenset[Any]",
         entry_states: "Sequence[State]",
     ) -> None:
-        """Fast-path copy-on-write update on an ``OrderedSet`` configuration."""
+        """Copy-on-write update on an ``OrderedSet`` configuration."""
         d = raw._d.copy()
         for v in exit_values:
             d.pop(v, None)
@@ -213,7 +204,11 @@ class Configuration:
             if not isinstance(raw, MutableSet) and raw not in self._states_map:
                 self._cache_pair = None
                 raise InvalidStateValue(raw)
-            resolved = self._single_set_for(raw) if not isinstance(raw, MutableSet) else None
+            resolved = (
+                OrderedSet((self._instance_states[raw],))
+                if not isinstance(raw, MutableSet)
+                else None
+            )
             setattr(self._model, self._state_field, raw)
             self._cache_pair = (raw, resolved) if resolved is not None else None
             return

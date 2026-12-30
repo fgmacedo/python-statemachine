@@ -66,6 +66,9 @@ class CompiledStateChart:
     _default_initial_transitions: "list[Transition] | None" = field(
         default=None, init=False, repr=False, compare=False
     )
+    _initial_transitions_by_state: dict[int, Transition] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
     _default_initial_entry_states: Any = field(
         default=_MISSING, init=False, repr=False, compare=False
     )
@@ -85,17 +88,25 @@ class CompiledStateChart:
         default_factory=dict, init=False, repr=False, compare=False
     )
 
+    def initial_transition_for(self, state: State) -> Transition:
+        sid = id(state)
+        cached = self._initial_transitions_by_state.get(sid)
+        if cached is not None:
+            return cached
+        empty_state = State()
+        empty_state._parent = self.root
+        init_t = Transition(empty_state, state, event="__initial__")
+        init_t._specs.clear()
+        init_t._specs._sealed = True
+        self._initial_transitions_by_state[sid] = init_t
+        return init_t
+
     def default_initial_transitions(self) -> list[Transition]:
         cached = self._default_initial_transitions
         if cached is not None:
             return cached
         assert self.initial_state is not None
-        empty_state = State()
-        empty_state._parent = self.root
-        init_t = Transition(empty_state, self.initial_state, event="__initial__")
-        init_t._specs.clear()
-        init_t._specs._sealed = True
-        cached = [init_t]
+        cached = [self.initial_transition_for(self.initial_state)]
         self._default_initial_transitions = cached
         return cached
 
@@ -139,7 +150,9 @@ class CompiledStateChart:
             named = chain_named_transitions(state)
             self._named_chain_cache[sid] = named
         matched = tuple(t for t in named if t.match(event_str))
-        if len(self._event_match_cache) < _MAX_EVENT_MATCH_CACHE:
+        if matched or event_str in self.events:
+            if len(self._event_match_cache) >= _MAX_EVENT_MATCH_CACHE:
+                del self._event_match_cache[next(iter(self._event_match_cache))]
             self._event_match_cache[key] = matched
         return matched
 
@@ -157,6 +170,13 @@ class CompiledStateChart:
         allow_empty_regions: bool = False,
         complete_on_enclosing_target: bool = False,
     ) -> "StaticTransitionPlan | None":
+        if not transition.source._sealed and not transition._specs._sealed:
+            return build_static_transition_plan(
+                self.root,
+                transition,
+                allow_empty_regions=allow_empty_regions,
+                complete_on_enclosing_target=complete_on_enclosing_target,
+            )
         tid = id(transition)
         if not allow_empty_regions and not complete_on_enclosing_target:
             cached = self._default_plan_cache.get(tid, _MISSING)

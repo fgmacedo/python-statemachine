@@ -128,16 +128,6 @@ class AsyncEngine(BaseEngine):
         if not self._has_prepare:
             if val_exec is None and cond_exec is None:
                 return True
-            if (val_exec is None or val_exec.can_async_call_noargs) and (
-                cond_exec is None or cond_exec.can_async_call_noargs
-            ):
-                event = trigger_data.event
-                ev_str = str(event) if event is not None else None
-                if val_exec is not None:
-                    await val_exec.async_call_noargs(ev_str, None)
-                if cond_exec is not None:
-                    return await cond_exec.async_all_noargs(ev_str, self._on_error_handler())
-                return True
             ctx = self._ensure_ctx()
             ctx.set_from_trigger(trigger_data)
             ctx.set_transition(transition)
@@ -212,16 +202,11 @@ class AsyncEngine(BaseEngine):
         result = []
         registry = self.sm._callbacks._registry
         has_prepare = self._has_prepare
-        event = trigger_data.event
-        ev_str = str(event) if event is not None else None
         for transition in enabled_transitions:
             key = get_key(transition)
             executor = registry.get(key)
             if not has_prepare:
                 if executor is None:
-                    continue
-                if executor.can_async_call_noargs:
-                    result += await executor.async_call_noargs(ev_str, on_error)
                     continue
                 ctx = self._ensure_ctx()
                 ctx.set_from_trigger(trigger_data)
@@ -264,7 +249,6 @@ class AsyncEngine(BaseEngine):
         key: str,
         transition: "Transition",
         trigger_data: TriggerData,
-        ev_str: "str | None",
         on_error: "Callable[[Exception], None] | None",
         target: "State | None" = None,
         source: "State | None" = None,
@@ -273,8 +257,6 @@ class AsyncEngine(BaseEngine):
         if not self._has_prepare:
             if executor is None:
                 return []
-            if executor.can_async_call_noargs:
-                return await executor.async_call_noargs(ev_str, on_error)
             ctx = self._ensure_ctx()
             ctx.set_from_trigger(trigger_data)
             ctx.set_transition(transition, target=target, source=source)
@@ -293,8 +275,6 @@ class AsyncEngine(BaseEngine):
         if not ordered_states:
             return result
         on_error = self._on_error_handler()
-        ev = trigger_data.event
-        ev_str = str(ev) if ev is not None else None
 
         for info in ordered_states:
             self._invoke_manager.cancel_for_state(info.state)
@@ -303,7 +283,6 @@ class AsyncEngine(BaseEngine):
                 info.state.exit.key,
                 info.transition,
                 trigger_data,
-                ev_str,
                 on_error,
                 source=info.state,
             )
@@ -361,15 +340,13 @@ class AsyncEngine(BaseEngine):
         )
         pending_parallels: dict[State, tuple[tuple, dict]] = {}
         registry = self.sm._callbacks._registry
-        ev = trigger_data.event
-        ev_str = str(ev) if ev is not None else None
         for info in ordered_states:
             target = info.state
             self._debug("%s Entering state: %s", self._log_id, target)
             self._add_state_to_configuration(target)
 
             on_entry_result = await self._async_call_state_callbacks(
-                target.enter.key, info.transition, trigger_data, ev_str, on_error, target=target
+                target.enter.key, info.transition, trigger_data, on_error, target=target
             )
 
             initial_transition = initial_transitions.get(target)
@@ -378,7 +355,6 @@ class AsyncEngine(BaseEngine):
                     initial_transition.on.key,
                     initial_transition,
                     trigger_data,
-                    ev_str,
                     on_error_initial,
                 )
 
@@ -548,6 +524,7 @@ class AsyncEngine(BaseEngine):
             if not self.running:
                 self._drop_external_events()
         finally:
+            self._reset_ctx()
             _running_engine.reset(token)
         return first_result
 
