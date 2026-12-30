@@ -152,6 +152,35 @@ class TestTransitionValidators:
         assert "s1" in sm.configuration_values
 
 
+class TestTargetWhitespace:
+    @pytest.mark.parametrize(
+        ("target", "expected"),
+        [
+            ("b", ["b"]),
+            ("b\n", ["b"]),
+            ("\tb", ["b"]),
+            ("b1 c1", ["b1", "c1"]),
+            ("b1\nc1", ["b1", "c1"]),
+            ("b1\tc1", ["b1", "c1"]),
+        ],
+    )
+    def test_targets_split_on_any_whitespace(self, target, expected):
+        sm_cls = create_machine_class_from_definition(
+            "WhitespaceTargets",
+            states={
+                "a": {"initial": True, "on": {"go": [{"target": target}]}},
+                "b": {
+                    "parallel": True,
+                    "states": {
+                        "r1": {"states": {"b1": {"initial": True}}},
+                        "r2": {"states": {"c1": {"initial": True}}},
+                    },
+                },
+            },
+        )
+        assert [state.id for state in sm_cls.a.transitions[0].targets] == expected
+
+
 class TestDefinitionValidationAndEvents:
     """Dictionary definitions validate keys, ambiguous targets, Event objects, and IR hygiene."""
 
