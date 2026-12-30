@@ -240,6 +240,9 @@ async def test_zero_arg_validators_and_multi_event_callbacks(sm_runner):
     assert sm.c.is_active
     assert seen == ["validated"]
 
+    sm_with_payload = await sm_runner.start(ValidatedChart)
+    await sm_runner.send(sm_with_payload, "e2", payload=1)
+
 
 @pytest.mark.asyncio()
 async def test_async_before_callbacks_unmatched_and_multiple_noargs():

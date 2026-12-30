@@ -10,6 +10,9 @@ from weakref import ref
 from ._body_scope import current_body_scope
 from ._body_scope import pop_body_scope
 from ._body_scope import push_body_scope
+from .callbacks import _GENERIC_ENTER_STATE
+from .callbacks import _GENERIC_EXIT_STATE
+from .callbacks import _GENERIC_INVOKE_STATE
 from .callbacks import CallbackGroup
 from .callbacks import CallbackPriority
 from .callbacks import CallbackSpec
@@ -457,44 +460,15 @@ class State:
         exit_name = f"on_exit_{sid}"
         invoke_name = f"on_invoke_{sid}"
         if not specs.items and sid != "state":
+            conv = CallbackSpec._convention
             specs._add_conventions_unchecked(
                 (
-                    CallbackSpec(
-                        "on_enter_state",
-                        CallbackGroup.ENTER,
-                        is_convention=True,
-                        priority=CallbackPriority.GENERIC,
-                    ),
-                    CallbackSpec(
-                        enter_name,
-                        CallbackGroup.ENTER,
-                        is_convention=True,
-                        priority=CallbackPriority.NAMING,
-                    ),
-                    CallbackSpec(
-                        "on_exit_state",
-                        CallbackGroup.EXIT,
-                        is_convention=True,
-                        priority=CallbackPriority.GENERIC,
-                    ),
-                    CallbackSpec(
-                        exit_name,
-                        CallbackGroup.EXIT,
-                        is_convention=True,
-                        priority=CallbackPriority.NAMING,
-                    ),
-                    CallbackSpec(
-                        "on_invoke_state",
-                        CallbackGroup.INVOKE,
-                        is_convention=True,
-                        priority=CallbackPriority.GENERIC,
-                    ),
-                    CallbackSpec(
-                        invoke_name,
-                        CallbackGroup.INVOKE,
-                        is_convention=True,
-                        priority=CallbackPriority.NAMING,
-                    ),
+                    _GENERIC_ENTER_STATE,
+                    conv(enter_name, CallbackGroup.ENTER, CallbackPriority.NAMING),
+                    _GENERIC_EXIT_STATE,
+                    conv(exit_name, CallbackGroup.EXIT, CallbackPriority.NAMING),
+                    _GENERIC_INVOKE_STATE,
+                    conv(invoke_name, CallbackGroup.INVOKE, CallbackPriority.NAMING),
                 ),
                 (
                     "on_enter_state",
@@ -506,12 +480,13 @@ class State:
                 ),
             )
             return
+        add_spec = specs._add_convention_spec
         add = specs._add_convention
-        add("on_enter_state", CallbackGroup.ENTER, CallbackPriority.GENERIC)
+        add_spec(_GENERIC_ENTER_STATE)
         add(enter_name, CallbackGroup.ENTER, CallbackPriority.NAMING)
-        add("on_exit_state", CallbackGroup.EXIT, CallbackPriority.GENERIC)
+        add_spec(_GENERIC_EXIT_STATE)
         add(exit_name, CallbackGroup.EXIT, CallbackPriority.NAMING)
-        add("on_invoke_state", CallbackGroup.INVOKE, CallbackPriority.GENERIC)
+        add_spec(_GENERIC_INVOKE_STATE)
         add(invoke_name, CallbackGroup.INVOKE, CallbackPriority.NAMING)
 
     def __repr__(self):

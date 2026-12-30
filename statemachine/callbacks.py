@@ -132,6 +132,29 @@ class CallbackSpec:
             func.is_event = is_event  # type: ignore[union-attr]
         self.may_contain_boolean_expression = False
 
+    @classmethod
+    def _convention(
+        cls,
+        func: str,
+        group: CallbackGroup,
+        priority: CallbackPriority,
+        cond: Any = None,
+    ) -> "CallbackSpec":
+        self = object.__new__(cls)
+        self.func = func
+        self.group = group
+        self.is_convention = True
+        self.is_event = False
+        self.cond = cond
+        self.expected_value = None
+        self.priority = priority
+        self.names_not_found = None
+        self.bind_to_machine = False
+        self.reference = SpecReference.NAME
+        self.attr_name = func
+        self.may_contain_boolean_expression = False
+        return self
+
     def __repr__(self):
         return f"{type(self).__name__}({self.func!r}, is_convention={self.is_convention!r})"
 
@@ -146,6 +169,26 @@ class CallbackSpec:
 
     def __hash__(self):
         return id(self)
+
+
+_GENERIC_ENTER_STATE = CallbackSpec._convention(
+    "on_enter_state", CallbackGroup.ENTER, CallbackPriority.GENERIC
+)
+_GENERIC_EXIT_STATE = CallbackSpec._convention(
+    "on_exit_state", CallbackGroup.EXIT, CallbackPriority.GENERIC
+)
+_GENERIC_INVOKE_STATE = CallbackSpec._convention(
+    "on_invoke_state", CallbackGroup.INVOKE, CallbackPriority.GENERIC
+)
+_GENERIC_BEFORE_TRANSITION = CallbackSpec._convention(
+    "before_transition", CallbackGroup.BEFORE, CallbackPriority.GENERIC
+)
+_GENERIC_ON_TRANSITION = CallbackSpec._convention(
+    "on_transition", CallbackGroup.ON, CallbackPriority.GENERIC
+)
+_GENERIC_AFTER_TRANSITION = CallbackSpec._convention(
+    "after_transition", CallbackGroup.AFTER, CallbackPriority.AFTER
+)
 
 
 class SpecListGrouper:
@@ -230,7 +273,7 @@ class CallbackSpecList:
     def __init__(self, factory=CallbackSpec):
         self.items: list[CallbackSpec] = []
         self.conventional_specs: set[str] = set()
-        self._groupers: dict[CallbackGroup, SpecListGrouper] = {}
+        self._groupers: "dict[CallbackGroup, SpecListGrouper] | None" = None
         self.factory = factory
         self._sealed: bool = False
         self._owner: Any = None
@@ -273,9 +316,15 @@ class CallbackSpecList:
         self.items = []
 
     def grouper(self, group: CallbackGroup) -> SpecListGrouper:
-        if group not in self._groupers:
-            self._groupers[group] = SpecListGrouper(self, group)
-        return self._groupers[group]
+        groupers = self._groupers
+        if groupers is None:
+            groupers = {}
+            self._groupers = groupers
+        grouper = groupers.get(group)
+        if grouper is None:
+            grouper = SpecListGrouper(self, group)
+            groupers[group] = grouper
+        return grouper
 
     def _add(self, func, group: CallbackGroup, **kwargs):
         if isinstance(func, CallbackSpec):
@@ -291,6 +340,15 @@ class CallbackSpecList:
             self.conventional_specs.add(spec.func)
         return spec
 
+    def _add_convention_spec(self, spec: CallbackSpec) -> None:
+        func = spec.func
+        group = spec.group
+        for item in self.items:
+            if item.func == func and item.group == group:
+                return
+        self.items.append(spec)
+        self.conventional_specs.add(func)
+
     def _add_convention(
         self,
         func: str,
@@ -304,14 +362,7 @@ class CallbackSpecList:
             for item in items:
                 if item.func == func and item.group == group:
                     return
-        spec = CallbackSpec(
-            func,
-            group,
-            is_convention=True,
-            cond=cond,
-            priority=priority,
-        )
-        items.append(spec)
+        items.append(CallbackSpec._convention(func, group, priority, cond))
         self.conventional_specs.add(func)
 
     def _add_conventions_unchecked(

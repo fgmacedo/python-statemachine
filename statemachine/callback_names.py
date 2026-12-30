@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from .state import State
 
 _INIT_PREFIX = "on_init_"
+_AMBIGUOUS_EVENT_PREFIXES = ("enter_", "exit_", "invoke_", "init_")
 
 
 def is_convention_callable(value: Any) -> bool:
@@ -34,10 +35,14 @@ def _collect_convention_names(visited: Any, event_names: set[str], state_names: 
             target_set.add(spec.func)
 
 
-def ambiguous_callback_names(root: "State") -> frozenset[str]:
+def ambiguous_callback_names(
+    root: "State", events: "Iterable[str] | None" = None
+) -> frozenset[str]:
     """Names bound by both an event convention (``on_<event>``) and a state convention
     (``on_enter_<state>``, ``on_init_<state>``, ...), such as ``on_init_x`` for an
     event ``init_x`` and a compound state ``x``."""
+    if events is not None and not any(eid.startswith(_AMBIGUOUS_EVENT_PREFIXES) for eid in events):
+        return frozenset()
     event_names: set[str] = set()
     state_names: set[str] = set()
     for visited in iterate_root_states_and_transitions(root):

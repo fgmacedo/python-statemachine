@@ -5,8 +5,9 @@ from collections.abc import Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from heapq import heappop
+from heapq import heappush
+from queue import Empty
 from queue import PriorityQueue
-from queue import Queue
 from threading import Lock
 from typing import TYPE_CHECKING
 from typing import Any
@@ -35,6 +36,13 @@ if TYPE_CHECKING:
     from ..statemachine import StateChart
 
 _PLAN_MISSING: Any = object()
+_SENTINEL: Any = object()
+_QUEUE_INIT_LOCK = Lock()
+
+
+def _noop_debug(*_args: Any, **_kwargs: Any) -> None:
+    pass
+
 
 logger = logging.getLogger(__name__)
 
@@ -66,30 +74,57 @@ _EntryPlan = tuple[
 
 class EventQueue:
     def __init__(self):
-        self.queue: Queue = PriorityQueue()
+        self._queue: "PriorityQueue[TriggerData] | None" = None
+
+    @property
+    def queue(self) -> "PriorityQueue[TriggerData]":
+        q = self._queue
+        if q is not None:
+            return q
+        with _QUEUE_INIT_LOCK:
+            if self._queue is None:  # pragma: no branch
+                self._queue = PriorityQueue()
+            return self._queue
 
     def __repr__(self):
-        return f"EventQueue({self.queue.queue!r}, size={self.queue.qsize()})"
+        q = self._queue
+        if q is None:
+            return "EventQueue([], size=0)"
+        return f"EventQueue({q.queue!r}, size={q.qsize()})"
 
-    def is_empty(self):
+    def is_empty(self) -> bool:
         """Whether the queue holds no trigger that has not been cancelled."""
-        with self.queue.mutex:
-            self._drop_cancelled_head()
-            return not self.queue.queue
+        q = self._queue
+        if q is None:
+            return True
+        with q.mutex:
+            self._drop_cancelled_head(q)
+            return not q.queue
 
-    def _drop_cancelled_head(self):
+    @staticmethod
+    def _drop_cancelled_head(q: "PriorityQueue[TriggerData]") -> None:
         """Drop the cancelled triggers at the head. The caller holds the queue's mutex."""
-        heap = self.queue.queue
+        heap = q.queue
         while heap and heap[0].cancelled:
             heappop(heap)
 
     def put(self, trigger_data: TriggerData):
         """Put the trigger on the queue without blocking the caller."""
-        self.queue.put(trigger_data)
+        q = self._queue
+        if q is None:
+            q = self.queue
+        with q.mutex:
+            heappush(q.queue, trigger_data)
 
-    def pop(self):
+    def pop(self) -> TriggerData:
         """Pop a trigger from the queue without blocking the caller."""
-        return self.queue.get(block=False)
+        q = self._queue
+        if q is None:
+            raise Empty
+        with q.mutex:
+            if not q.queue:
+                raise Empty
+            return heappop(q.queue)
 
     def pop_due(self, now: float) -> "TriggerData | None":
         """Pop the trigger at the head if it is due by ``now``.
@@ -97,22 +132,31 @@ class EventQueue:
         Returns ``None`` when the queue is empty or its head is not yet due. The head stays in
         the queue until it is popped, so a :meth:`cancel` from another thread always finds it.
         """
-        with self.queue.mutex:
-            self._drop_cancelled_head()
-            heap: list[TriggerData] = self.queue.queue
+        q = self._queue
+        if q is None:
+            return None
+        with q.mutex:
+            self._drop_cancelled_head(q)
+            heap: list[TriggerData] = q.queue
             if not heap or heap[0].execution_time > now:
                 return None
             return heappop(heap)
 
     def clear(self):
-        with self.queue.mutex:
-            self.queue.queue.clear()
+        q = self._queue
+        if q is None:
+            return
+        with q.mutex:
+            q.queue.clear()
 
     def drain(self) -> list[TriggerData]:
         """Remove every trigger from the queue and return those not cancelled."""
-        with self.queue.mutex:
-            triggers = [trigger for trigger in self.queue.queue if not trigger.cancelled]
-            self.queue.queue.clear()
+        q = self._queue
+        if q is None:
+            return []
+        with q.mutex:
+            triggers = [trigger for trigger in q.queue if not trigger.cancelled]
+            q.queue.clear()
         return triggers
 
     def reject_futures(self, exc: Exception):
@@ -121,8 +165,11 @@ class EventQueue:
         Called when the processing loop exits abnormally so that coroutines
         awaiting their futures don't hang forever.
         """
-        with self.queue.mutex:
-            for trigger_data in self.queue.queue:
+        q = self._queue
+        if q is None:
+            return
+        with q.mutex:
+            for trigger_data in q.queue:
                 reject_future(trigger_data.future, exc)
 
     def cancel(self, send_id: str):
@@ -133,8 +180,11 @@ class EventQueue:
         """Cancel every trigger that ``matches``, and answer a caller awaiting one with
         ``None``. Each stays where it is, so the heap keeps its order, until :meth:`is_empty`
         drops it from the head."""
-        with self.queue.mutex:
-            for trigger_data in self.queue.queue:
+        q = self._queue
+        if q is None:
+            return
+        with q.mutex:
+            for trigger_data in q.queue:
                 if not trigger_data.cancelled and matches(trigger_data):
                     trigger_data.cancelled = True
                     resolve_future(trigger_data.future, None)
@@ -144,11 +194,13 @@ _ERROR_EXECUTION = "error.execution"
 
 
 class BaseEngine:
+    _is_sync: bool = False
+
     def __init__(self, sm: "StateChart"):
         self.sm: "StateChart" = sm
         self.external_queue = EventQueue()
         self.internal_queue = EventQueue()
-        self._sentinel = object()
+        self._sentinel = _SENTINEL
         self._root = root_state(type(sm))
         self.running = True
         self._processing = Lock()
@@ -156,10 +208,13 @@ class BaseEngine:
         self._invoke_manager = InvokeManager(self)
         self._macrostep_count: int = 0
         self._microstep_count: int = 0
-        self._log_id = f"[{type(sm).__name__}]"
+        self._debug_enabled: bool = logger.isEnabledFor(logging.DEBUG)
+        self._log_id = f"[{type(sm).__name__}]" if self._debug_enabled else ""
         self._prepare_key = CallbackGroup.PREPARE.build_key(sm._specs)
-        self._has_prepare: bool = self._prepare_key in sm._callbacks
-        self._debug = logger.debug if logger.isEnabledFor(logging.DEBUG) else lambda *a, **k: None
+        self._has_prepare: bool = (
+            bool(sm._callbacks._registry) and self._prepare_key in sm._callbacks
+        )
+        self._debug = logger.debug if self._debug_enabled else _noop_debug
         self._root_parallel_final_pending: "State | None" = None
         self._allow_empty_regions: bool = sm.allow_empty_regions
         self._complete_on_enclosing_target: bool = sm.complete_on_enclosing_target

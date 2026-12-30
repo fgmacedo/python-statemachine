@@ -8,7 +8,6 @@ from ._body_scope import is_statechart_declaration
 from .blueprint import StateBlueprint
 from .blueprint import StateChartBlueprint
 from .blueprint import has_statechart_declarations
-from .blueprint import iter_blueprint_declarations
 from .blueprint import merge_mro_blueprints
 from .blueprint import pop_body_scope
 from .blueprint import push_body_scope
@@ -59,6 +58,7 @@ _CALLBACK_SKIP_ATTRS: frozenset[str] = _INTERNAL_METADATA_ATTRS | {
     "state_field",
     "start_value",
     "send",
+    "_bound_events",
 }
 
 BEHAVIOR_OPTION_KEYS: frozenset[str] = frozenset(
@@ -686,15 +686,70 @@ def _direct_plain_mixin_blueprints(
     ]
 
 
+def _record_clash(
+    kind: str,
+    attr_name: str,
+    target_id: "str | None",
+    seen: set[tuple[str, str]],
+    clashes: list[tuple[str, str, "str | None"]],
+) -> None:
+    key = (kind, attr_name)
+    if key not in seen:
+        seen.add(key)
+        clashes.append((kind, attr_name, target_id))
+
+
+def _has_nested_declarations(st: StateBlueprint) -> bool:
+    return bool(st.states or st.state_aliases or st.events or st.event_aliases or st.transitions)
+
+
+def _walk_protected_event_clashes(
+    node: StateBlueprint,
+    seen: set[tuple[str, str]],
+    clashes: list[tuple[str, str, "str | None"]],
+) -> None:
+    protected = _PROTECTED_API_ATTRS
+    for ev in node.events:
+        if ev.id in protected:
+            _record_clash("Event", ev.id, ev.id, seen, clashes)
+    for alias, eid in node.event_aliases:
+        if alias in protected:
+            _record_clash("Event", alias, eid, seen, clashes)
+    for t in node.transitions:
+        for eid in t.events:
+            if eid in protected:
+                _record_clash("Event", eid, eid, seen, clashes)
+
+
+def _walk_protected_clashes(
+    node: StateBlueprint,
+    *,
+    is_root: bool,
+    seen: set[tuple[str, str]],
+    clashes: list[tuple[str, str, "str | None"]],
+) -> None:
+    protected = _PROTECTED_API_ATTRS
+    for st in node.states:
+        sid = st.id
+        if not st.from_enum and sid in protected:
+            _record_clash("State", sid, sid, seen, clashes)
+        if _has_nested_declarations(st):
+            _walk_protected_clashes(st, is_root=False, seen=seen, clashes=clashes)
+    if is_root:
+        for hist in node.history:
+            if hist.id in protected:
+                _record_clash("History state", hist.id, None, seen, clashes)
+    for alias, _ref in node.state_aliases:
+        if alias in protected:
+            _record_clash("State alias", alias, None, seen, clashes)
+    _walk_protected_event_clashes(node, seen, clashes)
+
+
 def _collect_protected_clashes(
     blueprints: list[StateBlueprint],
 ) -> list[tuple[str, str, "str | None"]]:
     clashes: list[tuple[str, str, str | None]] = []
     seen: set[tuple[str, str]] = set()
     for bp in blueprints:
-        for kind, attr_name, target_id in iter_blueprint_declarations(bp):
-            key = (kind, attr_name)
-            if attr_name in _PROTECTED_API_ATTRS and key not in seen:
-                seen.add(key)
-                clashes.append((kind, attr_name, target_id))
+        _walk_protected_clashes(bp, is_root=True, seen=seen, clashes=clashes)
     return clashes

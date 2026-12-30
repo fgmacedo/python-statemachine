@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 from collections.abc import MutableSet
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -109,6 +110,43 @@ class Configuration:
         self._cache_pair = (values, resolved)
 
     # -- Incremental mutation (used by the engine) -----------------------------
+
+    def set_single_value(self, raw: Any) -> None:
+        """Fast-path update for a known single active state value."""
+        setattr(self._model, self._state_field, raw)
+        self._cache_pair = None
+
+    def set_many_states(self, states: "Sequence[State]") -> None:
+        """Fast-path update for a known multi-state configuration (len >= 2)."""
+        values: OrderedSet[Any] = OrderedSet.__new__(OrderedSet)
+        values._d = {s.value: None for s in states}
+        setattr(self._model, self._state_field, values)
+        self._cache_pair = None
+
+    def replace_ordered_values(
+        self,
+        raw: OrderedSet[Any],
+        exit_values: "frozenset[Any]",
+        entry_states: "Sequence[State]",
+    ) -> None:
+        """Fast-path copy-on-write update on an ``OrderedSet`` configuration."""
+        d = raw._d.copy()
+        for v in exit_values:
+            d.pop(v, None)
+        for s in entry_states:
+            d[s.value] = None
+        if len(d) == 1:
+            setattr(self._model, self._state_field, next(iter(d)))
+        else:
+            values: OrderedSet[Any] = OrderedSet.__new__(OrderedSet)
+            values._d = d
+            setattr(self._model, self._state_field, values)
+        self._cache_pair = None
+
+    def restore_raw_value(self, raw: Any) -> None:
+        """Restore a previously captured raw state value on rollback."""
+        setattr(self._model, self._state_field, raw)
+        self._cache_pair = None
 
     def add(self, state: "State"):
         """Add *state* to the configuration (copy-on-write for thread safety)."""

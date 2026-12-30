@@ -170,6 +170,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     _callbacks: CallbacksRegistry
     _config: Configuration
     _engine: "SyncEngine | AsyncEngine"
+    _bound_events: "dict[str, BoundEvent]"
 
     model: TModel
     """The external model object that holds domain state, or an internal
@@ -205,6 +206,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         inst_dict["start_configuration_values"] = start_values
         inst_dict["_callbacks"] = CallbacksRegistry()
         inst_dict["_listeners"] = {}
+        inst_dict["_bound_events"] = {}
         inst_dict["_config"] = self._build_configuration()
 
         all_listeners: list[object] = (
@@ -222,9 +224,10 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         engine.start(**kwargs)
 
     def _get_engine(self):
-        self._callbacks.async_or_sync(self.model)
-        if self._callbacks.has_async_callbacks:
-            return AsyncEngine(self)
+        if self._callbacks._registry:
+            self._callbacks.async_or_sync(self.model)
+            if self._callbacks.has_async_callbacks:
+                return AsyncEngine(self)
 
         return SyncEngine(self)
 
@@ -277,14 +280,9 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         return run_async_from_sync(result)
 
     def _processing_loop(self, caller_future: "Any | None" = None) -> Any:
-        # Only the async engine gives an event a future, for its caller to await the result by.
         if isinstance(self._engine, AsyncEngine):
-            result = self._engine.processing_loop(caller_future)
-        else:
-            result = self._engine.processing_loop()
-        if not isawaitable(result):
-            return result
-        return run_async_from_sync(result)
+            return run_async_from_sync(self._engine.processing_loop(caller_future))
+        return self._engine.processing_loop()
 
     def __setattr__(self, name, value):
         # Fast path: internal/private attributes are never state IDs.
@@ -312,16 +310,20 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
     def __getstate__(self):
         inst_dict: dict[str, Any] = object.__getattribute__(self, "__dict__")
-        state = {k: v for k, v in inst_dict.items() if not isinstance(v, InstanceState)}
+        state = {
+            k: v for k, v in inst_dict.items() if not isinstance(v, (InstanceState, BoundEvent))
+        }
         del state["_callbacks"]
         del state["_config"]
         del state["_engine"]
+        del state["_bound_events"]
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         listeners = state.pop("_listeners")
         inst_dict: dict[str, Any] = object.__getattribute__(self, "__dict__")
         inst_dict.update(state)
+        self._bound_events = {}
         self._callbacks = CallbacksRegistry()
         self._config = self._build_configuration()
         self._listeners = {}
@@ -583,7 +585,13 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
     def _bind_event(self, event: Event) -> Event:
         """Bind the canonical Event for this id to ``self``."""
-        return self.__class__._events.get(event, event).__get__(self, None)
+        cached = self._bound_events.get(event)
+        if cached is not None:
+            return cached
+        bound = cast(BoundEvent, self.__class__._events.get(event, event).__get__(self, None))
+        if len(self._bound_events) < 256:
+            self._bound_events[bound.id] = bound
+        return bound
 
     @property
     def allowed_events(self) -> "list[Event]":
@@ -643,7 +651,24 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
             See: :ref:`triggering events`.
         """
-        event_instance = BoundEvent.for_machine(self, event, delay=delay, internal=internal)
+        if delay is None and internal is None and isinstance(event, str):
+            bound_events = self._bound_events
+            event_instance = bound_events.get(event)
+            if event_instance is None:
+                event_instance = BoundEvent.for_machine(self, event)
+                if len(bound_events) < 256:
+                    bound_events[event_instance.id] = event_instance
+            if (
+                not args
+                and not kwargs
+                and send_id is None
+                and not event_instance.delay
+                and not event_instance.internal
+                and self._engine._is_sync
+            ):
+                return self._engine.dispatch_external(event_instance)  # type: ignore[union-attr]
+        else:
+            event_instance = BoundEvent.for_machine(self, event, delay=delay, internal=internal)
         result = event_instance(*args, send_id=send_id, **kwargs)
         if not isawaitable(result):
             return result

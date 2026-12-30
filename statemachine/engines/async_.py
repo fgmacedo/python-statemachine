@@ -16,7 +16,6 @@ from ..utils import reject_future
 from ..utils import resolve_future
 from .base import _ERROR_EXECUTION
 from .base import BaseEngine
-from .base import _processing_step
 from .base import _running_engine
 
 if TYPE_CHECKING:
@@ -494,33 +493,45 @@ class AsyncEngine(BaseEngine):
         for released in list(self._lock_waiters):
             resolve_future(released, None)
 
+    async def _drain_processing_loop(self, macrostep: "_MacrostepCaller"):
+        first_result = self._sentinel
+        token = _running_engine.set(self)
+        try:
+            took_events = True
+            while took_events and self.running:
+                self.clear_cache()
+                if self._compiled.has_eventless or (
+                    self.internal_queue._queue is not None and not self.internal_queue.is_empty()
+                ):
+                    took_events = await self._run_macrostep()
+                else:
+                    took_events = False
+
+                if self._invoke_manager._pending or self._invoke_manager._active:
+                    await self._invoke_manager.spawn_pending_async()
+                macrostep.answer()
+                self._check_root_final_state()
+                if not self.running:
+                    break
+
+                took_external_events, first_result = await self._take_due_external_event(
+                    first_result, macrostep
+                )
+                took_events = took_events or took_external_events
+
+            macrostep.answer()
+            if not self.running:
+                self._drop_external_events()
+        finally:
+            _running_engine.reset(token)
+        return first_result
+
     async def _run_processing_loop(self, caller_future: "asyncio.Future[object] | None"):
         self._debug("%s Processing loop started: %s", self._log_id, self.sm.current_state_value)
         first_result = self._sentinel
         macrostep = _MacrostepCaller()
         try:
-            with _processing_step(self):
-                took_events = True
-                while took_events and self.running:
-                    self.clear_cache()
-                    took_events = await self._run_macrostep()
-
-                    # Spawn invoke handlers for states entered during this macrostep.
-                    await self._invoke_manager.spawn_pending_async()
-                    macrostep.answer()
-                    self._check_root_final_state()
-                    if not self.running:
-                        break
-
-                    took_external_events, first_result = await self._take_due_external_event(
-                        first_result, macrostep
-                    )
-                    took_events = took_events or took_external_events
-
-                macrostep.answer()
-                if not self.running:
-                    self._drop_external_events()
-
+            first_result = await self._drain_processing_loop(macrostep)
         except Exception as exc:
             answered = caller_future is None or caller_future.done()
             self._reject_pending_futures(exc)
@@ -539,12 +550,11 @@ class AsyncEngine(BaseEngine):
         self._debug("%s Processing loop ended", self._log_id)
         result = first_result if first_result is not self._sentinel else None
         if caller_future is not None:
-            if not caller_future.done():
-                # Let a cross-thread ``_settle`` already queued on this loop run before
-                # falling back to ``result`` (e.g. when the machine terminated).
-                await asyncio.sleep(0)
+            if caller_future.done():
+                return caller_future.result()
+            await asyncio.sleep(0)
             resolve_future(caller_future, result)
-            return await caller_future
+            return caller_future.result()
         return result
 
     async def _run_macrostep(self) -> bool:
@@ -553,9 +563,6 @@ class AsyncEngine(BaseEngine):
         Returns whether any transition was taken. The internal queue is empty on return.
         """
         has_eventless = self._compiled.has_eventless
-        if not has_eventless and self.internal_queue.is_empty():
-            return False
-
         took_events = False
         while True:
             self._microstep_count = 0

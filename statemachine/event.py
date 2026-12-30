@@ -1,3 +1,4 @@
+import weakref
 from itertools import count
 from typing import TYPE_CHECKING
 from typing import Any
@@ -90,8 +91,7 @@ class Event(AddCallbacksMixin, str):
     internal: bool = False
     """Indicates if the events should be placed on the internal event queue."""
 
-    _sm: "StateChart | None" = None
-    """The state machine instance."""
+    _sm_ref: "weakref.ReferenceType[StateChart] | None" = None
 
     _transitions: "TransitionList | None" = None
     _has_real_id = False
@@ -149,7 +149,7 @@ class Event(AddCallbacksMixin, str):
         if transitions:
             instance._transitions = transitions  # type: ignore[assignment]
         instance._has_real_id = _has_real_id
-        instance._sm = _sm
+        instance._sm_ref = weakref.ref(_sm) if _sm is not None else None
         instance._token = 0 if _has_real_id else _next_event_token()
         if id == "*":
             stripped = ""
@@ -162,6 +162,22 @@ class Event(AddCallbacksMixin, str):
         instance._match_exact = stripped
         instance._match_prefix = f"{stripped}." if stripped else ""
         return instance
+
+    @property
+    def _sm(self) -> "StateChart | None":
+        ref = self._sm_ref
+        return ref() if ref is not None else None
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        ref = state.pop("_sm_ref", None)
+        state["_sm"] = ref() if ref is not None else None
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        sm = state.pop("_sm", None)
+        self.__dict__.update(state)
+        self._sm_ref = weakref.ref(sm) if sm is not None else None
 
     def __repr__(self):
         return (
@@ -210,26 +226,29 @@ class Event(AddCallbacksMixin, str):
         """
         if instance is None:
             return self
-        return BoundEvent(
+        bound = BoundEvent(
             id=self.id, name=self.name, delay=self.delay, internal=self.internal, _sm=instance
         )
+        if self._has_real_id:
+            inst_dict: dict[str, Any] = object.__getattribute__(instance, "__dict__")
+            if self.id not in inst_dict and getattr(type(instance), self.id, None) is self:
+                inst_dict[self.id] = bound
+        return bound
 
     def put(self, *args, send_id: "str | None" = None, **kwargs):
-        # The `__call__` is declared here to help IDEs knowing that an `Event`
-        # can be called as a method. But it is not meant to be called without
-        # an SM instance. Such SM instance is provided by `__get__` method when
-        # used as a property descriptor.
-        assert self._sm is not None
-        trigger_data = self.build_trigger(*args, machine=self._sm, send_id=send_id, **kwargs)
-        self._sm._put_nonblocking(trigger_data, internal=self.internal)
+        sm = self._sm
+        assert sm is not None
+        trigger_data = self.build_trigger(*args, machine=sm, send_id=send_id, **kwargs)
+        sm._put_nonblocking(trigger_data, internal=self.internal)
         return trigger_data
 
     def build_trigger(self, *args, machine: "StateChart", send_id: "str | None" = None, **kwargs):
         if machine is None:
             raise RuntimeError(_("Event {} cannot be called without a SM instance").format(self))
 
-        kwargs = {k: v for k, v in kwargs.items() if k not in _event_data_kwargs}
-        trigger_data = TriggerData(
+        if kwargs:
+            kwargs = {k: v for k, v in kwargs.items() if k not in _event_data_kwargs}
+        return TriggerData(
             machine=machine,
             event=self,
             send_id=send_id,
@@ -237,20 +256,19 @@ class Event(AddCallbacksMixin, str):
             kwargs=kwargs,
         )
 
-        return trigger_data
-
     def __call__(self, *args, **kwargs) -> Any:
         """Send this event to the current state machine.
 
         Triggering an event on a state machine means invoking or sending a signal, initiating the
         process that may result in executing a transition.
         """
-        # The `__call__` is declared here to help IDEs knowing that an `Event`
-        # can be called as a method. But it is not meant to be called without
-        # an SM instance. Such SM instance is provided by `__get__` method when
-        # used as a property descriptor.
+        sm = self._sm
+        if sm is not None and not args and not kwargs and not self.delay and not self.internal:
+            engine = sm._engine
+            if engine._is_sync:
+                return engine.dispatch_external(self)  # type: ignore[union-attr]
         trigger_data = self.put(*args, **kwargs)
-        return self._sm._processing_loop(trigger_data.future)  # type: ignore[union-attr]
+        return sm._processing_loop(trigger_data.future)  # type: ignore[union-attr]
 
     def split(  # type: ignore[override]
         self, sep: "str | None" = None, maxsplit: int = -1

@@ -30,8 +30,6 @@ from .execution_plan import build_static_transition_plan
 from .execution_plan import chain_eventless_transitions
 from .execution_plan import chain_named_transitions
 from .graph import disconnected_states
-from .graph import iterate_root_states_and_transitions
-from .graph import iterate_states
 from .graph import states_without_path_to_final_states
 from .i18n import _
 from .state import _STATE_RESERVED_ATTRS
@@ -243,12 +241,10 @@ class _BlueprintCompiler:
         self._validate(top_states, initial_state)
 
         # 8. Setup convention callbacks and seal all states against future mutation.
-        for visited in iterate_root_states_and_transitions(self.root):
-            visited._setup()
-        self._seal_tree(self.root)
+        self._setup_and_seal(self.root)
 
         ambiguous = (
-            ambiguous_callback_names(self.root)
+            ambiguous_callback_names(self.root, events=events)
             if self.blueprint.validate_callback_name_conflicts
             else frozenset()
         )
@@ -430,20 +426,20 @@ class _BlueprintCompiler:
             self.event_specs[spec.id] = existing.merge(spec)
 
     def _resolve_ref(self, ref: StateRef) -> State:
-        if isinstance(ref, StatePathRef):
-            state = self.by_path.get(ref.path)
-            if state is None:
-                raise InvalidDefinition(
-                    _("Transition references unknown state path '{}'.").format(".".join(ref.path))
-                )
-            return state
-        if isinstance(ref, StateTokenRef):
+        if type(ref) is StateTokenRef:
             state = self.by_token.get(ref.token)
             if state is None:
                 raise InvalidDefinition(
                     _("Transition references state {} which is not declared in '{}'.").format(
                         ref.state_repr, self.blueprint.name
                     )
+                )
+            return state
+        if type(ref) is StatePathRef:
+            state = self.by_path.get(ref.path)
+            if state is None:
+                raise InvalidDefinition(
+                    _("Transition references unknown state path '{}'.").format(".".join(ref.path))
                 )
             return state
         raise InvalidDefinition(
@@ -473,8 +469,10 @@ class _BlueprintCompiler:
         resolved: "tuple[str, ...] | list[str]" = (
             self._resolve_unnamed_event_tokens(t_bp) if t_bp.unnamed_events else t_bp.events
         )
+        event_specs = self.event_specs
         for eid in resolved:
-            self.event_specs.setdefault(eid, EventSpec(id=eid))
+            if eid not in event_specs:
+                event_specs[eid] = EventSpec(id=eid)
         return resolved
 
     def _prepare_transitions(
@@ -491,7 +489,7 @@ class _BlueprintCompiler:
         return [self._resolve_ref(t_ref) for t_ref in bp_targets]
 
     def _resolve_sources(self, t_bp: TransitionBlueprint) -> "list[State] | tuple[State, ...]":
-        if isinstance(t_bp.source, AnyStateRef):
+        if type(t_bp.source) is AnyStateRef:
             assert t_bp.scope_id is not None
             return [
                 s
@@ -526,7 +524,7 @@ class _BlueprintCompiler:
         if not source.is_history and not t_bp.initial and event_objs is None:
             self.has_eventless = True
         if event_objs is not None:
-            transition._events._items = list(event_objs)
+            transition._events._items = event_objs
         if t_bp.callbacks:
             self._apply_callbacks(transition._specs, t_bp.callbacks)
         source.transitions.transitions.append(transition)
@@ -589,10 +587,10 @@ class _BlueprintCompiler:
         for owner, t_bp, resolved_events in prepared:
             target_arg = self._resolve_targets(t_bp.targets)
             sources = self._resolve_sources(t_bp)
-            event_objs: "list[Event] | None" = (
-                [events[eid] for eid in resolved_events] if resolved_events else None
-            )
             for source in sources:
+                event_objs: "list[Event] | None" = (
+                    [events[eid] for eid in resolved_events] if resolved_events else None
+                )
                 created.append(
                     self._build_compiled_transition(
                         owner, source, target_arg, resolved_events, event_objs, t_bp
@@ -712,7 +710,7 @@ class _BlueprintCompiler:
     def _validate(self, top_states: States, initial_state: State) -> None:
         # 1. Final states must NEVER have outgoing transitions, at ANY level (SCXML & UML).
         invalid_finals = [
-            state for state in iterate_states(top_states) if state.final and state.transitions
+            state for state in self.states_map.values() if state._final and state.transitions
         ]
         if invalid_finals:
             raise InvalidDefinition(
@@ -757,16 +755,27 @@ class _BlueprintCompiler:
                     ).format([s.id for s in no_path])
                 )
 
-    def _seal_tree(self, state: State) -> None:
-        state._sealed = True
-        state._specs._sealed = True
-        state._specs._owner = state
-        for child in state.states:
-            self._seal_tree(child)
-        for hist in state.history:
-            hist._sealed = True
-            hist._specs._sealed = True
-            hist._specs._owner = hist
+    def _setup_and_seal(self, root: State) -> None:
+        root._sealed = True
+        root._specs._sealed = True
+        root._specs._owner = root
+        for child in root.states:
+            self._setup_and_seal_node(child)
+        for hist in root.history:
+            self._setup_and_seal_node(hist)
+
+    def _setup_and_seal_node(self, node: State) -> None:
+        node._setup()
+        node._sealed = True
+        specs = node._specs
+        specs._sealed = True
+        specs._owner = node
+        for t in node.transitions.transitions:
+            t._setup()
+        for child in node.states:
+            self._setup_and_seal_node(child)
+        for hist in node.history:
+            self._setup_and_seal_node(hist)
 
 
 def compile_blueprint(
