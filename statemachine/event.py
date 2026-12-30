@@ -99,6 +99,8 @@ class Event(AddCallbacksMixin, str):
     _explicit_delay: "float | None" = None
     _explicit_internal: "bool | None" = None
     _token: int = 0
+    _match_exact: str = ""
+    _match_prefix: str = ""
 
     def __new__(
         cls,
@@ -149,6 +151,16 @@ class Event(AddCallbacksMixin, str):
         instance._has_real_id = _has_real_id
         instance._sm = _sm
         instance._token = 0 if _has_real_id else _next_event_token()
+        if id == "*":
+            stripped = ""
+        elif id.endswith(".*"):
+            stripped = id[:-2]
+        elif id.endswith("."):
+            stripped = id[:-1]
+        else:
+            stripped = id
+        instance._match_exact = stripped
+        instance._match_prefix = f"{stripped}." if stripped else ""
         return instance
 
     def __repr__(self):
@@ -252,31 +264,10 @@ class Event(AddCallbacksMixin, str):
         ]
 
     def match(self, event: str) -> bool:
-        if self == "*":
+        exact = self._match_exact
+        if not exact:
             return True
-
-        # Normalize descriptor by removing trailing '.*' or '.'
-        # to handle cases like 'error', 'error.', 'error.*'
-        descriptor = cast(str, self)
-        if descriptor.endswith(".*"):
-            descriptor = descriptor[:-2]
-        elif descriptor.endswith("."):
-            descriptor = descriptor[:-1]
-
-        # Check prefix match:
-        # The descriptor must be a prefix of the event.
-        # Split both descriptor and event into tokens
-        descriptor_tokens = descriptor.split(".") if descriptor else []
-        event_tokens = event.split(".") if event else []
-
-        if len(descriptor_tokens) > len(event_tokens):
-            return False
-
-        for d_token, e_token in zip(descriptor_tokens, event_tokens):  # noqa: B905
-            if d_token != e_token:
-                return False
-
-        return True
+        return event == exact or bool(event and event.startswith(self._match_prefix))
 
 
 class BoundEvent(Event):

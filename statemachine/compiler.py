@@ -6,6 +6,7 @@ root-state structure, and isolation across subclasses.
 """
 
 from dataclasses import dataclass
+from dataclasses import field
 from typing import Any
 
 from .blueprint import AnyStateRef
@@ -24,6 +25,10 @@ from .callbacks import CallbackSpec
 from .callbacks import CallbackSpecList
 from .event import Event
 from .exceptions import InvalidDefinition
+from .execution_plan import StaticTransitionPlan
+from .execution_plan import build_static_transition_plan
+from .execution_plan import chain_eventless_transitions
+from .execution_plan import chain_named_transitions
 from .graph import disconnected_states
 from .graph import iterate_root_states_and_transitions
 from .graph import iterate_states
@@ -34,6 +39,9 @@ from .state import HistoryState
 from .state import State
 from .states import States
 from .transition import Transition
+
+_MISSING: Any = object()
+_MAX_EVENT_MATCH_CACHE = 4096
 
 
 @dataclass
@@ -53,6 +61,90 @@ class CompiledStateChart:
     transition_owners: dict[int, State]
     abstract: bool
     ambiguous_callback_names: frozenset[str] = frozenset()
+    has_eventless: bool = False
+    has_history: bool = False
+    _default_initial_transitions: "list[Transition] | None" = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _named_chain_cache: dict[int, tuple[Transition, ...]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _eventless_chain_cache: dict[int, tuple[Transition, ...]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _event_match_cache: dict[tuple[int, str], tuple[Transition, ...]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _default_plan_cache: dict[int, "StaticTransitionPlan | None"] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _custom_plan_cache: dict[tuple[int, bool, bool], "StaticTransitionPlan | None"] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+
+    def default_initial_transitions(self) -> list[Transition]:
+        cached = self._default_initial_transitions
+        if cached is not None:
+            return cached
+        assert self.initial_state is not None
+        empty_state = State()
+        empty_state._parent = self.root
+        init_t = Transition(empty_state, self.initial_state, event="__initial__")
+        init_t._specs.clear()
+        init_t._specs._sealed = True
+        cached = [init_t]
+        self._default_initial_transitions = cached
+        return cached
+
+    def match_event(self, state: State, event_str: str) -> tuple[Transition, ...]:
+        sid = id(state)
+        key = (sid, event_str)
+        cached = self._event_match_cache.get(key)
+        if cached is not None:
+            return cached
+        named = self._named_chain_cache.get(sid)
+        if named is None:
+            named = chain_named_transitions(state)
+            self._named_chain_cache[sid] = named
+        matched = tuple(t for t in named if t.match(event_str))
+        if len(self._event_match_cache) < _MAX_EVENT_MATCH_CACHE:
+            self._event_match_cache[key] = matched
+        return matched
+
+    def eventless_transitions(self, state: State) -> tuple[Transition, ...]:
+        sid = id(state)
+        cached = self._eventless_chain_cache.get(sid)
+        if cached is None:
+            cached = chain_eventless_transitions(state)
+            self._eventless_chain_cache[sid] = cached
+        return cached
+
+    def transition_plan(
+        self,
+        transition: Transition,
+        allow_empty_regions: bool = False,
+        complete_on_enclosing_target: bool = False,
+    ) -> "StaticTransitionPlan | None":
+        tid = id(transition)
+        if not allow_empty_regions and not complete_on_enclosing_target:
+            cached = self._default_plan_cache.get(tid, _MISSING)
+            if cached is not _MISSING:
+                return cached
+            plan = build_static_transition_plan(self.root, transition)
+            self._default_plan_cache[tid] = plan
+            return plan
+        custom_key = (tid, allow_empty_regions, complete_on_enclosing_target)
+        cached = self._custom_plan_cache.get(custom_key, _MISSING)
+        if cached is not _MISSING:
+            return cached
+        plan = build_static_transition_plan(
+            self.root,
+            transition,
+            allow_empty_regions=allow_empty_regions,
+            complete_on_enclosing_target=complete_on_enclosing_target,
+        )
+        self._custom_plan_cache[custom_key] = plan
+        return plan
 
 
 class _BlueprintCompiler:
@@ -75,6 +167,7 @@ class _BlueprintCompiler:
         self.all_transitions: list[tuple[State, TransitionBlueprint]] = []
         self.all_state_callbacks: list[tuple[StateRef, CallbackBinding]] = []
         self.all_event_callbacks: list[tuple[str, CallbackBinding]] = []
+        self.has_eventless: bool = False
         self.root: State = self._make_root()
 
     def _make_root(self) -> State:
@@ -174,6 +267,8 @@ class _BlueprintCompiler:
             transition_owners=self.transition_owners,
             abstract=False,
             ambiguous_callback_names=ambiguous,
+            has_eventless=self.has_eventless,
+            has_history=bool(self.history_map),
         )
 
     def _build_state_lookup(self, top_states: States) -> "dict[str, State | None]":
@@ -428,6 +523,8 @@ class _BlueprintCompiler:
         transition_owner = source if t_bp.initial else owner
         if not transition_owner._is_root:
             self.transition_owners[id(transition._specs)] = transition_owner
+        if not source.is_history and not t_bp.initial and event_objs is None:
+            self.has_eventless = True
         if event_objs is not None:
             transition._events._items = list(event_objs)
         if t_bp.callbacks:

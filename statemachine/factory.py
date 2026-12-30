@@ -45,6 +45,12 @@ _INTERNAL_METADATA_ATTRS: frozenset[str] = frozenset(
         "_class_listeners",
         "_scoped_specs",
         "_ambiguous_callback_names",
+        "_cached_mro_attrs",
+        "_non_convention_specs",
+        "_specs_by_convention",
+        "_all_conventional_names",
+        "_has_class_callbacks",
+        "_compiled",
     }
 )
 
@@ -173,6 +179,19 @@ class StateMachineMetaclass(type):
     ``on_init_<state>`` raises ``InvalidDefinition``, the others emit a
     ``DeprecationWarning``."""
 
+    _compiled: CompiledStateChart
+    _root_state: State
+    _events: dict[str, Event]
+    _state_aliases: dict[str, State]
+    _protected_attrs: frozenset[str]
+    _scoped_specs: dict[int, tuple[str, dict[str, Any]]]
+    _ambiguous_callback_names: frozenset[str]
+    _cached_mro_attrs: frozenset[str]
+    _non_convention_specs: tuple[tuple[Any, Any, str], ...]
+    _specs_by_convention: dict[str, tuple[tuple[int, Any, str], ...]]
+    _all_conventional_names: frozenset[str]
+    _has_class_callbacks: bool
+
     @classmethod
     def __prepare__(mcs, _name, _bases, /, **kwargs):  # type: ignore[override]
         return push_body_scope()
@@ -263,6 +282,7 @@ class StateMachineMetaclass(type):
             validate_final_reachability=cls.validate_final_reachability,
             validate_callback_name_conflicts=cls.validate_callback_name_conflicts,
             allow_empty_regions=bool(getattr(cls, "allow_empty_regions", False)),
+            complete_on_enclosing_target=bool(getattr(cls, "complete_on_enclosing_target", False)),
         )
         clash_blueprints = [
             *_direct_plain_mixin_blueprints(cls, ancestors),
@@ -289,6 +309,7 @@ class StateMachineMetaclass(type):
         cls.id = cls.name.lower()
         cls.__blueprint__ = blueprint
         cls.__own_blueprint__ = own_root
+        cls._compiled = compiled
         cls._root_state = compiled.root
         cls.states = compiled.states
         cls.states_map = compiled.states_map
@@ -326,6 +347,57 @@ class StateMachineMetaclass(type):
                 defined |= scoped_ambiguous_callback_names(compiled.root, cls._scoped_specs)
             check_callback_names(cls.__name__, defined, stacklevel=3)
         cls._expand_docstring()
+
+    def _build_callback_index(cls) -> None:
+        non_convention: list[tuple[Any, Any, str]] = []
+        by_convention: dict[str, list[tuple[int, Any, str]]] = {}
+        order_idx = 0
+        nodes: list[tuple[Any, CallbackSpecList]] = [(cls, cls._specs)]
+        for visited in iterate_root_states_and_transitions(cls._root_state):
+            nodes.append((visited, visited._specs))
+
+        for owner, specs in nodes:
+            for spec in specs.items:
+                executor_key = specs.grouper(spec.group).key
+                if spec.is_convention:
+                    by_convention.setdefault(spec.func, []).append((order_idx, spec, executor_key))
+                else:
+                    non_convention.append((owner, spec, executor_key))
+                order_idx += 1
+
+        type.__setattr__(cls, "_non_convention_specs", tuple(non_convention))
+        type.__setattr__(
+            cls, "_specs_by_convention", {k: tuple(v) for k, v in by_convention.items()}
+        )
+        type.__setattr__(cls, "_all_conventional_names", frozenset(by_convention.keys()))
+        cls._refresh_mro_attrs_cache()
+
+    def _refresh_mro_attrs_cache(cls) -> None:
+        mro_attrs: frozenset[str] = frozenset().union(*(c.__dict__.keys() for c in cls.__mro__))
+        type.__setattr__(cls, "_cached_mro_attrs", mro_attrs)
+        has_cbs = bool(
+            cls._non_convention_specs
+            or cls._scoped_specs
+            or ((mro_attrs - cls._protected_attrs) & cls._all_conventional_names)
+        )
+        type.__setattr__(cls, "_has_class_callbacks", has_cbs)
+
+    def _invalidate_mro_attrs_cache(cls) -> None:
+        if "_cached_mro_attrs" in cls.__dict__:
+            type.__delattr__(cls, "_cached_mro_attrs")
+        type.__setattr__(cls, "_has_class_callbacks", True)
+        sub: Any
+        for sub in cls.__subclasses__():
+            sub._invalidate_mro_attrs_cache()
+
+    def __setattr__(cls, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        if name not in _INTERNAL_METADATA_ATTRS and "_compiled" in cls.__dict__:
+            cls._invalidate_mro_attrs_cache()
+
+    def __delattr__(cls, name: str, /) -> None:
+        super().__delattr__(name)
+        cls._invalidate_mro_attrs_cache()
 
     def _strip_shadowed_body_attrs(cls, history_default_attrs: list[str]) -> None:
         for attr_name in history_default_attrs:

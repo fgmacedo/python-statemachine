@@ -436,8 +436,10 @@ class State:
             setattr(self, history.id, history)
 
     def __eq__(self, other):
+        if self is other:
+            return True
         if self._is_root or (isinstance(other, State) and other._is_root):
-            return self is other
+            return False
         return (
             isinstance(other, State)
             and self.name == other.name
@@ -589,9 +591,10 @@ class State:
             selected = selected._parent
 
     def is_descendant(self, state: "State") -> bool:
+        target = state._state if type(state) is InstanceState else state
         selected = self._parent
         while selected is not None:
-            if selected == state:
+            if selected is target or selected == target:
                 return True
             selected = selected._parent
         return False

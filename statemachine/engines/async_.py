@@ -1,6 +1,5 @@
 import asyncio
 from collections.abc import Callable
-from itertools import chain
 from time import monotonic
 from typing import TYPE_CHECKING
 
@@ -11,6 +10,7 @@ from ..exceptions import StateMachineError
 from ..exceptions import TransitionNotAllowed
 from ..i18n import _
 from ..orderedset import OrderedSet
+from ..state import InstanceState
 from ..state import State
 from ..utils import reject_future
 from ..utils import resolve_future
@@ -22,6 +22,8 @@ from .base import _running_engine
 if TYPE_CHECKING:
     from ..statemachine import StateChart
     from ..transition import Transition
+
+_EMPTY_TRANSITIONS: "OrderedSet[Transition]" = OrderedSet()
 
 
 class _MacrostepCaller:
@@ -121,55 +123,75 @@ class AsyncEngine(BaseEngine):
         return args, kwargs
 
     async def _conditions_match(self, transition: "Transition", trigger_data: TriggerData):
+        registry = self.sm._callbacks._registry
+        val_exec = registry.get(transition.validators.key)
+        cond_exec = registry.get(transition.cond.key)
+        if not self._has_prepare:
+            if val_exec is None and cond_exec is None:
+                return True
+            if (val_exec is None or val_exec.can_async_call_noargs) and (
+                cond_exec is None or cond_exec.can_async_call_noargs
+            ):
+                event = trigger_data.event
+                ev_str = str(event) if event is not None else None
+                if val_exec is not None:
+                    await val_exec.async_call_noargs(ev_str, None)
+                if cond_exec is not None:
+                    return await cond_exec.async_all_noargs(ev_str, self._on_error_handler())
+                return True
+
         args, kwargs = await self._get_args_kwargs(transition, trigger_data)
         on_error = self._on_error_handler()
 
-        await self.sm._callbacks.async_call(
-            transition.validators.key, *args, on_error=None, **kwargs
-        )
-        return await self.sm._callbacks.async_all(
-            transition.cond.key, *args, on_error=on_error, **kwargs
-        )
+        if val_exec is not None:
+            await val_exec.async_call(*args, on_error=None, **kwargs)
+        if cond_exec is not None:
+            return await cond_exec.async_all(*args, on_error=on_error, **kwargs)
+        return True
 
-    async def _first_transition_that_matches(
-        self,
-        state: State,
-        trigger_data: TriggerData,
-        predicate: Callable,
-    ) -> "Transition | None":
-        for s in chain([state], state.ancestors()):
-            transition: "Transition"
-            for transition in s.transitions:
-                if (
-                    not transition.initial
-                    and predicate(transition, trigger_data.event)
-                    and await self._conditions_match(transition, trigger_data)
-                ):
-                    return transition
-        return None
-
-    async def _select_transitions(
-        self, trigger_data: TriggerData, predicate: Callable
+    async def select_eventless_transitions(
+        self, trigger_data: TriggerData
     ) -> "OrderedSet[Transition]":
         enabled_transitions: "OrderedSet[Transition]" = OrderedSet()
-
+        compiled = self._compiled
         states = (
             self._active_leaf_states()
             if self._may_have_empty_regions
             else (state for state in self.sm.configuration if state.is_atomic)
         )
         for state in states:
-            transition = await self._first_transition_that_matches(state, trigger_data, predicate)
-            if transition is not None:
-                enabled_transitions.add(transition)
-
+            raw_state = state._state if type(state) is InstanceState else state
+            for transition in compiled.eventless_transitions(raw_state):
+                if await self._conditions_match(transition, trigger_data):
+                    enabled_transitions.add(transition)
+                    break
+        if len(enabled_transitions) <= 1:
+            return enabled_transitions
         return self._filter_conflicting_transitions(enabled_transitions)
 
-    async def select_eventless_transitions(self, trigger_data: TriggerData):
-        return await self._select_transitions(trigger_data, lambda t, _e: t.is_eventless)
-
     async def select_transitions(self, trigger_data: TriggerData) -> "OrderedSet[Transition]":
-        return await self._select_transitions(trigger_data, lambda t, e: t.match(e))
+        enabled_transitions: "OrderedSet[Transition]" = OrderedSet()
+        event = trigger_data.event
+        event_str = str(event) if event is not None else ""
+        compiled = self._compiled
+        event_cache = compiled._event_match_cache
+        states = (
+            self._active_leaf_states()
+            if self._may_have_empty_regions
+            else (state for state in self.sm.configuration if state.is_atomic)
+        )
+        for state in states:
+            raw_state = state._state if type(state) is InstanceState else state
+            candidates = event_cache.get((id(raw_state), event_str))
+            if candidates is None:
+                candidates = compiled.match_event(raw_state, event_str)
+            for transition in candidates:
+                if await self._conditions_match(transition, trigger_data):
+                    enabled_transitions.add(transition)
+                    break
+        if len(enabled_transitions) <= 1:
+            return enabled_transitions
+        return self._filter_conflicting_transitions(enabled_transitions)
 
     async def _execute_transition_content(
         self,
@@ -177,19 +199,34 @@ class AsyncEngine(BaseEngine):
         trigger_data: TriggerData,
         get_key: "Callable[[Transition], str]",
         set_target_as_state: bool = False,
+        on_error: "Callable[[Exception], None] | None" = None,
         **kwargs_extra,
     ):
         result = []
+        registry = self.sm._callbacks._registry
+        has_prepare = self._has_prepare
+        event = trigger_data.event
+        ev_str = str(event) if event is not None else None
         for transition in enabled_transitions:
+            key = get_key(transition)
+            executor = registry.get(key)
+            if not has_prepare:
+                if executor is None:
+                    continue
+                if executor.can_async_call_noargs:
+                    result += await executor.async_call_noargs(ev_str, on_error)
+                    continue
             target = transition.target if set_target_as_state else None
             args, kwargs = await self._get_args_kwargs(
                 transition,
                 trigger_data,
                 target=target,
             )
-            kwargs.update(kwargs_extra)
+            if kwargs_extra:
+                kwargs.update(kwargs_extra)
 
-            result += await self.sm._callbacks.async_call(get_key(transition), *args, **kwargs)
+            if executor is not None:
+                result += await executor.async_call(*args, on_error=on_error, **kwargs)
 
         return result
 
@@ -202,25 +239,50 @@ class AsyncEngine(BaseEngine):
                 [info.transition for info in infos], trigger_data, lambda t: t.on.key, **kwargs
             )
 
+    async def _async_call_state_callbacks(
+        self,
+        key: str,
+        transition: "Transition",
+        trigger_data: TriggerData,
+        ev_str: "str | None",
+        on_error: "Callable[[Exception], None] | None",
+        target: "State | None" = None,
+        source: "State | None" = None,
+    ) -> list:
+        executor = self.sm._callbacks._registry.get(key)
+        if not self._has_prepare:
+            if executor is None:
+                return []
+            if executor.can_async_call_noargs:
+                return await executor.async_call_noargs(ev_str, on_error)
+        args, kwargs = await self._get_args_kwargs(
+            transition, trigger_data, target=target, source=source
+        )
+        if executor is None:
+            return []
+        return await executor.async_call(*args, on_error=on_error, **kwargs)
+
     async def _exit_states(
         self, enabled_transitions: "list[Transition]", trigger_data: TriggerData
     ) -> "OrderedSet[State]":
         ordered_states, result = self._prepare_exit_states(enabled_transitions)
+        if not ordered_states:
+            return result
         on_error = self._on_error_handler()
+        ev = trigger_data.event
+        ev_str = str(ev) if ev is not None else None
 
         for info in ordered_states:
-            # Cancel invocations for this state before executing exit handlers.
             self._invoke_manager.cancel_for_state(info.state)
-
-            args, kwargs = await self._get_args_kwargs(
-                info.transition, trigger_data, source=info.state
-            )
-
             self._debug("%s Exiting state: %s", self._log_id, info.state)
-            await self.sm._callbacks.async_call(
-                info.state.exit.key, *args, on_error=on_error, **kwargs
+            await self._async_call_state_callbacks(
+                info.state.exit.key,
+                info.transition,
+                trigger_data,
+                ev_str,
+                on_error,
+                source=info.state,
             )
-
             self._remove_state_from_configuration(info.state)
 
         return result
@@ -233,7 +295,7 @@ class AsyncEngine(BaseEngine):
         previous_configuration: "OrderedSet[State]",
     ):
         on_error = self._on_error_handler()
-        ordered_states, states_for_default_entry, default_history_content, new_configuration = (
+        ordered_states, initial_transitions, default_history_content, new_configuration = (
             self._prepare_entry_states(enabled_transitions, states_to_exit, previous_configuration)
         )
 
@@ -274,33 +336,26 @@ class AsyncEngine(BaseEngine):
             {s._parent for s in new_configuration} if self._may_have_empty_regions else None
         )
         pending_parallels: dict[State, tuple[tuple, dict]] = {}
-        initial_transitions = {i.state: i.transition for i in states_for_default_entry}
+        registry = self.sm._callbacks._registry
+        ev = trigger_data.event
+        ev_str = str(ev) if ev is not None else None
         for info in ordered_states:
             target = info.state
-            transition = info.transition
-            args, kwargs = await self._get_args_kwargs(
-                transition,
-                trigger_data,
-                target=target,
-            )
-
             self._debug("%s Entering state: %s", self._log_id, target)
             self._add_state_to_configuration(target)
 
-            on_entry_result = await self.sm._callbacks.async_call(
-                target.enter.key, *args, on_error=on_error, **kwargs
+            on_entry_result = await self._async_call_state_callbacks(
+                target.enter.key, info.transition, trigger_data, ev_str, on_error, target=target
             )
 
             initial_transition = initial_transitions.get(target)
-            if initial_transition is not None and initial_transition.on.key in self.sm._callbacks:
-                init_args, init_kwargs = await self._get_args_kwargs(
-                    initial_transition, trigger_data
-                )
-                await self.sm._callbacks.async_call(
+            if initial_transition is not None and initial_transition.on.key in registry:
+                await self._async_call_state_callbacks(
                     initial_transition.on.key,
-                    *init_args,
-                    on_error=on_error_initial,
-                    **init_kwargs,
+                    initial_transition,
+                    trigger_data,
+                    ev_str,
+                    on_error_initial,
                 )
 
             if default_history_content:
@@ -313,7 +368,7 @@ class AsyncEngine(BaseEngine):
                 )
 
             # Mark state for invocation if it has invoke callbacks registered
-            if target.invoke.key in self.sm._callbacks:
+            if target.invoke.key in registry:
                 self._invoke_manager.mark_for_invoke(target, trigger_data.kwargs)
 
             if target.final:
@@ -497,6 +552,10 @@ class AsyncEngine(BaseEngine):
 
         Returns whether any transition was taken. The internal queue is empty on return.
         """
+        has_eventless = self._compiled.has_eventless
+        if not has_eventless and self.internal_queue.is_empty():
+            return False
+
         took_events = False
         while True:
             self._microstep_count = 0
@@ -507,8 +566,11 @@ class AsyncEngine(BaseEngine):
             )
 
             self.clear_cache()
-            internal_event = TriggerData(self.sm, event=None)  # null object for eventless
-            enabled_transitions = await self.select_eventless_transitions(internal_event)
+            if has_eventless:
+                internal_event = TriggerData(self.sm, event=None)
+                enabled_transitions = await self.select_eventless_transitions(internal_event)
+            else:
+                enabled_transitions = _EMPTY_TRANSITIONS
             if not enabled_transitions:
                 if self.internal_queue.is_empty():
                     return took_events
@@ -530,6 +592,8 @@ class AsyncEngine(BaseEngine):
         of the first event that enabled a transition.
         """
         self._debug("%s Macrostep %d: external queue", self._log_id, self._macrostep_count)
+        if self._lock_waiters and not self.external_queue.is_empty():
+            await asyncio.sleep(0)
         if self.external_queue.is_empty():
             return False, first_result
 

@@ -7,8 +7,6 @@ from .exceptions import InvalidStateValue
 from .i18n import _
 from .orderedset import OrderedSet
 
-_SENTINEL = object()
-
 if TYPE_CHECKING:
     from .state import State
 
@@ -27,8 +25,8 @@ class Configuration:
         "_model",
         "_state_field",
         "_states_map",
-        "_cached",
-        "_cached_value",
+        "_cache_pair",
+        "_single_state_sets",
     )
 
     def __init__(
@@ -42,8 +40,15 @@ class Configuration:
         self._model = model
         self._state_field = state_field
         self._states_map = states_map
-        self._cached: "OrderedSet[State] | None" = None
-        self._cached_value: Any = _SENTINEL
+        self._cache_pair: "tuple[Any, OrderedSet[State]] | None" = None
+        self._single_state_sets: "dict[Any, OrderedSet[State]]" = {}
+
+    def _single_set_for(self, raw_val: Any) -> "OrderedSet[State]":
+        single = self._single_state_sets.get(raw_val)
+        if single is None:
+            single = OrderedSet((self._instance_states[raw_val],))
+            self._single_state_sets[raw_val] = single
+        return single
 
     # -- Raw value (persisted on the model) ------------------------------------
 
@@ -71,35 +76,42 @@ class Configuration:
     @property
     def states(self) -> "OrderedSet[State]":
         """The set of currently active :class:`State` instances (cached)."""
-        raw = self.value
-        # Snapshot the cache fields locally — another thread may call
-        # ``_invalidate()`` between the freshness check and the return,
-        # so reading ``self._cached`` twice would risk returning ``None``.
-        cached = self._cached
-        cached_value = self._cached_value
-        if cached is not None and cached_value is raw:
-            return cached
+        raw = getattr(self._model, self._state_field, None)
+        pair = self._cache_pair
+        if pair is not None and pair[0] is raw:
+            return pair[1]
         if raw is None:
             return OrderedSet()
 
-        # Normalize inline (avoid second getattr via _read_from_model)
-        values = raw if isinstance(raw, MutableSet) else (raw,)
-        result = OrderedSet(self._instance_states[v] for v in values)
-        self._cached = result
-        self._cached_value = raw
+        if isinstance(raw, MutableSet):
+            result = OrderedSet(self._instance_states[v] for v in raw)
+        else:
+            result = self._single_set_for(raw)
+        self._cache_pair = (raw, result)
         return result
 
     @states.setter
     def states(self, new_configuration: "OrderedSet[State]"):
-        self._write_to_model(OrderedSet(s.value for s in new_configuration))
+        n = len(new_configuration)
+        if n == 1:
+            raw = next(iter(new_configuration)).value
+            resolved = self._single_set_for(raw)
+            setattr(self._model, self._state_field, raw)
+            self._cache_pair = (raw, resolved)
+            return
+        if n == 0:
+            self._cache_pair = None
+            setattr(self._model, self._state_field, None)
+            return
+        values = OrderedSet(s.value for s in new_configuration)
+        resolved = OrderedSet(self._instance_states[v] for v in values)
+        setattr(self._model, self._state_field, values)
+        self._cache_pair = (values, resolved)
 
     # -- Incremental mutation (used by the engine) -----------------------------
 
     def add(self, state: "State"):
         """Add *state* to the configuration (copy-on-write for thread safety)."""
-        # Copy so we never mutate the OrderedSet still held by concurrent
-        # readers or by the cache identity check. ``_read_from_model`` may
-        # return the same ref stored on the model.
         values = OrderedSet(self._read_from_model())
         values.add(state.value)
         self._write_to_model(values)
@@ -153,17 +165,20 @@ class Configuration:
 
     def _write_to_model(self, values: OrderedSet):
         """Denormalize: ``OrderedSet`` → ``None | scalar | OrderedSet`` for model."""
-        self._invalidate()
-        if len(values) == 0:
-            raw = None
-        elif len(values) == 1:
+        n = len(values)
+        if n == 0:
+            self._cache_pair = None
+            setattr(self._model, self._state_field, None)
+            return
+        if n == 1:
             raw = next(iter(values))
-        else:
-            raw = values
-        if raw is not None and not isinstance(raw, MutableSet) and raw not in self._states_map:
-            raise InvalidStateValue(raw)
-        setattr(self._model, self._state_field, raw)
-
-    def _invalidate(self):
-        self._cached = None
-        self._cached_value = _SENTINEL
+            if not isinstance(raw, MutableSet) and raw not in self._states_map:
+                self._cache_pair = None
+                raise InvalidStateValue(raw)
+            resolved = self._single_set_for(raw) if not isinstance(raw, MutableSet) else None
+            setattr(self._model, self._state_field, raw)
+            self._cache_pair = (raw, resolved) if resolved is not None else None
+            return
+        resolved = OrderedSet(self._instance_states[v] for v in values)
+        setattr(self._model, self._state_field, values)
+        self._cache_pair = (values, resolved)

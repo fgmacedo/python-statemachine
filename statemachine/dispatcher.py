@@ -7,6 +7,7 @@ from functools import reduce
 from operator import attrgetter
 from typing import TYPE_CHECKING
 from typing import Any
+from weakref import ProxyTypes
 
 from .callbacks import SPECS_ALL
 from .callbacks import SpecReference
@@ -45,11 +46,21 @@ class Listener:
     def from_obj(cls, obj, skip_attrs=None) -> "Listener":
         if isinstance(obj, Listener):
             return obj
-        else:
-            if skip_attrs is None:
-                skip_attrs = set()
-            all_attrs = set(dir(obj)) - skip_attrs
-            return cls(obj, all_attrs, str(id(obj)))
+        if skip_attrs is None:
+            skip_attrs = frozenset()
+        kind = type(obj)
+        if kind.__dir__ is object.__dir__ and kind not in ProxyTypes:
+            mro_attrs = getattr(kind, "_cached_mro_attrs", None)
+            if mro_attrs is None:
+                mro_attrs = set().union(*(c.__dict__.keys() for c in kind.__mro__))
+            try:
+                inst_dict = object.__getattribute__(obj, "__dict__")
+            except AttributeError:
+                inst_dict = None
+            base_attrs = (mro_attrs | inst_dict.keys()) if inst_dict else mro_attrs
+            return cls(obj, set(base_attrs - skip_attrs), str(id(obj)))
+        all_attrs = set(dir(obj)) - skip_attrs
+        return cls(obj, all_attrs, str(id(obj)))
 
     def with_overrides(self, overrides: "Mapping[str, Any]", scope_id: str) -> "Listener":
         return Listener(
@@ -87,15 +98,25 @@ class Listeners:
     ):
         found_convention_specs = specs.conventional_specs & self.all_attrs
 
-        for spec in specs:
+        for spec in specs.items:
             if (spec.reference not in allowed_references) or (
                 spec.is_convention and spec.func not in found_convention_specs
             ):
                 continue
 
-            executor = registry[specs.grouper(spec.group).key]
-            for key, builder in self.build(spec):
-                executor.add(key, spec, builder)
+            self.resolve_single(spec, specs.grouper(spec.group).key, registry)
+
+    def resolve_single(
+        self,
+        spec: "CallbackSpec",
+        executor_key: str,
+        registry: "CallbacksRegistry",
+    ) -> None:
+        executor = None
+        for key, builder in self.build(spec):
+            if executor is None:
+                executor = registry[executor_key]
+            executor.add(key, spec, builder)
 
     def _take_callback(self, name: str, names_not_found_handler: Callable) -> Callable:
         callbacks: list[Callable] = []
@@ -285,6 +306,8 @@ def callable_method(a_callable) -> Callable:
 
             async def signature_adapter(*args: Any, **kwargs: Any) -> Any:  # pyright: ignore[reportRedeclaration]
                 return await a_callable()
+
+            signature_adapter._raw_async_noargs = a_callable  # type: ignore[attr-defined]
     elif sig.parameters:
 
         def signature_adapter(*args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
@@ -294,6 +317,8 @@ def callable_method(a_callable) -> Callable:
 
         def signature_adapter(*args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
             return a_callable()
+
+        signature_adapter._raw_noargs = a_callable  # type: ignore[attr-defined]
 
     signature_adapter.__name__ = metadata_to_copy.__name__
     signature_adapter.__doc__ = metadata_to_copy.__doc__
@@ -324,6 +349,8 @@ def attr_method(attribute, obj, is_coroutine: bool = False) -> Callable:
 
     method.__name__ = attribute
     method.is_coroutine = is_coroutine  # type: ignore[attr-defined]
+    if not is_coroutine:
+        method._raw_noargs = partial(getter, obj)  # type: ignore[attr-defined]
     return method
 
 

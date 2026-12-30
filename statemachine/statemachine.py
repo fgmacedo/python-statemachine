@@ -40,6 +40,7 @@ from .state import InstanceState
 from .utils import run_async_from_sync
 
 if TYPE_CHECKING:
+    from .compiler import CompiledStateChart
     from .state import State
     from .states import States
 
@@ -152,6 +153,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     """List of top-level :ref:`State` objects marked as ``final``."""
 
     _abstract: bool
+    _compiled: "CompiledStateChart"
     _events: "dict[str, Event]"
     _protected_attrs: frozenset[str]
     _specs: CallbackSpecList
@@ -159,6 +161,27 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     _ambiguous_callback_names: frozenset[str]
     _root_state: "State"
     _scoped_specs: "dict[int, tuple[str, dict[str, Any]]]"
+    _non_convention_specs: tuple[tuple[Any, Any, str], ...]
+    _specs_by_convention: dict[str, tuple[tuple[int, Any, str], ...]]
+    _all_conventional_names: frozenset[str]
+    _has_class_callbacks: bool
+
+    state_field: str
+    _callbacks: CallbacksRegistry
+    _config: Configuration
+    _engine: "SyncEngine | AsyncEngine"
+
+    model: TModel
+    """The external model object that holds domain state, or an internal
+    :class:`Model` instance when none is provided.  See :ref:`domain models`."""
+
+    history_values: "dict[str, list[State]]"
+    """Mapping from compound state IDs to the list of states that were active
+    the last time that compound state was exited. Used by history pseudo-states
+    to restore previous configurations."""
+
+    _listeners: dict[int, Any]
+    """Listeners that provides attributes to be used as callbacks."""
 
     def __init__(
         self,
@@ -168,35 +191,35 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         listeners: "list[object] | None" = None,
         **kwargs: Any,
     ):
-        self.model: TModel = model if model is not None else cast(TModel, Model())
-        """The external model object that holds domain state, or an internal
-        :class:`Model` instance when none is provided.  See :ref:`domain models`."""
-
-        self.history_values: dict[str, list[State]] = {}
-        """Mapping from compound state IDs to the list of states that were active
-        the last time that compound state was exited. Used by history pseudo-states
-        to restore previous configurations."""
-        self.state_field = state_field
-        self.start_configuration_values = (
-            [start_value] if start_value is not None else list(self.start_configuration_values)
-        )
-        self._callbacks = CallbacksRegistry()
-        self._config = self._build_configuration()
-        self._listeners: dict[int, Any] = {}
-        """Listeners that provides attributes to be used as callbacks."""
-
         if self._abstract:
             raise InvalidDefinition(_("There are no states or transitions."))
 
-        class_listener_instances = self._resolve_class_listeners(**kwargs)
-        all_listeners = class_listener_instances + (listeners or [])
+        resolved_model: TModel = model if model is not None else cast(TModel, Model())
+        start_values = (
+            [start_value] if start_value is not None else list(self.start_configuration_values)
+        )
+        inst_dict: dict[str, Any] = object.__getattribute__(self, "__dict__")
+        inst_dict["model"] = resolved_model
+        inst_dict["history_values"] = {}
+        inst_dict["state_field"] = state_field
+        inst_dict["start_configuration_values"] = start_values
+        inst_dict["_callbacks"] = CallbacksRegistry()
+        inst_dict["_listeners"] = {}
+        inst_dict["_config"] = self._build_configuration()
+
+        all_listeners: list[object] = (
+            self._resolve_class_listeners(**kwargs) if self._class_listeners else []
+        )
+        if listeners:
+            all_listeners.extend(listeners)
         self._register_callbacks(all_listeners)
 
         # Activate the initial state, this only works if the outer scope is sync code.
         # for async code, the user should manually call `await sm.activate_initial_state()`
         # after state machine creation.
-        self._engine = self._get_engine()
-        self._engine.start(**kwargs)
+        engine = self._get_engine()
+        inst_dict["_engine"] = engine
+        engine.start(**kwargs)
 
     def _get_engine(self):
         self._callbacks.async_or_sync(self.model)
@@ -228,17 +251,18 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     def _build_configuration(self) -> Configuration:
         """Create InstanceState entries and return a new Configuration."""
         instance_states: dict[Any, Any] = {}
+        inst_dict: dict[str, Any] = object.__getattribute__(self, "__dict__")
         events = self.__class__._events
         for state in self.states_map.values():
             ist = InstanceState(state, self, instance_states)
             instance_states[state.value] = ist
             if state.id not in events and state.id not in _PROTECTED_API_ATTRS:
-                vars(self)[state.id] = ist
+                inst_dict[state.id] = ist
         state_aliases = self.__class__._state_aliases
         if state_aliases:
             for alias, state in state_aliases.items():
                 if alias not in events and alias not in _PROTECTED_API_ATTRS:
-                    vars(self)[alias] = instance_states[state.value]
+                    inst_dict[alias] = instance_states[state.value]
         return Configuration(
             instance_states=instance_states,
             model=self.model,
@@ -287,7 +311,8 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         return formatter.render(self, fmt)
 
     def __getstate__(self):
-        state = {k: v for k, v in self.__dict__.items() if not isinstance(v, InstanceState)}
+        inst_dict: dict[str, Any] = object.__getattribute__(self, "__dict__")
+        state = {k: v for k, v in inst_dict.items() if not isinstance(v, InstanceState)}
         del state["_callbacks"]
         del state["_config"]
         del state["_engine"]
@@ -295,7 +320,8 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         listeners = state.pop("_listeners")
-        vars(self).update(state)
+        inst_dict: dict[str, Any] = object.__getattribute__(self, "__dict__")
+        inst_dict.update(state)
         self._callbacks = CallbacksRegistry()
         self._config = self._build_configuration()
         self._listeners = {}
@@ -335,17 +361,45 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
     def _add_listener(self, listeners: "Listeners", allowed_references: SpecReference = SPECS_ALL):
         registry = self._callbacks
-        listeners.resolve(self._specs, registry=registry, allowed_references=allowed_references)
-        for visited in iterate_root_states_and_transitions(self._root_state):
-            listeners.resolve(
-                visited._specs,
-                registry=registry,
-                allowed_references=allowed_references,
-            )
+        for _owner, spec, executor_key in self._non_convention_specs:
+            if spec.reference in allowed_references:
+                listeners.resolve_single(spec, executor_key, registry)
 
+        matched_names = listeners.all_attrs & self._all_conventional_names
+        if matched_names:
+            specs_by_conv = self._specs_by_convention
+            if len(matched_names) == 1:
+                (only_name,) = matched_names
+                for _idx, spec, executor_key in specs_by_conv[only_name]:
+                    listeners.resolve_single(spec, executor_key, registry)
+            else:
+                entries = [item for name in matched_names for item in specs_by_conv[name]]
+                entries.sort(key=lambda item: item[0])
+                for _idx, spec, executor_key in entries:
+                    listeners.resolve_single(spec, executor_key, registry)
+
+        inst_dict: dict[str, Any] = object.__getattribute__(self, "__dict__")
+        engine = inst_dict.get("_engine")
+        if engine is not None:
+            engine._has_prepare = engine._prepare_key in registry
         return self
 
     def _register_callbacks(self, listeners: list[object], check_names: bool = True):
+        cls = type(self)
+        if "_all_conventional_names" not in cls.__dict__:
+            cls._build_callback_index()
+
+        inst_dict: dict[str, Any] = object.__getattribute__(self, "__dict__")
+        if (
+            not cls._has_class_callbacks
+            and not listeners
+            and type(self.model) is Model
+            and len(self.model.__dict__) == 1
+            and self.state_field == "state"
+            and inst_dict.keys().isdisjoint(cls._all_conventional_names)
+        ):
+            return
+
         tail_listeners = (
             Listener.from_obj(self.model, skip_attrs={self.state_field}),
             *(Listener.from_obj(listener) for listener in listeners),
@@ -353,7 +407,8 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         if check_names:
             self._check_instance_callback_names(stacklevel=3)
             self._check_listener_names(tail_listeners, stacklevel=3)
-        self._listeners.update({id(listener): listener for listener in listeners})
+        if listeners:
+            self._listeners.update({id(listener): listener for listener in listeners})
         machine_listener = Listener.from_obj(self, skip_attrs=self._protected_attrs)
         base_listeners = Listeners.from_listeners((machine_listener, *tail_listeners))
 
@@ -362,14 +417,15 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         else:
             self._resolve_with_scoped_methods(machine_listener, tail_listeners, base_listeners)
 
-        check_callbacks = self._callbacks.check
-        for visited in iterate_root_states_and_transitions(self._root_state):
-            try:
-                check_callbacks(visited._specs)
-            except Exception as err:
-                raise InvalidDefinition(
-                    f"Error on {visited!s} when resolving callbacks: {err}"
-                ) from err
+        if self._non_convention_specs:
+            check_spec = self._callbacks.check_spec
+            for visited, meta, executor_key in self._non_convention_specs:
+                try:
+                    check_spec(meta, executor_key)
+                except Exception as err:
+                    raise InvalidDefinition(
+                        f"Error on {visited!s} when resolving callbacks: {err}"
+                    ) from err
 
     def _resolve_with_scoped_methods(
         self,

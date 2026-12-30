@@ -1,7 +1,5 @@
 import asyncio
 from bisect import insort
-from collections import defaultdict
-from collections import deque
 from collections.abc import Callable
 from enum import IntEnum
 from enum import IntFlag
@@ -337,6 +335,19 @@ class CallbackSpecList:
 
 
 class CallbackWrapper:
+    __slots__ = (
+        "_callback",
+        "_raw_noargs",
+        "_raw_async_noargs",
+        "_iscoro",
+        "condition",
+        "_is_unconditional",
+        "_event_cond",
+        "meta",
+        "unique_key",
+        "expected_value",
+    )
+
     def __init__(
         self,
         callback: Callable,
@@ -345,8 +356,24 @@ class CallbackWrapper:
         unique_key: str,
     ) -> None:
         self._callback = callback
+        self._raw_noargs: "Callable[[], Any] | None" = getattr(callback, "_raw_noargs", None)
+        self._raw_async_noargs: "Callable[[], Any] | None" = getattr(
+            callback, "_raw_async_noargs", None
+        )
         self._iscoro = getattr(callback, "is_coroutine", False)
         self.condition = condition
+        if condition is allways_true:
+            self._is_unconditional = True
+            self._event_cond: "str | None" = None
+        else:
+            self._is_unconditional = False
+            cond_self = getattr(condition, "__self__", None)
+            self._event_cond = (
+                str(cond_self)
+                if isinstance(cond_self, str)
+                and getattr(condition, "__name__", None) == "is_same_event"
+                else None
+            )
         self.meta = meta
         self.unique_key = unique_key
         self.expected_value = self.meta.expected_value
@@ -379,9 +406,16 @@ class CallbackWrapper:
 class CallbacksExecutor:
     """A list of callbacks that can be executed in order."""
 
+    __slots__ = ("items", "items_already_seen", "can_call_noargs", "can_async_call_noargs")
+
     def __init__(self):
-        self.items: "deque[CallbackWrapper]" = deque()
-        self.items_already_seen = set()
+        self.items: list[CallbackWrapper] = []
+        self.items_already_seen: set[str] = set()
+        self.can_call_noargs: bool = True
+        self.can_async_call_noargs: bool = True
+
+    def __bool__(self) -> bool:
+        return bool(self.items)
 
     def __iter__(self):
         return iter(self.items)
@@ -407,21 +441,120 @@ class CallbacksExecutor:
         )
 
         insort(self.items, wrapper)
+        simple_cond = wrapper._is_unconditional or wrapper._event_cond is not None
+        if wrapper._raw_noargs is None or not simple_cond:
+            self.can_call_noargs = False
+        if (wrapper._raw_noargs is None and wrapper._raw_async_noargs is None) or not simple_cond:
+            self.can_async_call_noargs = False
+
+    def call_noargs(
+        self,
+        event_str: "str | None",
+        on_error: "Callable[[Exception], None] | None" = None,
+    ) -> list[Any]:
+        results = []
+        for cb in self.items:
+            if cb._is_unconditional or cb._event_cond == event_str:
+                fn = cb._raw_noargs
+                assert fn is not None
+                if on_error is None:
+                    results.append(fn())
+                else:
+                    try:
+                        results.append(fn())
+                    except Exception as e:
+                        on_error(e)
+        return results
+
+    def all_noargs(
+        self,
+        event_str: "str | None",
+        on_error: "Callable[[Exception], None] | None" = None,
+    ) -> bool:
+        for cb in self.items:
+            fn = cb._raw_noargs
+            assert fn is not None
+            try:
+                val = fn()
+                expected = cb.expected_value
+                matched = val if expected is None else (bool(val) == expected)
+                if not matched:
+                    return False
+            except Exception as e:
+                if on_error is not None:
+                    on_error(e)
+                    return False
+                raise
+        return True
+
+    async def async_call_noargs(
+        self,
+        event_str: "str | None",
+        on_error: "Callable[[Exception], None] | None" = None,
+    ) -> list[Any]:
+        if on_error is None:
+            matching = [
+                cb for cb in self.items if cb._is_unconditional or cb._event_cond == event_str
+            ]
+            if not matching:
+                return []
+            if len(matching) == 1:
+                return [await self._invoke_one_async_noargs(matching[0])]
+            return await asyncio.gather(*(self._invoke_one_async_noargs(cb) for cb in matching))
+
+        results = []
+        for cb in self.items:
+            if cb._is_unconditional or cb._event_cond == event_str:  # pragma: no branch
+                try:
+                    results.append(await self._invoke_one_async_noargs(cb))
+                except Exception as e:
+                    on_error(e)
+        return results
+
+    @staticmethod
+    async def _invoke_one_async_noargs(cb: CallbackWrapper) -> Any:
+        async_fn = cb._raw_async_noargs
+        if async_fn is not None:
+            val = await async_fn()
+        else:
+            sync_fn = cb._raw_noargs
+            assert sync_fn is not None
+            val = sync_fn()
+            if iscoroutine(val) if cb.meta.group == CallbackGroup.COND else isawaitable(val):
+                val = await val
+        if cb.expected_value is not None:
+            return bool(val) == cb.expected_value
+        return val
+
+    async def async_all_noargs(
+        self,
+        event_str: "str | None",
+        on_error: "Callable[[Exception], None] | None" = None,
+    ) -> bool:
+        for cb in self.items:
+            try:
+                if not await self._invoke_one_async_noargs(cb):
+                    return False
+            except Exception as e:
+                if on_error is not None:
+                    on_error(e)
+                    return False
+                raise
+        return True
 
     async def async_call(
         self, *args, on_error: "Callable[[Exception], None] | None" = None, **kwargs
-    ):
+    ) -> list[Any]:
         if on_error is None:
-            return await asyncio.gather(
-                *(
-                    callback(*args, **kwargs)
-                    for callback in self
-                    if callback.condition(*args, **kwargs)
-                )
-            )
+            matching = [callback for callback in self.items if callback.condition(*args, **kwargs)]
+            if not matching:
+                return []
+            if len(matching) == 1:
+                return [await matching[0](*args, **kwargs)]
+            return await asyncio.gather(*(callback(*args, **kwargs) for callback in matching))
 
         results = []
-        for callback in self:
+        for callback in self.items:
             if callback.condition(*args, **kwargs):  # pragma: no branch
                 try:
                     results.append(await callback(*args, **kwargs))
@@ -431,7 +564,7 @@ class CallbacksExecutor:
 
     async def async_all(
         self, *args, on_error: "Callable[[Exception], None] | None" = None, **kwargs
-    ):
+    ) -> bool:
         for callback in self:
             try:
                 if not await callback(*args, **kwargs):
@@ -443,7 +576,9 @@ class CallbacksExecutor:
                 raise
         return True
 
-    def call(self, *args, on_error: "Callable[[Exception], None] | None" = None, **kwargs):
+    def call(
+        self, *args, on_error: "Callable[[Exception], None] | None" = None, **kwargs
+    ) -> list[Any]:
         if on_error is None:
             return [
                 callback.call(*args, **kwargs)
@@ -460,7 +595,7 @@ class CallbacksExecutor:
                     on_error(e)
         return results
 
-    def all(self, *args, on_error: "Callable[[Exception], None] | None" = None, **kwargs):
+    def all(self, *args, on_error: "Callable[[Exception], None] | None" = None, **kwargs) -> bool:
         for condition in self:
             try:
                 if not condition.call(*args, **kwargs):
@@ -488,35 +623,42 @@ class CallbacksExecutor:
 
 
 class CallbacksRegistry:
+    __slots__ = ("_registry", "has_async_callbacks")
+
     def __init__(self) -> None:
-        self._registry: dict[str, CallbacksExecutor] = defaultdict(CallbacksExecutor)
+        self._registry: dict[str, CallbacksExecutor] = {}
         self.has_async_callbacks: bool = False
 
     def __getitem__(self, key: str) -> CallbacksExecutor:
-        return self._registry[key]
+        executor = self._registry.get(key)
+        if executor is None:
+            executor = CallbacksExecutor()
+            self._registry[key] = executor
+        return executor
 
     def __contains__(self, key: str) -> bool:
-        return key in self._registry
+        return bool(self._registry.get(key))
 
     def check(self, specs: CallbackSpecList):
-        for meta in specs:
+        for meta in specs.items:
             if meta.is_convention:
                 continue
+            self.check_spec(meta, meta.group.build_key(specs))
 
-            if any(
-                callback for callback in self[meta.group.build_key(specs)] if callback.meta == meta
-            ):
-                continue
+    def check_spec(self, meta: CallbackSpec, executor_key: str) -> None:
+        executor = self._registry.get(executor_key)
+        if executor is not None and any(callback.meta == meta for callback in executor.items):
+            return
 
-            if meta.names_not_found:
-                raise AttrNotFound(
-                    _("Did not found name '{}' from model or statemachine").format(
-                        ", ".join(meta.names_not_found)
-                    ),
-                )
+        if meta.names_not_found:
             raise AttrNotFound(
-                _("Did not found name '{}' from model or statemachine").format(meta.func)
+                _("Did not found name '{}' from model or statemachine").format(
+                    ", ".join(meta.names_not_found)
+                ),
             )
+        raise AttrNotFound(
+            _("Did not found name '{}' from model or statemachine").format(meta.func)
+        )
 
     def async_or_sync(self, model: Any):
         checked: set[str] = set()
@@ -537,10 +679,11 @@ class CallbacksRegistry:
         *args,
         on_error: "Callable[[Exception], None] | None" = None,
         **kwargs,
-    ):
-        if key not in self._registry:
+    ) -> list[Any]:
+        executor = self._registry.get(key)
+        if executor is None:
             return []
-        return self._registry[key].call(*args, on_error=on_error, **kwargs)
+        return executor.call(*args, on_error=on_error, **kwargs)
 
     async def async_call(
         self,
@@ -548,10 +691,11 @@ class CallbacksRegistry:
         *args,
         on_error: "Callable[[Exception], None] | None" = None,
         **kwargs,
-    ):
-        if key not in self._registry:
+    ) -> list[Any]:
+        executor = self._registry.get(key)
+        if executor is None:
             return []
-        return await self._registry[key].async_call(*args, on_error=on_error, **kwargs)
+        return await executor.async_call(*args, on_error=on_error, **kwargs)
 
     def all(
         self,
@@ -560,9 +704,10 @@ class CallbacksRegistry:
         on_error: "Callable[[Exception], None] | None" = None,
         **kwargs,
     ):
-        if key not in self._registry:
+        executor = self._registry.get(key)
+        if executor is None:
             return True
-        return self._registry[key].all(*args, on_error=on_error, **kwargs)
+        return executor.all(*args, on_error=on_error, **kwargs)
 
     async def async_all(
         self,
@@ -571,21 +716,25 @@ class CallbacksRegistry:
         on_error: "Callable[[Exception], None] | None" = None,
         **kwargs,
     ):
-        if key not in self._registry:
+        executor = self._registry.get(key)
+        if executor is None:
             return True
-        return await self._registry[key].async_all(*args, on_error=on_error, **kwargs)
+        return await executor.async_all(*args, on_error=on_error, **kwargs)
 
     def visit(self, key: str, visitor_fn, *args, **kwargs):
-        if key not in self._registry:
+        executor = self._registry.get(key)
+        if executor is None:
             return
-        self._registry[key].visit(visitor_fn, *args, **kwargs)
+        executor.visit(visitor_fn, *args, **kwargs)
 
     async def async_visit(self, key: str, visitor_fn, *args, **kwargs):
-        if key not in self._registry:
+        executor = self._registry.get(key)
+        if executor is None:
             return
-        await self._registry[key].async_visit(visitor_fn, *args, **kwargs)
+        await executor.async_visit(visitor_fn, *args, **kwargs)
 
     def str(self, key: str) -> str:
-        if key not in self._registry:
+        executor = self._registry.get(key)
+        if executor is None:
             return ""
-        return str(self._registry[key])
+        return str(executor)

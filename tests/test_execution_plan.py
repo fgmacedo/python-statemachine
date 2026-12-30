@@ -1,0 +1,284 @@
+import pytest
+import statemachine.compiler as compiler_mod
+from statemachine.blueprint import HistoryBlueprint
+from statemachine.blueprint import StateBlueprint
+from statemachine.blueprint import StateChartBlueprint
+from statemachine.blueprint import StatePathRef
+from statemachine.blueprint import TransitionBlueprint
+from statemachine.compiler import compile_blueprint
+from statemachine.io import create_machine_class_from_definition
+
+from statemachine import State
+from statemachine import StateChart
+from statemachine import StateMachine
+
+
+def test_compiled_match_event_prefix_wildcard_and_cache_cap(monkeypatch):
+    monkeypatch.setattr(compiler_mod, "_MAX_EVENT_MATCH_CACHE", 2)
+
+    class ErrorChart(StateChart):
+        allow_event_without_transition = True
+
+        idle = State(initial=True)
+        failed = State(final=True)
+
+        on_err = idle.to(failed, event="error")
+
+    compiled = ErrorChart._compiled
+    idle = ErrorChart.idle
+
+    first = compiled.match_event(idle, "error.execution")
+    second = compiled.match_event(idle, "error.execution")
+    assert first is second
+    assert len(first) == 1
+
+    assert compiled.match_event(idle, "errors") == ()
+    assert compiled.match_event(idle, "unknown.1") == ()
+    assert compiled.match_event(idle, "unknown.2") == ()
+    assert len(compiled._event_match_cache) == 2
+
+
+def test_compiled_transition_plan_cache_hits():
+    class Simple(StateChart):
+        a = State(initial=True)
+        b = State(final=True)
+        go = a.to(b)
+
+    compiled = Simple._compiled
+    (t,) = list(Simple.a.transitions)
+
+    p1 = compiled.transition_plan(t)
+    p2 = compiled.transition_plan(t)
+    assert p1 is p2
+    assert p1 is not None
+
+    c1 = compiled.transition_plan(t, allow_empty_regions=True)
+    c2 = compiled.transition_plan(t, allow_empty_regions=True)
+    assert c1 is c2
+
+
+def test_parallel_sibling_explicit_initial_history_and_compound_wrapper():
+    r1_bp = StateBlueprint(
+        id="r1",
+        states=(
+            StateBlueprint(id="a1", value="a1", initial=True),
+            StateBlueprint(id="a2", value="a2"),
+        ),
+    )
+    r2_bp = StateBlueprint(
+        id="r2",
+        states=(StateBlueprint(id="b1", value="b1"), StateBlueprint(id="b2", value="b2")),
+        history=(
+            HistoryBlueprint(
+                id="h",
+                value="h",
+                transitions=(
+                    TransitionBlueprint(
+                        source=StatePathRef(("c", "p", "r2", "h")),
+                        targets=(StatePathRef(("c", "p", "r2", "b1")),),
+                    ),
+                ),
+            ),
+        ),
+        transitions=(
+            TransitionBlueprint(
+                source=StatePathRef(("c", "p", "r2")),
+                targets=(StatePathRef(("c", "p", "r2", "h")),),
+                initial=True,
+            ),
+        ),
+    )
+    p_bp = StateBlueprint(id="p", value="p", parallel=True, states=(r1_bp, r2_bp))
+    c_bp = StateBlueprint(
+        id="c",
+        value="c",
+        states=(p_bp,),
+        transitions=(
+            TransitionBlueprint(
+                source=StatePathRef(("c",)),
+                targets=(StatePathRef(("c", "p", "r1", "a2")),),
+                initial=True,
+            ),
+        ),
+    )
+    root_bp = StateBlueprint(
+        id="__root__",
+        states=(StateBlueprint(id="s0", value="s0", initial=True), c_bp),
+        transitions=(
+            TransitionBlueprint(
+                source=StatePathRef(("s0",)),
+                targets=(StatePathRef(("c",)),),
+                events=("enter_c",),
+            ),
+            TransitionBlueprint(
+                source=StatePathRef(("s0",)),
+                targets=(StatePathRef(("c", "p", "r1", "a2")),),
+                events=("jump_a2",),
+            ),
+            TransitionBlueprint(
+                source=StatePathRef(("s0",)),
+                targets=(StatePathRef(("c", "p", "r1", "a2")), StatePathRef(("c", "p"))),
+                events=("multi_p",),
+            ),
+        ),
+    )
+    compiled = compile_blueprint(
+        StateChartBlueprint(
+            name="HistParallel",
+            root=root_bp,
+            validate_disconnected_states=False,
+        )
+    )
+    s0 = compiled.states_map["s0"]
+    t_enter_c, t_jump_a2, t_multi_p = list(s0.transitions)
+    assert compiled.transition_plan(t_enter_c) is None
+    assert compiled.transition_plan(t_jump_a2) is None
+    assert compiled.transition_plan(t_multi_p) is None
+
+
+def test_dynamic_multi_target_parallel_with_history_sibling():
+    cls = create_machine_class_from_definition(
+        "MultiTargetParallelHistory",
+        states={
+            "s0": {
+                "initial": True,
+                "transitions": [{"event": "enter_multi", "target": "a2 p h"}],
+            },
+            "p": {
+                "parallel": True,
+                "states": {
+                    "r1": {
+                        "states": {
+                            "a1": {"initial": True},
+                            "a2": {},
+                        }
+                    },
+                    "r2": {
+                        "states": {
+                            "b1": {
+                                "initial": True,
+                                "transitions": [{"event": "step_b", "target": "b2"}],
+                            },
+                            "b2": {},
+                        },
+                        "history": {
+                            "h": {"transitions": [{"target": "b1"}]},
+                        },
+                    },
+                },
+            },
+        },
+    )
+    sm = cls()
+    sm.send("enter_multi")
+    assert {"a2", "b1"} <= sm.configuration_values
+    assert sm._get_initial_configuration() == [cls.s0]
+
+
+def test_metaclass_dynamic_callback_attach_and_delete_invalidates_mro_cache():
+    class BaseChart(StateChart):
+        a = State(initial=True)
+        b = State(final=True)
+        go = a.to(b)
+
+    class SubChart(BaseChart):
+        pass
+
+    class UninstantiatedSub(BaseChart):
+        pass
+
+    sm1 = BaseChart()
+    sm_sub1 = SubChart()
+    assert "_cached_mro_attrs" not in UninstantiatedSub.__dict__
+    assert "_cached_mro_attrs" in BaseChart.__dict__
+    assert "_cached_mro_attrs" in SubChart.__dict__
+    sm1.go()
+    sm_sub1.go()
+
+    calls: list[str] = []
+
+    def on_go(self):
+        calls.append(type(self).__name__)
+
+    BaseChart.on_go = on_go  # type: ignore[attr-defined]
+    assert "_cached_mro_attrs" not in BaseChart.__dict__
+    assert "_cached_mro_attrs" not in SubChart.__dict__
+
+    sm2 = SubChart()
+    sm2.go()
+    assert calls == ["SubChart"]
+
+    del BaseChart.on_go  # type: ignore[attr-defined]
+    sm3 = SubChart()
+    sm3.go()
+    assert calls == ["SubChart"]
+
+
+async def test_zero_arg_validators_and_multi_event_callbacks(sm_runner):
+    seen: list[str] = []
+
+    class ValidatedChart(StateMachine):
+        a = State(initial=True)
+        b = State()
+        c = State(final=True)
+
+        a.to(b, event="e1 e2", validators="check_ok")
+        b.to(c, event="f1 f2")
+
+        def check_ok(self):
+            seen.append("validated")
+
+        def on_e1(self):
+            seen.append("on_e1")
+
+        def before_f1(self):
+            seen.append("before_f1")
+
+    sm = await sm_runner.start(ValidatedChart)
+    await sm_runner.send(sm, "e2")
+    await sm_runner.send(sm, "f2")
+    assert sm.c.is_active
+    assert seen == ["validated"]
+
+
+@pytest.mark.asyncio()
+async def test_async_before_callbacks_unmatched_and_multiple_noargs():
+    seen: list[str] = []
+
+    class AsyncUnmatchedBefore(StateMachine):
+        a = State(initial=True)
+        b = State()
+        c = State(final=True)
+
+        a.to(b, event="e1 e2")
+        b.to(c, event="g1 g2")
+
+        async def before_e1(self):
+            seen.append("before_e1_noargs")
+
+        async def before_g1(self, event):
+            seen.append(f"before_g1_{event}")
+
+    sm_unmatched = AsyncUnmatchedBefore()
+    await sm_unmatched.activate_initial_state()
+    await sm_unmatched.send("e2")
+    await sm_unmatched.send("g2")
+    assert sm_unmatched.c.is_active
+    assert seen == []
+
+    class AsyncMultiBefore(StateMachine):
+        a = State(initial=True)
+        b = State(final=True)
+        g2 = a.to(b)
+
+        async def before_transition(self):
+            seen.append("generic_before")
+
+        async def before_g2(self):
+            seen.append("before_g2_noargs")
+
+    sm = AsyncMultiBefore()
+    await sm.activate_initial_state()
+    await sm.send("g2")
+    assert sm.b.is_active
+    assert seen == ["generic_before", "before_g2_noargs"]

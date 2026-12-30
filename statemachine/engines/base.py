@@ -1,10 +1,9 @@
 import logging
 from collections.abc import Callable
 from collections.abc import Iterator
+from collections.abc import Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
-from dataclasses import field
 from heapq import heappop
 from queue import PriorityQueue
 from queue import Queue
@@ -19,6 +18,10 @@ from ..event_data import EventData
 from ..event_data import TriggerData
 from ..exceptions import InvalidDefinition
 from ..exceptions import TransitionNotAllowed
+from ..execution_plan import StateTransition
+from ..execution_plan import StaticTransitionPlan
+from ..execution_plan import enclosing_target_domain
+from ..execution_plan import find_lcca as _find_lcca
 from ..factory import root_state
 from ..invoke import InvokeManager
 from ..orderedset import OrderedSet
@@ -30,6 +33,8 @@ from ..utils import resolve_future
 
 if TYPE_CHECKING:
     from ..statemachine import StateChart
+
+_PLAN_MISSING: Any = object()
 
 logger = logging.getLogger(__name__)
 
@@ -52,16 +57,10 @@ def _processing_step(engine: "BaseEngine") -> Iterator[None]:
         _running_engine.reset(token)
 
 
-@dataclass(frozen=True, unsafe_hash=True, eq=True)
-class StateTransition:
-    transition: Transition = field(compare=False)
-    state: State
-
-
 #: What entering states needs, worked out before any callback runs: the states in entry order,
 #: those entered by default, the default history content, and the new configuration.
 _EntryPlan = tuple[
-    list[StateTransition], OrderedSet[StateTransition], dict[State, Any], OrderedSet[State]
+    Sequence[StateTransition], dict[State, Transition], dict[State, Any], OrderedSet[State]
 ]
 
 
@@ -159,12 +158,23 @@ class BaseEngine:
         self._microstep_count: int = 0
         self._log_id = f"[{type(sm).__name__}]"
         self._prepare_key = CallbackGroup.PREPARE.build_key(sm._specs)
+        self._has_prepare: bool = self._prepare_key in sm._callbacks
         self._debug = logger.debug if logger.isEnabledFor(logging.DEBUG) else lambda *a, **k: None
         self._root_parallel_final_pending: "State | None" = None
         self._allow_empty_regions: bool = sm.allow_empty_regions
         self._complete_on_enclosing_target: bool = sm.complete_on_enclosing_target
         self._may_have_empty_regions: bool = (
             self._allow_empty_regions or self._complete_on_enclosing_target
+        )
+        self._compiled = type(sm)._compiled
+
+    def _transition_plan(self, transition: Transition) -> "StaticTransitionPlan | None":
+        if not self._may_have_empty_regions:
+            cached = self._compiled._default_plan_cache.get(id(transition), _PLAN_MISSING)
+            if cached is not _PLAN_MISSING:
+                return cached
+        return self._compiled.transition_plan(
+            transition, self._allow_empty_regions, self._complete_on_enclosing_target
         )
 
     def clear_cache(self):
@@ -286,6 +296,8 @@ class BaseEngine:
         BoundEvent("__initial__", _sm=self.sm).put(**kwargs)
 
     def _initial_transitions(self, trigger_data):
+        if not self.sm.start_configuration_values:
+            return self._compiled.default_initial_transitions()
         empty_state = State()
         empty_state._parent = self._root
         configuration = self.sm._get_initial_configuration()
@@ -369,19 +381,7 @@ class BaseEngine:
 
     def _enclosing_target_domain(self, transition: Transition) -> "State | None":
         """UML/PSSM domain when a descendant targets its enclosing composite state."""
-        if len(transition.targets) != 1:
-            return None
-        target = transition.targets[0]
-        prev: State = transition.source
-        curr = prev._parent
-        while curr is not None:
-            if curr == target:
-                if target.is_compound:
-                    return target
-                return prev if prev.is_compound else None
-            prev = curr
-            curr = curr._parent
-        return None
+        return enclosing_target_domain(transition)
 
     def get_transition_domain(self, transition: Transition) -> "State | None":
         """
@@ -413,25 +413,7 @@ class BaseEngine:
         else:
             return self.find_lcca([transition.source] + list(states)) or self._root
 
-    @staticmethod
-    def find_lcca(states: list[State]) -> "State | None":
-        """
-        Find the Least Common Compound Ancestor (LCCA) of the given list of states.
-
-        Args:
-            state_list: A list of states.
-
-        Returns:
-            The LCCA state, which is a proper ancestor of all states in the list,
-            or None if no such ancestor exists.
-        """
-        # Get ancestors of the first state in the list, filtering for compound or SCXML elements
-        head, *tail = states
-        for ancestor in head.ancestors():
-            if ancestor.is_compound and all(state.is_descendant(ancestor) for state in tail):
-                return ancestor
-
-        return None
+    find_lcca = staticmethod(_find_lcca)
 
     def get_effective_target_states(self, transition: Transition) -> OrderedSet[State]:
         targets = OrderedSet[State]()
@@ -489,17 +471,54 @@ class BaseEngine:
         return args, kwargs
 
     def _conditions_match(self, transition: Transition, trigger_data: TriggerData):
+        registry = self.sm._callbacks._registry
+        val_exec = registry.get(transition.validators.key)
+        cond_exec = registry.get(transition.cond.key)
+        if not self._has_prepare:
+            if val_exec is None and cond_exec is None:
+                return True
+            if (val_exec is None or val_exec.can_call_noargs) and (
+                cond_exec is None or cond_exec.can_call_noargs
+            ):
+                event = trigger_data.event
+                ev_str = str(event) if event is not None else None
+                if val_exec is not None:
+                    val_exec.call_noargs(ev_str, None)
+                if cond_exec is not None:
+                    return cond_exec.all_noargs(ev_str, self._on_error_handler())
+                return True
+
         args, kwargs = self._get_args_kwargs(transition, trigger_data)
         on_error = self._on_error_handler()
 
-        self.sm._callbacks.call(transition.validators.key, *args, on_error=None, **kwargs)
-        return self.sm._callbacks.all(transition.cond.key, *args, on_error=on_error, **kwargs)
+        if val_exec is not None:
+            val_exec.call(*args, on_error=None, **kwargs)
+        if cond_exec is not None:
+            return cond_exec.all(*args, on_error=on_error, **kwargs)
+        return True
 
     def _prepare_exit_states(
         self,
         enabled_transitions: list[Transition],
-    ) -> "tuple[list[StateTransition], OrderedSet[State]]":
+    ) -> "tuple[Sequence[StateTransition], OrderedSet[State]]":
         """Compute exit set, sort, and update history. Pure computation, no callbacks."""
+        if len(enabled_transitions) == 1:
+            t_plan = self._transition_plan(enabled_transitions[0])
+            if (
+                t_plan is not None
+                and t_plan.ordered_exit is not None
+                and (
+                    not t_plan.is_root_domain
+                    or len(self.sm.configuration) == len(t_plan.ordered_exit)
+                )
+            ):
+                self._debug("%s States to exit: %s", self._log_id, t_plan.exit_states_ordered)
+                for state in t_plan.exited_with_history:
+                    self._record_history(state)
+                if t_plan.records_root_history:
+                    self._record_history(self._root)
+                return t_plan.ordered_exit, t_plan.exit_states_ordered
+
         states_to_exit = self._compute_exit_set(enabled_transitions)
 
         ordered_states = sorted(
@@ -553,19 +572,34 @@ class BaseEngine:
         trigger_data: TriggerData,
         get_key: Callable[[Transition], str],
         set_target_as_state: bool = False,
+        on_error: "Callable[[Exception], None] | None" = None,
         **kwargs_extra,
     ):
         result = []
+        registry = self.sm._callbacks._registry
+        has_prepare = self._has_prepare
+        event = trigger_data.event
+        ev_str = str(event) if event is not None else None
         for transition in enabled_transitions:
+            key = get_key(transition)
+            executor = registry.get(key)
+            if not has_prepare:
+                if executor is None:
+                    continue
+                if executor.can_call_noargs:
+                    result += executor.call_noargs(ev_str, on_error)
+                    continue
             target = transition.target if set_target_as_state else None
             args, kwargs = self._get_args_kwargs(
                 transition,
                 trigger_data,
                 target=target,
             )
-            kwargs.update(kwargs_extra)
+            if kwargs_extra:
+                kwargs.update(kwargs_extra)
 
-            result += self.sm._callbacks.call(get_key(transition), *args, **kwargs)
+            if executor is not None:
+                result += executor.call(*args, on_error=on_error, **kwargs)
 
         return result
 
@@ -588,8 +622,32 @@ class BaseEngine:
         """Compute entry set, ordering, and new configuration. Pure computation, no callbacks.
 
         Returns:
-            (ordered_states, states_for_default_entry, default_history_content, new_configuration)
+            (ordered_states, initial_transitions, default_history_content, new_configuration)
         """
+        if len(enabled_transitions) == 1:
+            t_plan = self._transition_plan(enabled_transitions[0])
+            if t_plan is not None:
+                if t_plan.unchanged_config:
+                    new_configuration = previous_configuration
+                elif (
+                    t_plan.is_root_domain
+                    and t_plan.ordered_exit is not None
+                    and len(previous_configuration) == len(t_plan.ordered_exit)
+                ):
+                    new_configuration = OrderedSet(t_plan.entry_states)
+                else:
+                    exit_vals = (
+                        t_plan.exit_values
+                        if t_plan.ordered_exit is not None
+                        else {s.value for s in states_to_exit}
+                    )
+                    new_configuration = OrderedSet(
+                        s for s in previous_configuration if s.value not in exit_vals
+                    )
+                    new_configuration.update(t_plan.entry_states)
+                self._debug("%s States to enter: %s", self._log_id, t_plan.entry_states)
+                return t_plan.ordered_entry, t_plan.initial_transitions, {}, new_configuration
+
         states_to_enter = OrderedSet[StateTransition]()
         states_for_default_entry = OrderedSet[StateTransition]()
         default_history_content: dict[State, Any] = {}
@@ -612,7 +670,8 @@ class BaseEngine:
         new_configuration.update(states_targets_to_enter)
         self._debug("%s States to enter: %s", self._log_id, states_targets_to_enter)
 
-        return ordered_states, states_for_default_entry, default_history_content, new_configuration
+        initial_transitions = {i.state: i.transition for i in states_for_default_entry}
+        return ordered_states, initial_transitions, default_history_content, new_configuration
 
     def _add_state_to_configuration(self, target: State):
         """Add a state to the configuration if not using atomic updates."""
@@ -737,6 +796,29 @@ class BaseEngine:
         if pending_parallels:
             self._complete_parallels(pending_parallels)
 
+    def _call_state_callbacks(
+        self,
+        key: str,
+        transition: Transition,
+        trigger_data: TriggerData,
+        ev_str: "str | None",
+        on_error: "Callable[[Exception], None] | None",
+        target: "State | None" = None,
+        source: "State | None" = None,
+    ) -> list:
+        executor = self.sm._callbacks._registry.get(key)
+        if not self._has_prepare:
+            if executor is None:
+                return []
+            if executor.can_call_noargs:
+                return executor.call_noargs(ev_str, on_error)
+        args, kwargs = self._get_args_kwargs(
+            transition, trigger_data, target=target, source=source
+        )
+        if executor is None:
+            return []
+        return executor.call(*args, on_error=on_error, **kwargs)
+
     def _enter_states(
         self,
         enabled_transitions: list[Transition],
@@ -746,7 +828,7 @@ class BaseEngine:
     ):
         """Enter the states as determined by the given transitions."""
         on_error = self._on_error_handler()
-        ordered_states, states_for_default_entry, default_history_content, new_configuration = (
+        ordered_states, initial_transitions, default_history_content, new_configuration = (
             self._prepare_entry_states(enabled_transitions, states_to_exit, previous_configuration)
         )
 
@@ -787,33 +869,26 @@ class BaseEngine:
             {s._parent for s in new_configuration} if self._may_have_empty_regions else None
         )
         pending_parallels: dict[State, tuple[tuple, dict]] = {}
-        initial_transitions = {i.state: i.transition for i in states_for_default_entry}
+        registry = self.sm._callbacks._registry
+        ev = trigger_data.event
+        ev_str = str(ev) if ev is not None else None
         for info in ordered_states:
             target = info.state
-            transition = info.transition
-            args, kwargs = self._get_args_kwargs(
-                transition,
-                trigger_data,
-                target=target,
-            )
-
             self._debug("%s Entering state: %s", self._log_id, target)
             self._add_state_to_configuration(target)
 
-            # Execute `onentry` handlers — each handler is a separate block per
-            # SCXML spec: errors in one block MUST NOT affect other blocks.
-            on_entry_result = self.sm._callbacks.call(
-                target.enter.key, *args, on_error=on_error, **kwargs
+            on_entry_result = self._call_state_callbacks(
+                target.enter.key, info.transition, trigger_data, ev_str, on_error, target=target
             )
 
             initial_transition = initial_transitions.get(target)
-            if initial_transition is not None and initial_transition.on.key in self.sm._callbacks:
-                init_args, init_kwargs = self._get_args_kwargs(initial_transition, trigger_data)
-                self.sm._callbacks.call(
+            if initial_transition is not None and initial_transition.on.key in registry:
+                self._call_state_callbacks(
                     initial_transition.on.key,
-                    *init_args,
-                    on_error=on_error_initial,
-                    **init_kwargs,
+                    initial_transition,
+                    trigger_data,
+                    ev_str,
+                    on_error_initial,
                 )
 
             if default_history_content:
@@ -826,7 +901,7 @@ class BaseEngine:
                 )
 
             # Mark state for invocation if it has invoke callbacks registered
-            if target.invoke.key in self.sm._callbacks:
+            if target.invoke.key in registry:
                 self._invoke_manager.mark_for_invoke(target, trigger_data.kwargs)
 
             if target.final:

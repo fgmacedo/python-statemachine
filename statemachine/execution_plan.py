@@ -1,0 +1,265 @@
+from dataclasses import dataclass
+from dataclasses import field
+from typing import Any
+
+from .orderedset import OrderedSet
+from .state import State
+from .transition import Transition
+
+
+@dataclass(frozen=True, unsafe_hash=True, eq=True)
+class StateTransition:
+    transition: Transition = field(compare=False)
+    state: State
+
+
+@dataclass(frozen=True, slots=True)
+class StaticTransitionPlan:
+    domain: "State | None"
+    ordered_entry: tuple[StateTransition, ...]
+    entry_states: tuple[State, ...]
+    initial_transitions: dict[State, Transition]
+    ordered_exit: "tuple[StateTransition, ...] | None"
+    exit_states_ordered: OrderedSet[State]
+    exit_values: frozenset[Any]
+    exited_with_history: tuple[State, ...]
+    records_root_history: bool
+    is_root_domain: bool
+    unchanged_config: bool
+
+
+def find_lcca(states: list[State]) -> "State | None":
+    head, *tail = states
+    for ancestor in head.ancestors():
+        if ancestor.is_compound and all(state.is_descendant(ancestor) for state in tail):
+            return ancestor
+    return None
+
+
+def enclosing_target_domain(transition: Transition) -> "State | None":
+    if len(transition.targets) != 1:
+        return None
+    target = transition.targets[0]
+    prev: State = transition.source
+    curr = prev._parent
+    while curr is not None:
+        if curr == target:
+            if target.is_compound:
+                return target
+            return prev if prev.is_compound else None
+        prev = curr
+        curr = curr._parent
+    return None
+
+
+def chain_named_transitions(state: State) -> tuple[Transition, ...]:
+    result: list[Transition] = []
+    cur: "State | None" = state
+    while cur is not None and not cur._is_root:
+        for t in cur.transitions:
+            if not t.initial and not t.is_eventless:
+                result.append(t)
+        cur = cur._parent
+    return tuple(result)
+
+
+def chain_eventless_transitions(state: State) -> tuple[Transition, ...]:
+    result: list[Transition] = []
+    cur: "State | None" = state
+    while cur is not None and not cur._is_root:
+        for t in cur.transitions:
+            if not t.initial and t.is_eventless:
+                result.append(t)
+        cur = cur._parent
+    return tuple(result)
+
+
+def _static_transition_domain(
+    root: State,
+    transition: Transition,
+    complete_on_enclosing_target: bool,
+) -> "State | None":
+    targets = transition.targets
+    if not targets:
+        return None
+    if complete_on_enclosing_target:
+        enclosing = enclosing_target_domain(transition)
+        if enclosing is not None:
+            return enclosing
+    source = transition.source
+    if (
+        transition.internal
+        and source.is_compound
+        and all(target.is_descendant(source) for target in targets)
+    ):
+        return source
+    if transition.is_atomic_internal_self:
+        return source
+    return find_lcca([source, *targets]) or root
+
+
+def _add_static_parallel_regions(
+    state: State,
+    transition: Transition,
+    states_to_enter: OrderedSet[StateTransition],
+    states_for_default_entry: OrderedSet[StateTransition],
+) -> bool:
+    for child in state.states:
+        if not any(s.state.is_descendant(child) for s in states_to_enter):
+            child_info = StateTransition(transition=transition, state=child)
+            if not _add_static_descendants(child_info, states_to_enter, states_for_default_entry):
+                return False
+    return True
+
+
+def _add_static_compound_initial(
+    state: State,
+    states_to_enter: OrderedSet[StateTransition],
+    states_for_default_entry: OrderedSet[StateTransition],
+) -> bool:
+    init_t = next((t for t in state.transitions if t.initial), None)
+    if init_t is None:
+        return True
+    states_for_default_entry.add(StateTransition(transition=init_t, state=state))
+    for initial_target in init_t.targets:
+        info_init = StateTransition(transition=init_t, state=initial_target)
+        if not _add_static_descendants(info_init, states_to_enter, states_for_default_entry):
+            return False
+    for initial_target in init_t.targets:
+        info_init = StateTransition(transition=init_t, state=initial_target)
+        if not _add_static_ancestors(info_init, state, states_to_enter, states_for_default_entry):
+            return False
+    return True
+
+
+def _add_static_descendants(
+    info: StateTransition,
+    states_to_enter: OrderedSet[StateTransition],
+    states_for_default_entry: OrderedSet[StateTransition],
+) -> bool:
+    state = info.state
+    if state.is_history:
+        return False
+    states_to_enter.add(info)
+    if state.parallel:
+        return _add_static_parallel_regions(
+            state, info.transition, states_to_enter, states_for_default_entry
+        )
+    if state.is_compound:
+        return _add_static_compound_initial(state, states_to_enter, states_for_default_entry)
+    return True
+
+
+def _add_static_ancestors(
+    info: StateTransition,
+    ancestor: "State | None",
+    states_to_enter: OrderedSet[StateTransition],
+    states_for_default_entry: OrderedSet[StateTransition],
+) -> bool:
+    for anc in info.state.ancestors(parent=ancestor):
+        states_to_enter.add(StateTransition(transition=info.transition, state=anc))
+        if anc.parallel and not _add_static_parallel_regions(
+            anc, info.transition, states_to_enter, states_for_default_entry
+        ):
+            return False
+    return True
+
+
+def _compute_static_entry_set(
+    transition: Transition,
+    domain: "State | None",
+    complete_on_enclosing_target: bool,
+    states_to_enter: OrderedSet[StateTransition],
+    states_for_default_entry: OrderedSet[StateTransition],
+) -> bool:
+    if (
+        domain is not None
+        and not domain._is_root
+        and (
+            domain in transition.targets
+            or (
+                complete_on_enclosing_target
+                and len(transition.targets) == 1
+                and domain._parent == transition.targets[0]
+            )
+        )
+    ):
+        return True
+
+    for target_state in transition.targets:
+        info = StateTransition(transition=transition, state=target_state)
+        if not _add_static_descendants(info, states_to_enter, states_for_default_entry):
+            return False
+
+    for target_state in transition.targets:
+        info = StateTransition(transition=transition, state=target_state)
+        if not _add_static_ancestors(info, domain, states_to_enter, states_for_default_entry):
+            return False
+    return True
+
+
+def build_static_transition_plan(
+    root: State,
+    transition: Transition,
+    *,
+    allow_empty_regions: bool = False,
+    complete_on_enclosing_target: bool = False,
+) -> "StaticTransitionPlan | None":
+    if any(t.is_history for t in transition.targets):
+        return None
+
+    domain = _static_transition_domain(root, transition, complete_on_enclosing_target)
+    states_to_enter: OrderedSet[StateTransition] = OrderedSet()
+    states_for_default_entry: OrderedSet[StateTransition] = OrderedSet()
+    if not _compute_static_entry_set(
+        transition,
+        domain,
+        complete_on_enclosing_target,
+        states_to_enter,
+        states_for_default_entry,
+    ):
+        return None
+
+    ordered_entry = tuple(sorted(states_to_enter, key=lambda x: x.state.document_order))
+    entry_states = tuple(OrderedSet(info.state for info in ordered_entry))
+    initial_transitions = {i.state: i.transition for i in states_for_default_entry}
+
+    ordered_exit: "tuple[StateTransition, ...] | None" = None
+    exit_states_ordered: OrderedSet[State] = OrderedSet()
+    exit_values: frozenset[Any] = frozenset()
+    exited_with_history: tuple[State, ...] = ()
+    records_root_history = False
+    is_root_domain = domain is root
+    unchanged_config = False
+    may_have_empty_regions = allow_empty_regions or complete_on_enclosing_target
+
+    if domain is None or transition.is_atomic_internal_self:
+        ordered_exit = ()
+        unchanged_config = not ordered_entry
+    elif not may_have_empty_regions and transition.source.is_atomic and not domain.parallel:
+        chain: list[State] = []
+        cur: "State | None" = transition.source
+        while cur is not None and cur is not domain and not cur.parallel:
+            chain.append(cur)
+            cur = cur._parent
+        if cur is domain:
+            chain.sort(key=lambda s: s.document_order, reverse=True)
+            ordered_exit = tuple(StateTransition(transition=transition, state=s) for s in chain)
+            exit_states_ordered = OrderedSet(chain)
+            exit_values = frozenset(s.value for s in chain)
+            exited_with_history = tuple(s for s in chain if s.history)
+            records_root_history = bool(root.history) and any(s._parent is root for s in chain)
+
+    return StaticTransitionPlan(
+        domain=domain,
+        ordered_entry=ordered_entry,
+        entry_states=entry_states,
+        initial_transitions=initial_transitions,
+        ordered_exit=ordered_exit,
+        exit_states_ordered=exit_states_ordered,
+        exit_values=exit_values,
+        exited_with_history=exited_with_history,
+        records_root_history=records_root_history,
+        is_root_domain=is_root_domain,
+        unchanged_config=unchanged_config,
+    )

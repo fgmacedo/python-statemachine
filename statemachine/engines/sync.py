@@ -1,5 +1,3 @@
-from collections.abc import Callable
-from itertools import chain
 from time import monotonic
 from time import sleep
 
@@ -9,10 +7,13 @@ from statemachine.orderedset import OrderedSet
 from ..event_data import TriggerData
 from ..exceptions import InvalidDefinition
 from ..exceptions import TransitionNotAllowed
+from ..state import InstanceState
 from ..state import State
 from ..transition import Transition
 from .base import BaseEngine
 from .base import _processing_step
+
+_EMPTY_TRANSITIONS: OrderedSet[Transition] = OrderedSet()
 
 
 class SyncEngine(BaseEngine):
@@ -98,6 +99,10 @@ class SyncEngine(BaseEngine):
 
         Returns whether any transition was taken. The internal queue is empty on return.
         """
+        has_eventless = self._compiled.has_eventless
+        if not has_eventless and self.internal_queue.is_empty():
+            return False
+
         took_events = False
         while True:
             self._microstep_count = 0
@@ -108,8 +113,11 @@ class SyncEngine(BaseEngine):
             )
 
             self.clear_cache()
-            internal_event = TriggerData(self.sm, event=None)  # this one is a "null object"
-            enabled_transitions = self.select_eventless_transitions(internal_event)
+            if has_eventless:
+                internal_event = TriggerData(self.sm, event=None)
+                enabled_transitions = self.select_eventless_transitions(internal_event)
+            else:
+                enabled_transitions = _EMPTY_TRANSITIONS
             if not enabled_transitions:
                 if self.internal_queue.is_empty():
                     return took_events
@@ -176,51 +184,48 @@ class SyncEngine(BaseEngine):
             self.clear()
             raise
 
-    def select_eventless_transitions(self, trigger_data: TriggerData):
-        """
-        Select the eventless transitions that match the trigger data.
-        """
-        return self._select_transitions(trigger_data, lambda t, _e: t.is_eventless)
-
-    def select_transitions(self, trigger_data: TriggerData) -> OrderedSet[Transition]:
-        """
-        Select the transitions that match the trigger data.
-        """
-        return self._select_transitions(trigger_data, lambda t, e: t.match(e))
-
-    def _first_transition_that_matches(
-        self,
-        state: State,
-        trigger_data: TriggerData,
-        predicate: Callable,
-    ) -> "Transition | None":
-        for s in chain([state], state.ancestors()):
-            transition: Transition
-            for transition in s.transitions:
-                if (
-                    not transition.initial
-                    and predicate(transition, trigger_data.event)
-                    and self._conditions_match(transition, trigger_data)
-                ):
-                    return transition
-        return None
-
-    def _select_transitions(
-        self, trigger_data: TriggerData, predicate: Callable
-    ) -> OrderedSet[Transition]:
-        """Select the transitions that match the trigger data."""
+    def select_eventless_transitions(self, trigger_data: TriggerData) -> OrderedSet[Transition]:
+        """Select the eventless transitions that match the trigger data."""
         enabled_transitions = OrderedSet[Transition]()
-
+        compiled = self._compiled
         states = (
             self._active_leaf_states()
             if self._may_have_empty_regions
             else (state for state in self.sm.configuration if state.is_atomic)
         )
         for state in states:
-            transition = self._first_transition_that_matches(state, trigger_data, predicate)
-            if transition is not None:
-                enabled_transitions.add(transition)
+            raw_state = state._state if type(state) is InstanceState else state
+            for transition in compiled.eventless_transitions(raw_state):
+                if self._conditions_match(transition, trigger_data):
+                    enabled_transitions.add(transition)
+                    break
+        if len(enabled_transitions) <= 1:
+            return enabled_transitions
+        return self._filter_conflicting_transitions(enabled_transitions)
 
+    def select_transitions(self, trigger_data: TriggerData) -> OrderedSet[Transition]:
+        """Select the transitions that match the trigger data."""
+        enabled_transitions = OrderedSet[Transition]()
+        event = trigger_data.event
+        event_str = str(event) if event is not None else ""
+        compiled = self._compiled
+        event_cache = compiled._event_match_cache
+        states = (
+            self._active_leaf_states()
+            if self._may_have_empty_regions
+            else (state for state in self.sm.configuration if state.is_atomic)
+        )
+        for state in states:
+            raw_state = state._state if type(state) is InstanceState else state
+            candidates = event_cache.get((id(raw_state), event_str))
+            if candidates is None:
+                candidates = compiled.match_event(raw_state, event_str)
+            for transition in candidates:
+                if self._conditions_match(transition, trigger_data):
+                    enabled_transitions.add(transition)
+                    break
+        if len(enabled_transitions) <= 1:
+            return enabled_transitions
         return self._filter_conflicting_transitions(enabled_transitions)
 
     def microstep(self, transitions: list[Transition], trigger_data: TriggerData):
@@ -277,18 +282,23 @@ class SyncEngine(BaseEngine):
     ) -> OrderedSet[State]:
         """Compute and process the states to exit for the given transitions."""
         ordered_states, result = self._prepare_exit_states(enabled_transitions)
+        if not ordered_states:
+            return result
         on_error = self._on_error_handler()
+        ev = trigger_data.event
+        ev_str = str(ev) if ev is not None else None
 
         for info in ordered_states:
-            # Cancel invocations for this state before executing exit handlers.
             self._invoke_manager.cancel_for_state(info.state)
-
-            args, kwargs = self._get_args_kwargs(info.transition, trigger_data, source=info.state)
-
-            # Execute `onexit` handlers — same per-block error isolation as onentry.
             self._debug("%s Exiting state: %s", self._log_id, info.state)
-            self.sm._callbacks.call(info.state.exit.key, *args, on_error=on_error, **kwargs)
-
+            self._call_state_callbacks(
+                info.state.exit.key,
+                info.transition,
+                trigger_data,
+                ev_str,
+                on_error,
+                source=info.state,
+            )
             self._remove_state_from_configuration(info.state)
 
         return result
