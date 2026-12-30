@@ -57,7 +57,7 @@ def scoped_ambiguous_callback_names(
     event_funcs: set[tuple[str, int]] = set()
     state_funcs: set[tuple[str, int]] = set()
     for visited in iterate_root_states_and_transitions(root):
-        entry = scoped_specs.get(id(visited._specs))
+        entry = scoped_specs.get(visited._specs._uid)
         if entry is None:
             continue
         methods = entry[1]

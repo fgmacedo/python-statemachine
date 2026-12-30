@@ -189,6 +189,7 @@ class Transition:
         internal: bool = False,
         initial: bool = False,
         events: "list[Event] | None" = None,
+        order: int = 0,
     ) -> "Transition":
         self = object.__new__(cls)
         self.source = source
@@ -217,7 +218,7 @@ class Transition:
         ev._items = events if events is not None else []
         self._events = ev
         self._specs = CallbackSpecList._empty()
-        self._order = 0
+        self._order = order or _next_transition_order()
         return self
 
     def _add_inline_callbacks(self, validators, before, on, after, cond, unless) -> None:

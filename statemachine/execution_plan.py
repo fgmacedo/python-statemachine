@@ -44,6 +44,7 @@ class StaticTransitionPlan:
     ordered_exit: "tuple[StateTransition, ...] | None"
     exit_states_ordered: OrderedSet[State]
     exit_values: frozenset[Any]
+    other_domain_values: frozenset[Any]
     exited_with_history: tuple[State, ...]
     records_root_history: bool
     is_root_domain: bool
@@ -278,6 +279,71 @@ def compute_default_initial_entry_states(
     return entry_states
 
 
+def _descendant_values_excluding(domain: State, excluded: frozenset[Any]) -> frozenset[Any]:
+    values: set[Any] = set()
+    todo = list(domain.states)
+    while todo:
+        child = todo.pop()
+        if child.value not in excluded:
+            values.add(child.value)
+        if child.states:
+            todo.extend(child.states)
+    return frozenset(values)
+
+
+def _build_static_exit_plan(
+    root: State,
+    domain: "State | None",
+    transition: Transition,
+    may_have_empty_regions: bool,
+    ordered_entry: tuple[StateTransition, ...],
+) -> tuple[
+    "tuple[StateTransition, ...] | None",
+    OrderedSet[State],
+    frozenset[Any],
+    frozenset[Any],
+    tuple[State, ...],
+    bool,
+    bool,
+]:
+    ordered_exit: "tuple[StateTransition, ...] | None" = None
+    exit_states_ordered: OrderedSet[State] = OrderedSet()
+    exit_values: frozenset[Any] = frozenset()
+    other_domain_values: frozenset[Any] = frozenset()
+    exited_with_history: tuple[State, ...] = ()
+    records_root_history = False
+    unchanged_config = False
+
+    if domain is None or transition.is_atomic_internal_self:
+        ordered_exit = ()
+        unchanged_config = not ordered_entry
+    elif not may_have_empty_regions and transition.source.is_atomic and not domain.parallel:
+        chain: list[State] = []
+        cur: "State | None" = transition.source
+        while cur is not None and cur is not domain and not cur.parallel:
+            chain.append(cur)
+            cur = cur._parent
+        if cur is domain:
+            chain.sort(key=lambda s: s.document_order, reverse=True)
+            ordered_exit = tuple(StateTransition(transition=transition, state=s) for s in chain)
+            exit_states_ordered = OrderedSet(chain)
+            exit_values = frozenset(s.value for s in chain)
+            if domain is not root:
+                other_domain_values = _descendant_values_excluding(domain, exit_values)
+            exited_with_history = tuple(s for s in chain if s.history)
+            records_root_history = bool(root.history) and any(s._parent is root for s in chain)
+
+    return (
+        ordered_exit,
+        exit_states_ordered,
+        exit_values,
+        other_domain_values,
+        exited_with_history,
+        records_root_history,
+        unchanged_config,
+    )
+
+
 def build_static_transition_plan(
     root: State,
     transition: Transition,
@@ -305,32 +371,16 @@ def build_static_transition_plan(
     ordered_entry = tuple(sorted(states_to_enter, key=lambda x: x.state.document_order))
     entry_states = tuple(OrderedSet(info.state for info in ordered_entry))
     initial_transitions = {i.state: i.transition for i in states_for_default_entry}
-
-    ordered_exit: "tuple[StateTransition, ...] | None" = None
-    exit_states_ordered: OrderedSet[State] = OrderedSet()
-    exit_values: frozenset[Any] = frozenset()
-    exited_with_history: tuple[State, ...] = ()
-    records_root_history = False
-    is_root_domain = domain is root
-    unchanged_config = False
     may_have_empty_regions = allow_empty_regions or complete_on_enclosing_target
-
-    if domain is None or transition.is_atomic_internal_self:
-        ordered_exit = ()
-        unchanged_config = not ordered_entry
-    elif not may_have_empty_regions and transition.source.is_atomic and not domain.parallel:
-        chain: list[State] = []
-        cur: "State | None" = transition.source
-        while cur is not None and cur is not domain and not cur.parallel:
-            chain.append(cur)
-            cur = cur._parent
-        if cur is domain:
-            chain.sort(key=lambda s: s.document_order, reverse=True)
-            ordered_exit = tuple(StateTransition(transition=transition, state=s) for s in chain)
-            exit_states_ordered = OrderedSet(chain)
-            exit_values = frozenset(s.value for s in chain)
-            exited_with_history = tuple(s for s in chain if s.history)
-            records_root_history = bool(root.history) and any(s._parent is root for s in chain)
+    (
+        ordered_exit,
+        exit_states_ordered,
+        exit_values,
+        other_domain_values,
+        exited_with_history,
+        records_root_history,
+        unchanged_config,
+    ) = _build_static_exit_plan(root, domain, transition, may_have_empty_regions, ordered_entry)
 
     return StaticTransitionPlan(
         domain=domain,
@@ -340,9 +390,10 @@ def build_static_transition_plan(
         ordered_exit=ordered_exit,
         exit_states_ordered=exit_states_ordered,
         exit_values=exit_values,
+        other_domain_values=other_domain_values,
         exited_with_history=exited_with_history,
         records_root_history=records_root_history,
-        is_root_domain=is_root_domain,
+        is_root_domain=domain is root,
         unchanged_config=unchanged_config,
         has_final=any(s.final for s in entry_states),
     )

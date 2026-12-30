@@ -43,6 +43,7 @@ from .transition import Transition
 
 _MISSING: Any = object()
 _MAX_EVENT_MATCH_CACHE = 4096
+_EVENT_MATCH_LOCK = threading.Lock()
 
 
 @dataclass
@@ -83,15 +84,43 @@ class CompiledStateChart:
     _event_match_cache: dict[tuple[int, str], tuple[Transition, ...]] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
-    _event_match_lock: threading.Lock = field(
-        default_factory=threading.Lock, init=False, repr=False, compare=False
-    )
     _default_plan_cache: dict[int, "StaticTransitionPlan | None"] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
     _custom_plan_cache: dict[tuple[int, bool, bool], "StaticTransitionPlan | None"] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {
+            "root": self.root,
+            "states": self.states,
+            "states_map": self.states_map,
+            "events": self.events,
+            "event_aliases": self.event_aliases,
+            "state_aliases": self.state_aliases,
+            "nested_event_aliases": self.nested_event_aliases,
+            "initial_state": self.initial_state,
+            "final_states": self.final_states,
+            "nested_methods": self.nested_methods,
+            "transition_owners": self.transition_owners,
+            "abstract": self.abstract,
+            "ambiguous_callback_names": self.ambiguous_callback_names,
+            "has_eventless": self.has_eventless,
+            "has_history": self.has_history,
+            "has_inline_callbacks": self.has_inline_callbacks,
+        }
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._default_initial_transitions = None
+        self._initial_transitions_by_state = {}
+        self._default_initial_entry_states = _MISSING
+        self._named_chain_cache = {}
+        self._eventless_chain_cache = {}
+        self._event_match_cache = {}
+        self._default_plan_cache = {}
+        self._custom_plan_cache = {}
 
     def initial_transition_for(self, state: State) -> Transition:
         """Return a cached synthetic ``__initial__`` transition targeting ``state``."""
@@ -103,6 +132,7 @@ class CompiledStateChart:
         empty_state._parent = self.root
         init_t = Transition(empty_state, state, event="__initial__")
         init_t._specs.clear()
+        init_t._specs._uid = 0
         init_t._specs._sealed = True
         self._initial_transitions_by_state[sid] = init_t
         return init_t
@@ -139,7 +169,7 @@ class CompiledStateChart:
             self._named_chain_cache[sid] = named
         matched = tuple(t for t in named if t.match(event_str))
         if matched or event_str in self.events:
-            with self._event_match_lock:
+            with _EVENT_MATCH_LOCK:
                 if len(self._event_match_cache) >= _MAX_EVENT_MATCH_CACHE:
                     self._event_match_cache.pop(next(iter(self._event_match_cache)), None)
                 self._event_match_cache[key] = matched
@@ -549,10 +579,11 @@ class _BlueprintCompiler:
             internal=t_bp.internal,
             initial=t_bp.initial,
             events=event_objs,
+            order=t_bp.order,
         )
         transition_owner = source if t_bp.initial else owner
         if not transition_owner._is_root:
-            self.transition_owners[id(transition._specs)] = transition_owner
+            self.transition_owners[transition._specs._uid] = transition_owner
         if not source.is_history and not t_bp.initial and event_objs is None:
             self.has_eventless = True
         if t_bp.callbacks:
@@ -711,7 +742,7 @@ class _BlueprintCompiler:
         initial._initial = True
         transition = Transition._compiled(parent, initial, initial=True)
         if not parent._is_root:
-            self.transition_owners[id(transition._specs)] = parent
+            self.transition_owners[transition._specs._uid] = parent
         parent.transitions.transitions.append(transition)
 
     def _resolve_explicit_or_empty_initial(

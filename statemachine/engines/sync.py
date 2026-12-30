@@ -18,7 +18,6 @@ from ..event_data import TriggerData
 from ..exceptions import InvalidDefinition
 from ..exceptions import TransitionNotAllowed
 from ..execution_plan import StaticTransitionPlan
-from ..state import InstanceState
 from ..state import State
 from ..transition import Transition
 from .base import _ERROR_EXECUTION
@@ -26,6 +25,7 @@ from .base import _PLAN_MISSING
 from .base import BaseEngine
 from .base import _processing_step
 from .base import _running_engine
+from .base import _static_exit_matches_raw
 
 if TYPE_CHECKING:
     from ..statemachine import StateChart
@@ -156,10 +156,7 @@ class SyncEngine(BaseEngine):
 
     def _record_static_history(self, t_plan: StaticTransitionPlan, raw_val: Any) -> None:
         if t_plan.ordered_exit is not None:
-            for state in t_plan.exited_with_history:
-                self._record_history(state)
-            if t_plan.records_root_history:
-                self._record_history(self._root)
+            self._record_static_plan_history(t_plan)
         else:
             states_map = self.sm.states_map
             exited = sorted(
@@ -387,7 +384,7 @@ class SyncEngine(BaseEngine):
         if selected is None:
             return self._no_transition_result(bound_event)
         return self._direct_single_transition(
-            selected, bound_event, raw_val, 1, registry, args, kwargs
+            selected, bound_event, raw_val, registry, args, kwargs
         )
 
     def _no_transition_result(self, bound_event: Event) -> Any:
@@ -492,7 +489,7 @@ class SyncEngine(BaseEngine):
             enabled = list(self._filter_conflicting_transitions(OrderedSet(enabled)))
         if len(enabled) == 1:
             return self._direct_single_transition(
-                enabled[0], bound_event, raw_val, len(raw_val), registry, args, kwargs
+                enabled[0], bound_event, raw_val, registry, args, kwargs
             )
         return self._fallback_microstep(enabled, bound_event, args, kwargs)
 
@@ -538,7 +535,6 @@ class SyncEngine(BaseEngine):
         transition: Transition,
         bound_event: Event,
         raw_val: Any,
-        prev_len: int,
         registry: "dict[str, CallbacksExecutor]",
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
@@ -557,13 +553,9 @@ class SyncEngine(BaseEngine):
                 and type(raw_val) is not OrderedSet
             )
             or (
-                t_plan.ordered_exit is None
-                and not (t_plan.is_root_domain and type(raw_val) is OrderedSet)
-            )
-            or (
-                t_plan.ordered_exit is not None
-                and t_plan.is_root_domain
-                and prev_len != len(t_plan.ordered_exit)
+                not _static_exit_matches_raw(t_plan, raw_val)
+                if t_plan.ordered_exit is not None
+                else not (t_plan.is_root_domain and type(raw_val) is OrderedSet)
             )
         ):
             return self._fallback_microstep([transition], bound_event, args, kwargs)
@@ -931,13 +923,7 @@ class SyncEngine(BaseEngine):
         """Select the eventless transitions that match the trigger data."""
         enabled_transitions = OrderedSet[Transition]()
         compiled = self._compiled
-        states = (
-            self._active_leaf_states()
-            if self._may_have_empty_regions
-            else (state for state in self.sm.configuration if state.is_atomic)
-        )
-        for state in states:
-            raw_state = state._state if type(state) is InstanceState else state
+        for raw_state in self._iter_active_atomic_states():
             for transition in compiled.eventless_transitions(raw_state):
                 if self._conditions_match(transition, trigger_data):
                     enabled_transitions.add(transition)
@@ -953,13 +939,7 @@ class SyncEngine(BaseEngine):
         event_str = str(event) if event is not None else ""
         compiled = self._compiled
         event_cache = compiled._event_match_cache
-        states = (
-            self._active_leaf_states()
-            if self._may_have_empty_regions
-            else (state for state in self.sm.configuration if state.is_atomic)
-        )
-        for state in states:
-            raw_state = state._state if type(state) is InstanceState else state
+        for raw_state in self._iter_active_atomic_states():
             candidates = event_cache.get((id(raw_state), event_str))
             if candidates is None:
                 candidates = compiled.match_event(raw_state, event_str)

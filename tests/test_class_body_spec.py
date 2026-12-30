@@ -1031,6 +1031,32 @@ class TestNamespaceAndCallbacks:
         sm = ExplicitParallelChart()
         assert {"par", "r1", "a", "r2", "b"} == set(sm.configuration_values)
 
+    def test_to_single_list_target_and_reused_compiled_transition_order(self):
+        class SingleListTargetChart(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to([b])
+
+        sm_list = SingleListTargetChart()
+        sm_list.go()
+        assert list(sm_list.configuration_values) == ["b"]
+
+        from statemachine.transition_list import TransitionList
+
+        class ParentOrderChart(StateChart):
+            validate_trap_states = False
+            a = State(initial=True)
+            b = State()
+            c = State()
+            go = a.to(b) | a.to(c)
+
+        class ChildOrderChart(ParentOrderChart):
+            jump = TransitionList([ParentOrderChart.a.transitions[1]])
+
+        sm_order = ChildOrderChart()
+        sm_order.go()
+        assert list(sm_order.configuration_values) == ["b"]
+
     async def test_states_collection_named_like_protected_api_does_not_overwrite_method(
         self, sm_runner
     ):

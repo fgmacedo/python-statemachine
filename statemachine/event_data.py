@@ -187,6 +187,7 @@ class DispatchContext:
         kwargs: dict[str, Any],
     ) -> None:
         """Bind a direct unqueued event call without allocating ``TriggerData`` upfront."""
+        self.model = self.machine.model
         self.event = event
         self.event_str = event.id
         self.args = args
@@ -198,6 +199,7 @@ class DispatchContext:
 
     def reset_payload(self) -> None:
         """Clear transient event and payload references at the end of an engine step."""
+        self.model = None
         self.event = None
         self.event_str = None
         self.transition = None
@@ -224,6 +226,7 @@ class DispatchContext:
             self.trigger_data = td
             self._event_data = None
             self._event_data_cache = None
+        self.model = td.model
         self.args = td.args
         self.kwargs = td.kwargs
         self.has_configs = False

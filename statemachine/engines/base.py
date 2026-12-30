@@ -1,6 +1,7 @@
 import logging
 from collections.abc import Callable
 from collections.abc import Iterator
+from collections.abc import MutableSet
 from collections.abc import Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -31,6 +32,7 @@ from ..execution_plan import resolve_transition_domain
 from ..invoke import InvokeManager
 from ..orderedset import OrderedSet
 from ..state import HistoryState
+from ..state import InstanceState
 from ..state import State
 from ..transition import Transition
 from ..utils import reject_future
@@ -42,6 +44,33 @@ if TYPE_CHECKING:
 _PLAN_MISSING: Any = object()
 _SENTINEL: Any = object()
 _QUEUE_INIT_LOCK = Lock()
+
+
+def _set_matches_static_exit(t_plan: StaticTransitionPlan, active: Any) -> bool:
+    exit_values = t_plan.exit_values
+    if t_plan.is_root_domain and len(active) != len(exit_values):
+        return False
+    if not (exit_values <= active):
+        return False
+    other = t_plan.other_domain_values
+    return not other or other.isdisjoint(active)
+
+
+def _static_exit_matches_raw(t_plan: StaticTransitionPlan, raw_val: Any) -> bool:
+    """Whether ``raw_val`` contains the exact active states assumed by ``t_plan.ordered_exit``."""
+    if t_plan.ordered_exit is None or raw_val is None:
+        return False
+    exit_values = t_plan.exit_values
+    if not exit_values:
+        return True
+    raw_type = type(raw_val)
+    if raw_type is str:
+        return len(exit_values) == 1 and raw_val in exit_values
+    if raw_type is OrderedSet:
+        return _set_matches_static_exit(t_plan, raw_val._d.keys())
+    if isinstance(raw_val, MutableSet):
+        return _set_matches_static_exit(t_plan, raw_val)
+    return len(exit_values) == 1 and raw_val in exit_values
 
 
 def _noop_debug(*_args: Any, **_kwargs: Any) -> None:
@@ -543,6 +572,12 @@ class BaseEngine:
             return cond_exec.all(*args, on_error=on_error, **kwargs)
         return True
 
+    def _record_static_plan_history(self, t_plan: StaticTransitionPlan) -> None:
+        for state in t_plan.exited_with_history:
+            self._record_history(state)
+        if t_plan.records_root_history:
+            self._record_history(self._root)
+
     def _prepare_exit_states(
         self,
         enabled_transitions: list[Transition],
@@ -550,19 +585,10 @@ class BaseEngine:
         """Compute exit set, sort, and update history. Pure computation, no callbacks."""
         if len(enabled_transitions) == 1:
             t_plan = self._transition_plan(enabled_transitions[0])
-            if (
-                t_plan is not None
-                and t_plan.ordered_exit is not None
-                and (
-                    not t_plan.is_root_domain
-                    or len(self.sm.configuration) == len(t_plan.ordered_exit)
-                )
-            ):
+            if t_plan is not None and _static_exit_matches_raw(t_plan, self.sm._config.value):
+                assert t_plan.ordered_exit is not None
                 self._debug("%s States to exit: %s", self._log_id, t_plan.exit_states_ordered)
-                for state in t_plan.exited_with_history:
-                    self._record_history(state)
-                if t_plan.records_root_history:
-                    self._record_history(self._root)
+                self._record_static_plan_history(t_plan)
                 return t_plan.ordered_exit, t_plan.exit_states_ordered
 
         states_to_exit = self._compute_exit_set(enabled_transitions)
@@ -686,17 +712,13 @@ class BaseEngine:
                 elif (
                     t_plan.is_root_domain
                     and t_plan.ordered_exit is not None
-                    and len(previous_configuration) == len(t_plan.ordered_exit)
+                    and len(previous_configuration) == len(states_to_exit)
+                    and len(states_to_exit) == len(t_plan.ordered_exit)
                 ):
                     new_configuration = OrderedSet(t_plan.entry_states)
                 else:
-                    exit_vals = (
-                        t_plan.exit_values
-                        if t_plan.ordered_exit is not None
-                        else {s.value for s in states_to_exit}
-                    )
                     new_configuration = OrderedSet(
-                        s for s in previous_configuration if s.value not in exit_vals
+                        s for s in previous_configuration if s not in states_to_exit
                     )
                     new_configuration.update(t_plan.entry_states)
                 self._debug("%s States to enter: %s", self._log_id, t_plan.entry_states)
@@ -752,6 +774,16 @@ class BaseEngine:
         config = self.sm.configuration
         parents = {state._parent for state in config}
         return (state for state in config if state.is_atomic or state not in parents)
+
+    def _iter_active_atomic_states(self) -> Iterator[State]:
+        """Yield compiled atomic states active as leaves in the current configuration."""
+        if self._may_have_empty_regions:
+            for state in self._active_leaf_states():
+                yield state._state if type(state) is InstanceState else state
+            return
+        for state in self.sm.configuration:
+            if state.is_atomic:
+                yield state._state if type(state) is InstanceState else state
 
     def _emit_done_state(
         self,

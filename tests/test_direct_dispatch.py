@@ -7,12 +7,15 @@ import pickle
 import sys
 import threading
 import weakref
+from enum import Enum
 from queue import Empty
 from time import monotonic
 from unittest import mock
 
 import pytest
 from statemachine.engines.base import EventQueue
+from statemachine.engines.base import _static_exit_matches_raw
+from statemachine.engines.sync import SyncEngine
 from statemachine.event import BoundEvent
 from statemachine.event_data import EMPTY_KWARGS
 from statemachine.event_data import TriggerData
@@ -1513,3 +1516,411 @@ class TestPublicContractRegressions:
         assert calls == ["on_go"]
         sm.go()
         assert calls == ["on_go", "listener_generic", "on_go"]
+
+    async def test_async_macrostep_yields_before_guard_evaluation_without_stale_guard_race(self):
+        shared = {"tokens": 4}
+        trace: list[int] = []
+
+        class TokenConsumerSC(StateChart):
+            a = State(initial=True)
+            b = State()
+            run = a.to(b)
+            use = b.to(b, cond="has_tokens", on="consume")
+
+            async def has_tokens(self):
+                return shared["tokens"] > 0
+
+            async def consume(self):
+                shared["tokens"] -= 1
+                trace.append(shared["tokens"])
+
+            async def on_enter_b(self):
+                if shared["tokens"] > 0:
+                    await self.raise_("use")
+
+        async def competitor():
+            while shared["tokens"] > 0:
+                shared["tokens"] -= 1
+                await asyncio.sleep(0)
+
+        sm = TokenConsumerSC()
+        await sm.activate_initial_state()
+        comp_task = asyncio.create_task(competitor())
+        await sm.run()
+        await comp_task
+        assert all(val >= 0 for val in trace)
+
+    async def test_async_macrostep_stops_cleanly_on_running_false_during_yield(self):
+        stop_trace: list[str] = []
+        stop_tasks: list[asyncio.Task[None]] = []
+
+        class StopMidMacrostepSC(StateChart):
+            a = State(initial=True)
+            b = State()
+            c = State()
+            d = State(final=True)
+            start_chain = a.to(b)
+            step1 = b.to(c)
+            step2 = c.to(d, on="record_d")
+
+            async def record_d(self):
+                stop_trace.append("d")
+
+            async def on_enter_b(self):
+                stop_trace.append("b")
+                await self.raise_("step1")
+
+            async def on_enter_c(self):
+                stop_trace.append("c")
+
+                async def stopper():
+                    self._engine.running = False
+
+                stop_tasks.append(asyncio.create_task(stopper()))
+                await self.raise_("step2")
+
+        sm_stop = StopMidMacrostepSC()
+        await sm_stop.activate_initial_state()
+        await sm_stop.start_chain()
+        await asyncio.gather(*stop_tasks)
+        assert stop_trace == ["b", "c"]
+
+    def test_send_with_str_enum_does_not_corrupt_bound_event_cache(self):
+        class ActionEnum(str, Enum):
+            TOGGLE = "toggle"
+
+        sm = FlatStateChart()
+        sm.send(ActionEnum.TOGGLE)
+        sm.toggle()
+        assert sm.current_state_value == "on"
+
+    async def test_model_reassignment_updates_injected_model_in_sync_and_async(self, sm_runner):
+        class BoxModel:
+            state = None
+
+            def __init__(self, tag: int):
+                self.tag = tag
+
+        seen: list[tuple[int, int, int]] = []
+
+        class ModelSwapSC(StateChart):
+            a = State(initial=True)
+            b = State()
+            go = a.to(b, on="check_model") | b.to(a, on="check_model")
+
+            def check_model(self, model, event_data):
+                seen.append((model.tag, self.model.tag, event_data.trigger_data.model.tag))
+
+        sm = await sm_runner.start(ModelSwapSC, model=BoxModel(1))
+        await sm_runner.send(sm, "go")
+        next_model = BoxModel(2)
+        next_model.state = "b"
+        sm.model = next_model
+        sm._config._model = next_model
+        await sm_runner.send(sm, "go")
+        assert seen == [(1, 1, 1), (2, 2, 2)]
+
+    def test_reading_bound_event_and_events_before_super_init(self):
+        class EarlyAccessSC(FlatStateChart):
+            def __init__(self):
+                self.early_toggle = self.toggle
+                self.early_event_ids = [e.id for e in self.events]
+                super().__init__()
+
+        sm = EarlyAccessSC()
+        assert sm.early_event_ids == ["toggle"]
+        sm.early_toggle()
+        assert sm.current_state_value == "on"
+
+    def test_partial_external_model_state_exits_only_active_states(self):
+        def make_nested_chart():
+            exited: list[str] = []
+
+            class NestedSC(StateChart):
+                class A(State.Compound, initial=True):
+                    class B(State.Compound, initial=True):
+                        b1 = State(initial=True)
+                        b2 = State()
+                        step = b1.to(b2)
+
+                    C = State()
+                    go = B.b1.to(C)
+
+                D = State()
+                leave_root = A.B.b1.to(D)
+                back = A.to(D) | D.to(A)
+
+                def on_exit_state(self, state):
+                    exited.append(state.id)
+
+            return NestedSC, exited
+
+        for raw_init, ev, expected_exits, expected_cfg in [
+            ("b1", "go", ["b1"], ["C"]),
+            (OrderedSet(["A", "b1"]), "go", ["b1"], ["A", "C"]),
+            ({"A", "b1"}, "go", ["b1"], ["A", "C"]),
+            (OrderedSet(["A", "B", "b1", "b2"]), "go", ["b2", "b1", "B"], ["A", "C"]),
+            (OrderedSet(["A", "B", "b1", "D"]), "leave_root", ["b1", "B", "D", "A"], ["D"]),
+            (OrderedSet(["A", "B", "b1"]), "leave_root", ["b1", "B", "A"], ["D"]),
+            ({"A", "B", "b1"}, "leave_root", ["b1", "B", "A"], ["D"]),
+        ]:
+            NestedSC, exited = make_nested_chart()
+
+            class ExtModel:
+                state = copy.deepcopy(raw_init)
+
+            sm = NestedSC(ExtModel())
+            sm.send(ev)
+            assert exited == expected_exits
+            assert sorted(sm.configuration_values) == expected_cfg
+
+        NestedSC, exited_set = make_nested_chart()
+
+        class ExtraSetModel:
+            state = {"A", "B", "b1", "D"}
+
+        sm_extra = NestedSC(ExtraSetModel())
+        sm_extra.send("leave_root")
+        assert set(exited_set) == {"b1", "B", "D", "A"}
+        assert sorted(sm_extra.configuration_values) == ["D"]
+
+        NestedSC, exited_domain_set = make_nested_chart()
+
+        class ExtraDomainSetModel:
+            state = {"A", "B", "b1", "b2"}
+
+        sm_domain_extra = NestedSC(ExtraDomainSetModel())
+        sm_domain_extra.send("go")
+        assert set(exited_domain_set) == {"b1", "b2", "B"}
+        assert sorted(sm_domain_extra.configuration_values) == ["A", "C"]
+
+        NestedSC, _ = make_nested_chart()
+        plan = NestedSC._compiled.transition_plan(NestedSC.A.B.b1.transitions[0])
+        assert plan is not None
+        assert _static_exit_matches_raw(plan, None) is False
+
+    def test_nested_compound_dynamic_exit_invalid_def_rollback_and_loop_dekker_drain(self):
+        class SiblingCompoundNoCbSC(StateChart):
+            class outer(State.Compound, initial=True):
+                class p(State.Compound, initial=True):
+                    x = State(initial=True)
+
+                q = State()
+                leave = p.to(q)
+
+            done = State(final=True)
+            finish = outer.to(done)
+
+        sm_dyn = SiblingCompoundNoCbSC()
+        sm_dyn.leave()
+        assert set(sm_dyn.configuration_values) == {"outer", "q"}
+
+        class EnterInvalidDefSM(StateMachine):
+            a = State(initial=True)
+            b = State()
+            go = a.to(b) | b.to(a)
+
+            def on_enter_b(self):
+                raise InvalidDefinition("invalid in enter")
+
+        sm_inv = EnterInvalidDefSM()
+        with pytest.raises(InvalidDefinition, match="invalid in enter"):
+            sm_inv.go()
+        assert sm_inv.current_state_value == "a"
+
+        class QueuedStepSM(StateMachine):
+            s1 = State(initial=True)
+            s2 = State()
+            s3 = State(final=True)
+            step_a = s1.to(s2)
+            step_b = s2.to(s3)
+
+            def prepare_event(self):
+                return {}
+
+        sm_loop = QueuedStepSM()
+        window_open = threading.Event()
+        contender_done = threading.Event()
+        orig_reset = sm_loop._engine._reset_ctx
+        intercepted = False
+
+        def hooked_reset():
+            nonlocal intercepted
+            orig_reset()
+            if not intercepted:
+                intercepted = True
+                window_open.set()
+                contender_done.wait(timeout=2.0)
+
+        sm_loop._engine._reset_ctx = hooked_reset  # type: ignore[method-assign]
+
+        def contender():
+            assert window_open.wait(timeout=2.0)
+            sm_loop.step_b()
+            contender_done.set()
+
+        worker = threading.Thread(target=contender)
+        worker.start()
+        sm_loop.step_a()
+        worker.join(timeout=2.0)
+        sm_loop._engine._reset_ctx = orig_reset  # type: ignore[method-assign]
+
+        assert sm_loop.current_state_value == "s3"
+        assert sm_loop._engine.external_queue.is_empty()
+
+
+class TestFastPathVsReferenceEquivalence:
+    @staticmethod
+    def _make_callback_mixin(log: list[str]):
+        class CallbackMixin:
+            def allow(self, amount: int = 1):
+                log.append(f"cond:{amount}")
+                return amount > 0
+
+            def b_adv(self, amount: int = 1):
+                log.append(f"before:{amount}")
+
+            def o_adv(self, amount: int = 1, source=None, target=None):
+                log.append(f"on:{source.id}->{target.id}:{amount}")
+                return amount * 10
+
+            def a_adv(self, state=None):
+                log.append(f"after:{state.id}")
+
+            def o_ping(self):
+                log.append("ping")
+
+            def o_bounce(self):
+                log.append("bounce")
+
+            def o_park(self):
+                log.append("park")
+
+            def o_hop(self):
+                log.append("hop")
+
+        return CallbackMixin
+
+    @staticmethod
+    def _make_lifecycle_mixin(log: list[str], async_mode: bool) -> type:
+        if async_mode:
+
+            class AsyncHooks:
+                async def on_enter_state(self, state):
+                    log.append(f"+{state.id}")
+
+                async def on_exit_state(self, state):
+                    log.append(f"-{state.id}")
+
+            return AsyncHooks
+
+        class SyncHooks:
+            def on_enter_state(self, state):
+                log.append(f"+{state.id}")
+
+            def on_exit_state(self, state):
+                log.append(f"-{state.id}")
+
+        return SyncHooks
+
+    @classmethod
+    def _build_reference_chart(cls, base_cls: type[StateChart], async_mode: bool, log: list[str]):
+        mixin = cls._make_callback_mixin(log)
+        hooks = cls._make_lifecycle_mixin(log, async_mode)
+
+        class EquivalenceChart(hooks, mixin, base_cls):  # type: ignore[valid-type, misc]
+            class outer(State.Compound, initial=True):
+                class inner(State.Compound, initial=True):
+                    s1 = State(initial=True)
+                    s2 = State()
+                    sh = HistoryState()
+                    advance = s1.to(s2, cond="allow", before="b_adv", on="o_adv", after="a_adv")
+                    ping = s2.to.itself(internal=True, on="o_ping")
+                    bounce = s2.to.itself(on="o_bounce")
+
+                dh = HistoryState(type="deep")
+                s3 = State()
+                hop = inner.s2.to(s3, on="o_hop")
+                restore_shallow = s3.to(inner.sh)
+
+            parked = State()
+            park = outer.inner.s2.to(parked, on="o_park")
+            resume_deep = parked.to(outer.dh)
+
+        return EquivalenceChart
+
+    @pytest.mark.parametrize("base_cls", [StateMachine, StateChart, UMLStateMachine])
+    def test_fast_path_matches_forced_fallback_microstep_and_async_engine(
+        self, base_cls: type[StateChart], monkeypatch: pytest.MonkeyPatch
+    ):
+        def run_sync(force_fallback: bool):
+            log: list[str] = []
+            cls = self._build_reference_chart(base_cls, async_mode=False, log=log)
+            if force_fallback:
+                monkeypatch.setattr(
+                    SyncEngine,
+                    "_direct_single_transition",
+                    lambda self_eng, tr, bev, _rv, _reg, a, kw: self_eng._fallback_microstep(
+                        [tr], bev, a, kw
+                    ),
+                )
+            sm = cls()
+            r_blocked = (
+                sm.send("advance", amount=0)
+                if sm.allow_event_without_transition
+                else "strict_skip"
+            )
+            if not sm.allow_event_without_transition:
+                with pytest.raises(TransitionNotAllowed):
+                    sm.send("advance", amount=0)
+            r_adv = sm.send("advance", amount=3)
+            sm.ping()
+            sm.bounce()
+            sm.park()
+            hist_snap = {k: [s.id for s in v] for k, v in sm.history_values.items()}
+            sm.resume_deep()
+            sm.hop()
+            sm.restore_shallow()
+            return (
+                r_blocked,
+                r_adv,
+                log,
+                sorted(sm.configuration_values),
+                hist_snap,
+            )
+
+        fast_outcome = run_sync(force_fallback=False)
+        fallback_outcome = run_sync(force_fallback=True)
+        assert fast_outcome == fallback_outcome
+
+        async def run_async():
+            log: list[str] = []
+            cls = self._build_reference_chart(base_cls, async_mode=True, log=log)
+            sm = cls()
+            await sm.activate_initial_state()
+            r_blocked = (
+                await sm.send("advance", amount=0)
+                if sm.allow_event_without_transition
+                else "strict_skip"
+            )
+            if not sm.allow_event_without_transition:
+                with pytest.raises(TransitionNotAllowed):
+                    await sm.send("advance", amount=0)
+            r_adv = await sm.send("advance", amount=3)
+            await sm.ping()
+            await sm.bounce()
+            await sm.park()
+            hist_snap = {k: [s.id for s in v] for k, v in sm.history_values.items()}
+            await sm.resume_deep()
+            await sm.hop()
+            await sm.restore_shallow()
+            return (
+                r_blocked,
+                r_adv,
+                log,
+                sorted(sm.configuration_values),
+                hist_snap,
+            )
+
+        async_outcome = asyncio.run(run_async())
+        assert fast_outcome == async_outcome

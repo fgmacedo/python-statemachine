@@ -9,6 +9,7 @@ from functools import partial
 from inspect import isawaitable
 from inspect import iscoroutine
 from inspect import isfunction
+from itertools import count
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -63,10 +64,12 @@ class CallbackGroup(IntEnum):
     COND = auto()
 
     def build_key(self, specs: "CallbackSpecList") -> str:
-        return f"{_GROUP_NAMES[self]}@{id(specs)}"
+        return f"{_GROUP_NAMES[self]}@{specs._uid}"
 
 
 _GROUP_NAMES: dict[int, str] = {group: group.name for group in CallbackGroup}
+_spec_uid_gen = count(1)
+_next_spec_uid = _spec_uid_gen.__next__
 
 
 class CallbackSpec:
@@ -281,6 +284,7 @@ class CallbackSpecList:
     """List of {ref}`CallbackSpec` instances"""
 
     __slots__ = (
+        "_uid",
         "_items",
         "_conventional_specs",
         "_groupers",
@@ -291,6 +295,7 @@ class CallbackSpecList:
     )
 
     def __init__(self, factory=CallbackSpec):
+        self._uid: int = _next_spec_uid()
         self._items: list[CallbackSpec] = []
         self._conventional_specs: "set[str] | None" = None
         self._groupers: "dict[CallbackGroup, SpecListGrouper] | None" = None
@@ -302,6 +307,7 @@ class CallbackSpecList:
     @classmethod
     def _empty(cls) -> "CallbackSpecList":
         self = object.__new__(cls)
+        self._uid = _next_spec_uid()
         self._items = []
         self._conventional_specs = None
         self._groupers = None

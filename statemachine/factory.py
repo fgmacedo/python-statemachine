@@ -109,19 +109,14 @@ _CALLBACK_INDEX_LOCK = threading.Lock()
 _REBUILT_INTERNAL_KEYS: frozenset[str] = _INTERNAL_METADATA_ATTRS
 
 
-def root_state(cls: "StateMachineMetaclass") -> State:
-    """Return the internal root compound state owning the top-level states of ``cls``."""
-    return cls._root_state
-
-
 def _extract_rebuilt_attrs(
     attrs: dict[str, Any],
 ) -> tuple[dict[str, Any], "StateChartBlueprint | None", "StateBlueprint | None"]:
     """Handle class decorators like ``@dataclass(slots=True)`` that rebuild a class from
     its ``__dict__``, stripping compiled metadata so it is recompiled cleanly."""
     rebuilt_bp = attrs.get("__blueprint__")
-    rebuilt_own = attrs.get("__own_blueprint__")
     if isinstance(rebuilt_bp, StateChartBlueprint):
+        rebuilt_own = attrs.get("__own_blueprint__")
         cleaned = {
             k: v
             for k, v in attrs.items()
@@ -209,15 +204,16 @@ class StateMachineMetaclass(type):
         *,
         register: bool = True,
     ):
-        shadowed = _PROTECTED_API_ATTRS & attrs.keys()
+        attrs_for_type, _, _ = _extract_rebuilt_attrs(attrs)
+        shadowed = _PROTECTED_API_ATTRS & attrs_for_type.keys()
         if shadowed:
             class_attrs = {
                 k: v
-                for k, v in attrs.items()
+                for k, v in attrs_for_type.items()
                 if not (k in shadowed and is_statechart_declaration(v))
             }
             return super().__new__(mcs, name, bases, class_attrs)
-        return super().__new__(mcs, name, bases, attrs)
+        return super().__new__(mcs, name, bases, attrs_for_type)
 
     def __init__(
         cls,
@@ -229,7 +225,7 @@ class StateMachineMetaclass(type):
     ) -> None:
         scope = pop_body_scope(attrs)
         cleaned_attrs, rebuilt_bp, rebuilt_own = _extract_rebuilt_attrs(attrs)
-        super().__init__(name, bases, attrs)
+        super().__init__(name, bases, cleaned_attrs)
         if register:
             registry.register(cls)
 
@@ -405,7 +401,7 @@ class StateMachineMetaclass(type):
 
             group_names = _GROUP_NAMES
             for owner, specs in nodes:
-                specs_suffix = f"@{id(specs)}"
+                specs_suffix = f"@{specs._uid}"
                 for spec in specs.items:
                     executor_key = f"{group_names[spec.group]}{specs_suffix}"
                     if spec.is_convention:
@@ -675,31 +671,35 @@ def _merge_scope_methods(
     return merged
 
 
+def _resolve_state_scope(
+    state: "State | None",
+    scoped_by_state: dict[int, dict[str, Any]],
+    merged_cache: dict[int, tuple[str, dict[str, Any]]],
+) -> "tuple[str, dict[str, Any]] | None":
+    while state is not None and not state._is_root:
+        if id(state) in scoped_by_state:
+            break
+        state = state._parent
+    if state is None or state._is_root:
+        return None
+
+    sid = id(state)
+    if sid not in merged_cache:
+        merged_cache[sid] = (str(sid), _merge_scope_methods(state, scoped_by_state))
+    return merged_cache[sid]
+
+
 def _build_scoped_specs(
     root: State,
     transition_owners: dict[int, State],
     scoped_by_state: dict[int, dict[str, Any]],
 ) -> dict[int, tuple[str, dict[str, Any]]]:
     merged_cache: dict[int, tuple[str, dict[str, Any]]] = {}
-
-    def _scope_for(state: "State | None") -> "tuple[str, dict[str, Any]] | None":
-        while state is not None and not state._is_root:
-            if id(state) in scoped_by_state:
-                break
-            state = state._parent
-        if state is None or state._is_root:
-            return None
-
-        sid = id(state)
-        if sid not in merged_cache:
-            merged_cache[sid] = (str(sid), _merge_scope_methods(state, scoped_by_state))
-        return merged_cache[sid]
-
     result: dict[int, tuple[str, dict[str, Any]]] = {}
     for visited in iterate_root_states_and_transitions(root):
-        spec_id = id(visited._specs)
+        spec_id = visited._specs._uid
         owner = visited if isinstance(visited, State) else transition_owners.get(spec_id)
-        scope = _scope_for(owner)
+        scope = _resolve_state_scope(owner, scoped_by_state, merged_cache)
         if scope is not None:
             result[spec_id] = scope
     return result

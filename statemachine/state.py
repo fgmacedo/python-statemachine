@@ -74,8 +74,8 @@ class _ToState(_TransitionBuilder):
 
     def __call__(self, *states: "State | NestedStateFactory | None", **kwargs):
         source = self._state
-        if not kwargs and len(states) == 1:
-            transitions = [Transition._dsl_single(source, cast("State | None", states[0]))]
+        if not kwargs and len(states) == 1 and (states[0] is None or isinstance(states[0], State)):
+            transitions = [Transition._dsl_single(source, states[0])]
         else:
             transitions = [
                 Transition(source, cast("State | None", state), **kwargs) for state in states

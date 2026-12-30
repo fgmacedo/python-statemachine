@@ -10,7 +10,6 @@ from ..exceptions import StateMachineError
 from ..exceptions import TransitionNotAllowed
 from ..i18n import _
 from ..orderedset import OrderedSet
-from ..state import InstanceState
 from ..state import State
 from ..utils import reject_future
 from ..utils import resolve_future
@@ -151,13 +150,7 @@ class AsyncEngine(BaseEngine):
     ) -> "OrderedSet[Transition]":
         enabled_transitions: "OrderedSet[Transition]" = OrderedSet()
         compiled = self._compiled
-        states = (
-            self._active_leaf_states()
-            if self._may_have_empty_regions
-            else (state for state in self.sm.configuration if state.is_atomic)
-        )
-        for state in states:
-            raw_state = state._state if type(state) is InstanceState else state
+        for raw_state in self._iter_active_atomic_states():
             for transition in compiled.eventless_transitions(raw_state):
                 if await self._conditions_match(transition, trigger_data):
                     enabled_transitions.add(transition)
@@ -172,13 +165,7 @@ class AsyncEngine(BaseEngine):
         event_str = str(event) if event is not None else ""
         compiled = self._compiled
         event_cache = compiled._event_match_cache
-        states = (
-            self._active_leaf_states()
-            if self._may_have_empty_regions
-            else (state for state in self.sm.configuration if state.is_atomic)
-        )
-        for state in states:
-            raw_state = state._state if type(state) is InstanceState else state
+        for raw_state in self._iter_active_atomic_states():
             candidates = event_cache.get((id(raw_state), event_str))
             if candidates is None:
                 candidates = compiled.match_event(raw_state, event_str)
@@ -554,6 +541,8 @@ class AsyncEngine(BaseEngine):
         if caller_future is not None:
             if caller_future.done():
                 return caller_future.result()
+            # Let a cross-thread _settle already queued on this loop run before
+            # falling back to result (e.g. when the machine terminated).
             await asyncio.sleep(0)
             resolve_future(caller_future, result)
             return caller_future.result()
@@ -580,6 +569,12 @@ class AsyncEngine(BaseEngine):
         has_eventless = self._compiled.has_eventless
         took_events = False
         while True:
+            if not self.running or (not has_eventless and self.internal_queue.is_empty()):
+                return took_events
+            if took_events:
+                await asyncio.sleep(0)
+                if not self.running:
+                    return took_events
             self._microstep_count = 0
             self._debug(
                 "%s Macrostep %d: eventless/internal queue",
@@ -594,10 +589,6 @@ class AsyncEngine(BaseEngine):
                 return took_events
             if not enabled_transitions:
                 continue
-            if took_events:
-                await asyncio.sleep(0)
-                if not self.running:
-                    return took_events
             self._debug("%s Enabled transitions: %s", self._log_id, enabled_transitions)
             took_events = True
             await self.microstep(list(enabled_transitions), internal_event)

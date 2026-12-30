@@ -230,18 +230,19 @@ class Event(AddCallbacksMixin, str):
             return self
         cls_events = getattr(instance.__class__, "_events", None)
         if self._has_real_id and cls_events is not None and cls_events.get(self.id) is self:
-            bound_events: dict[str, BoundEvent] = instance._bound_events
-            bound = bound_events.get(self.id)
-            if bound is None:
-                bound = BoundEvent(
-                    id=self.id,
-                    name=self.name,
-                    delay=self.delay,
-                    internal=self.internal,
-                    _sm=instance,
-                )
-                bound_events[self.id] = bound
-            return bound
+            bound_events: dict[str, BoundEvent] | None = instance._bound_events
+            if bound_events is not None:
+                bound = bound_events.get(self.id)
+                if bound is None:
+                    bound = BoundEvent(
+                        id=self.id,
+                        name=self.name,
+                        delay=self.delay,
+                        internal=self.internal,
+                        _sm=instance,
+                    )
+                    bound_events[self.id] = bound
+                return bound
         return BoundEvent(
             id=self.id, name=self.name, delay=self.delay, internal=self.internal, _sm=instance
         )

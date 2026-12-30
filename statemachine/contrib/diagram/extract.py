@@ -53,7 +53,7 @@ def _actions_getter(machine: "MachineRef"):
             return is_convention_callable(getattr(machine, name, None))
 
         def getter(grouper):
-            entry = scoped_specs.get(id(grouper.list))
+            entry = scoped_specs.get(grouper.list._uid)
             scoped_methods = entry[1] if entry is not None else None
             return ", ".join(
                 str(c)

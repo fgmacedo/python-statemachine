@@ -49,6 +49,13 @@ if TYPE_CHECKING:
 TModel = TypeVar("TModel")
 
 
+def _resolve_bound_event(sm: "StateChart", event: str) -> BoundEvent:
+    declared = sm.__class__._events.get(event)
+    if declared is not None:
+        return cast(BoundEvent, declared.__get__(sm, None))
+    return BoundEvent.for_machine(sm, event)
+
+
 class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     """
 
@@ -172,7 +179,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     _callbacks: CallbacksRegistry
     _config: Configuration
     _engine: "SyncEngine | AsyncEngine"
-    _bound_events: "dict[str, BoundEvent]"
+    _bound_events: "dict[str, BoundEvent] | None" = None
 
     model: TModel
     """The external model object that holds domain state, or an internal
@@ -452,7 +459,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         scoped_specs = self._scoped_specs
 
         for visited in iterate_root_states_and_transitions(self._root_state):
-            entry = scoped_specs.get(id(visited._specs))
+            entry = scoped_specs.get(visited._specs._uid)
             if entry is None:
                 base_listeners.resolve(visited._specs, registry=registry)
                 continue
@@ -596,9 +603,11 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
     def _bind_event(self, event: Event) -> Event:
         """Bind the canonical Event for this id to ``self``."""
-        cached = self._bound_events.get(event)
-        if cached is not None:
-            return cached
+        bound_events = self._bound_events
+        if bound_events is not None:
+            cached = bound_events.get(event)
+            if cached is not None:
+                return cached
         declared = self.__class__._events.get(event)
         if declared is not None:
             return declared.__get__(self, None)
@@ -662,13 +671,11 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
             See: :ref:`triggering events`.
         """
-        if delay is None and internal is None and isinstance(event, str):
+        if delay is None and internal is None and (type(event) is str or isinstance(event, Event)):
             bound_events = self._bound_events
-            event_instance = bound_events.get(event)
+            event_instance = bound_events.get(event) if bound_events is not None else None
             if event_instance is None:
-                event_instance = BoundEvent.for_machine(self, event)
-                if event in self.__class__._events:
-                    bound_events[event] = event_instance
+                event_instance = _resolve_bound_event(self, event)
             if (
                 send_id is None
                 and not event_instance.delay

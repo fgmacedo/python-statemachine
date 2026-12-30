@@ -28,7 +28,6 @@ from statemachine.callbacks import CallbackGroup
 from statemachine.callbacks import CallbackSpecList
 from statemachine.compiler import compile_blueprint
 from statemachine.exceptions import InvalidDefinition
-from statemachine.factory import root_state
 from statemachine.graph import visit_connected_states
 from statemachine.model import Model
 from statemachine.transition import Transition
@@ -37,6 +36,21 @@ from statemachine import Event
 from statemachine import HistoryState
 from statemachine import State
 from statemachine import StateChart
+from statemachine import StateMachine
+
+
+class _PicklableCompiledSC(StateChart):
+    class comp(State.Compound, initial=True):
+        a = State(initial=True)
+        b = State()
+        step = a.to(b, on="act") | b.to(a, on="act")
+
+    out = State()
+    leave = comp.to(out)
+    back = out.to(comp)
+
+    def act(self):
+        return "ok"
 
 
 class TestConventionSingletonsAndLazyGroupers:
@@ -235,7 +249,7 @@ class TestAmbiguousCallbackNamesFastPath:
             go = a.to(b)
 
         assert SafeSM._ambiguous_callback_names == frozenset()
-        assert ambiguous_callback_names(root_state(SafeSM)) == frozenset()
+        assert ambiguous_callback_names(SafeSM._root_state) == frozenset()
 
         class WithHistoryAndEnterEvent(StateChart):
             class p(State.Compound, initial=True):
@@ -279,8 +293,51 @@ class TestAmbiguousCallbackNamesFastPath:
                 step_c2 = c1.to(c2)
                 finish = c2.to(done)
 
-        found = scoped_ambiguous_callback_names(root_state(ScopedClash), ScopedClash._scoped_specs)
+        found = scoped_ambiguous_callback_names(ScopedClash._root_state, ScopedClash._scoped_specs)
         assert found == {"on_enter_inner"}
+
+    def test_compiled_statechart_pickle_roundtrip_drops_transient_id_caches_and_has_no_locks(self):
+        sm = _PicklableCompiledSC()
+        assert sm.step() == "ok"
+        assert len(_PicklableCompiledSC._compiled._event_match_cache) > 0
+        assert len(_PicklableCompiledSC._compiled._default_plan_cache) > 0
+
+        restored_compiled = pickle.loads(pickle.dumps(_PicklableCompiledSC._compiled))
+        assert restored_compiled._event_match_cache == {}
+        assert restored_compiled._default_plan_cache == {}
+        assert restored_compiled._named_chain_cache == {}
+        assert restored_compiled.events.keys() == _PicklableCompiledSC._compiled.events.keys()
+
+        restored_comp = restored_compiled.states["comp"]
+        restored_a = restored_compiled.states["a"]
+        nested_transition = restored_a.transitions.transitions[0]
+        assert restored_compiled.transition_owners[nested_transition._specs._uid] is restored_comp
+        init_t = restored_compiled.initial_transition_for(restored_comp)
+        assert init_t._specs._uid == 0
+        assert init_t.on.key == "ON@0"
+
+    def test_dataclass_slots_rebuild_after_first_instantiation_preserves_callbacks(self):
+        import dataclasses
+
+        calls: list[str] = []
+
+        class SlotCandidateSM(StateMachine):
+            a = State(initial=True)
+            b = State()
+            go = a.to(b) | b.to(a)
+
+            def on_enter_b(self):
+                calls.append("entered_b")
+
+        first = SlotCandidateSM()
+        first.go()
+        assert calls == ["entered_b"]
+
+        RebuiltSM = dataclasses.dataclass(slots=True)(SlotCandidateSM)
+        rebuilt_inst = RebuiltSM.__new__(RebuiltSM)
+        StateMachine.__init__(rebuilt_inst)
+        rebuilt_inst.go()
+        assert calls == ["entered_b", "entered_b"]
 
 
 class TestFinalTransitionValidationAndGraphHelpers:
