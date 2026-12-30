@@ -24,6 +24,12 @@ class TransitionList(AddCallbacksMixin):
         """
         self.transitions: list[Transition] = list(transitions) if transitions else []
 
+    @classmethod
+    def _from_list(cls, transitions: list[Transition]) -> "TransitionList":
+        tl = object.__new__(cls)
+        tl.transitions = transitions
+        return tl
+
     def __repr__(self):
         """Return a string representation of the :ref:`TransitionList`."""
         return f"{type(self).__name__}({self.transitions!r})"
@@ -41,9 +47,7 @@ class TransitionList(AddCallbacksMixin):
 
         """
         if isinstance(other, TransitionList):
-            tl = TransitionList()
-            tl.transitions = [*self.transitions, *other.transitions]
-            return tl
+            return TransitionList._from_list([*self.transitions, *other.transitions])
         return TransitionList(self.transitions).add_transitions(other)
 
     def add_transitions(self, transition: "Transition | TransitionList | Iterable"):

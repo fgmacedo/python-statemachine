@@ -26,6 +26,7 @@ class StaticTransitionPlan:
     records_root_history: bool
     is_root_domain: bool
     unchanged_config: bool
+    has_final: bool
 
 
 def find_lcca(states: list[State]) -> "State | None":
@@ -262,4 +263,5 @@ def build_static_transition_plan(
         records_root_history=records_root_history,
         is_root_domain=is_root_domain,
         unchanged_config=unchanged_config,
+        has_final=any(s.final for s in entry_states),
     )

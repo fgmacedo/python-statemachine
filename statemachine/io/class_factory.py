@@ -14,6 +14,7 @@ from typing import Protocol
 from typing import TypedDict
 from typing import cast
 
+from ..blueprint import _EXPANDED_EVENT_PREFIXES
 from ..blueprint import CallbackBinding
 from ..blueprint import EventSpec
 from ..blueprint import HistoryBlueprint
@@ -119,12 +120,17 @@ _TRANSITION_DEF_KEYS: frozenset[str] = frozenset(
 )
 
 
+_TRANSITION_CALLBACK_KEYS: frozenset[str] = frozenset(
+    {"validators", "cond", "unless", "before", "on", "after"}
+)
+_STATE_CALLBACK_KEYS: frozenset[str] = frozenset({"enter", "exit", "invoke", "donedata"})
+
+
 def _check_unknown_keys(
     mapping: Mapping[str, Any], allowed: frozenset[str], kind: str, owner: str
 ) -> None:
-    unknown = mapping.keys() - allowed
-    if unknown:
-        names = ", ".join(sorted(unknown))
+    if not (mapping.keys() <= allowed):
+        names = ", ".join(sorted(mapping.keys() - allowed))
         raise InvalidDefinition(f"Unknown key(s) in {kind} '{owner}': {names}.")
 
 
@@ -177,6 +183,8 @@ def _resolve_target_refs(
 ) -> tuple[StatePathRef, ...]:
     if not target_state_id:
         return ()
+    if " " not in target_state_id:
+        return (_lookup_target_ref(target_state_id, id_to_path),)
     return tuple(_lookup_target_ref(tid, id_to_path) for tid in target_state_id.split())
 
 
@@ -212,6 +220,8 @@ def _resolve_dict_transition_events(
         if event_name is None:
             return (), ()
         if " " not in event_name:
+            if not event_name.startswith(_EXPANDED_EVENT_PREFIXES):
+                return (event_name,), ()
             return tuple(_expand_event_id(event_name)), ()
     raw_parts: list[str] = []
     inline_specs: list[EventSpec] = []
@@ -225,6 +235,8 @@ def _resolve_dict_transition_events(
 
 
 def _extract_transition_callbacks(t_data: TransitionDict) -> tuple[CallbackBinding, ...]:
+    if t_data.keys().isdisjoint(_TRANSITION_CALLBACK_KEYS):
+        return ()
     callbacks: list[CallbackBinding] = []
     if (val := t_data.get("validators")) is not None:
         callbacks.extend(_callback_bindings(val, CallbackGroup.VALIDATOR))
@@ -244,6 +256,8 @@ def _extract_transition_callbacks(t_data: TransitionDict) -> tuple[CallbackBindi
 def _extract_state_callbacks(
     raw_def: Mapping[str, Any], is_final: bool
 ) -> tuple[CallbackBinding, ...]:
+    if raw_def.keys().isdisjoint(_STATE_CALLBACK_KEYS):
+        return ()
     callbacks: list[CallbackBinding] = []
     if (val := raw_def.get("enter")) is not None:
         callbacks.extend(_callback_bindings(val, CallbackGroup.ENTER))
@@ -293,14 +307,12 @@ def _build_transitions_from_dict(
 
 
 def _build_history_blueprints(
-    inner_history_def: "Mapping[str, Mapping[str, Any]] | None",
+    inner_history_def: Mapping[str, Mapping[str, Any]],
     *,
     path: tuple[str, ...],
     id_to_path: "dict[str, tuple[str, ...] | None]",
     child_scope: int,
 ) -> tuple[HistoryBlueprint, ...]:
-    if not inner_history_def:
-        return ()
     histories: list[HistoryBlueprint] = []
     for hist_id, h_def in inner_history_def.items():
         _check_unknown_keys(h_def, _HISTORY_DEF_KEYS, "history state", hist_id)
@@ -343,10 +355,14 @@ def _build_state_blueprints(
     for state_id, raw_def in states.items():
         _check_unknown_keys(raw_def, _STATE_DEF_KEYS, "state", state_id)
         path = (*prefix, state_id)
-        child_scope = next_scope_id()
-
         inner_states_def = raw_def.get("states")
+        inner_history_def = raw_def.get("history")
+        child_scope: "int | None" = (
+            next_scope_id() if (inner_states_def or inner_history_def) else None
+        )
+
         if inner_states_def:
+            assert child_scope is not None
             child_states, child_transitions = _build_state_blueprints(
                 inner_states_def,
                 prefix=path,
@@ -357,12 +373,16 @@ def _build_state_blueprints(
             child_states = ()
             child_transitions = []
 
-        histories = _build_history_blueprints(
-            raw_def.get("history"),
-            path=path,
-            id_to_path=id_to_path,
-            child_scope=child_scope,
-        )
+        if inner_history_def:
+            assert child_scope is not None
+            histories = _build_history_blueprints(
+                inner_history_def,
+                path=path,
+                id_to_path=id_to_path,
+                child_scope=child_scope,
+            )
+        else:
+            histories = ()
 
         on_dict = raw_def.get("on")
         trans_list = raw_def.get("transitions")
@@ -377,22 +397,38 @@ def _build_state_blueprints(
             collected_transitions.extend(own_transitions)
 
         is_final = bool(raw_def.get("final", False))
-        result_states.append(
-            StateBlueprint(
-                id=state_id,
-                name=raw_def.get("name", ""),
-                value=raw_def.get("value"),
-                initial=bool(raw_def.get("initial", False)),
-                final=is_final,
-                parallel=bool(raw_def.get("parallel", False)),
-                states=child_states,
-                history=tuple(histories),
-                transitions=tuple(child_transitions),
-                callbacks=_extract_state_callbacks(raw_def, is_final),
-                scope_id=child_scope,
-                origin_scopes=parent_origin,
+        callbacks = _extract_state_callbacks(raw_def, is_final)
+        if child_scope is None:
+            result_states.append(
+                StateBlueprint._make_leaf(
+                    state_id,
+                    name=raw_def.get("name", ""),
+                    value=raw_def.get("value"),
+                    initial=bool(raw_def.get("initial", False)),
+                    final=is_final,
+                    parallel=bool(raw_def.get("parallel", False)),
+                    callbacks=callbacks,
+                    token=None,
+                    origin_scopes=parent_origin,
+                )
             )
-        )
+        else:
+            result_states.append(
+                StateBlueprint(
+                    id=state_id,
+                    name=raw_def.get("name", ""),
+                    value=raw_def.get("value"),
+                    initial=bool(raw_def.get("initial", False)),
+                    final=is_final,
+                    parallel=bool(raw_def.get("parallel", False)),
+                    states=child_states,
+                    history=tuple(histories),
+                    transitions=tuple(child_transitions),
+                    callbacks=callbacks,
+                    scope_id=child_scope,
+                    origin_scopes=parent_origin,
+                )
+            )
 
     return tuple(result_states), collected_transitions
 

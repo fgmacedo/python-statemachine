@@ -1,12 +1,13 @@
 from collections import deque
 from collections.abc import Iterable
+from collections.abc import Sized
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .state import State
 
 
-def _enqueue_adjacent(current: "State", visit: "deque[State]") -> None:
+def _enqueue_adjacent(current: "State", visit: "deque[State] | list[State]") -> None:
     transitions = current.transitions.transitions
     if transitions:
         for t in transitions:
@@ -18,23 +19,25 @@ def _enqueue_adjacent(current: "State", visit: "deque[State]") -> None:
     for child in current.states:
         if child._initial:
             visit.append(child)
-    visit.extend(current.history)
+    if current.history:
+        visit.extend(current.history)
     parent = current._parent
     if parent is not None and not parent._is_root:
         visit.append(parent)
 
 
 def _reachable_state_ids(state: "State") -> "set[int]":
-    visit = deque["State"]((state,))
+    stack: list[State] = [state]
     already_visited: set[int] = set()
     add_visited = already_visited.add
-    while visit:
-        current = visit.popleft()
+    pop = stack.pop
+    while stack:
+        current = pop()
         cid = id(current)
         if cid in already_visited:
             continue
         add_visited(cid)
-        _enqueue_adjacent(current, visit)
+        _enqueue_adjacent(current, stack)
     return already_visited
 
 
@@ -52,8 +55,15 @@ def visit_connected_states(state: "State"):
         _enqueue_adjacent(current, visit)
 
 
-def disconnected_states(starting_state: "State", all_states: Iterable["State"]):
+def disconnected_states(
+    starting_state: "State",
+    all_states: Iterable["State"],
+    *,
+    has_history: bool = True,
+):
     reachable_ids = _reachable_state_ids(starting_state)
+    if not has_history and isinstance(all_states, Sized) and len(reachable_ids) == len(all_states):
+        return set()
     return {s for s in all_states if id(s) not in reachable_ids}
 
 

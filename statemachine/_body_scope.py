@@ -268,7 +268,7 @@ class _BodyNamespace(dict):
             old = self[key]
             if old is not value:
                 _check_rebinding(key, old, value, self._body_scope, self)
-        super().__setitem__(key, value)
+        dict.__setitem__(self, key, value)
 
 
 _active_scopes: WeakSet[BodyScope] = WeakSet()

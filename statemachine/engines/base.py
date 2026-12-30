@@ -14,7 +14,9 @@ from typing import Any
 from typing import cast
 
 from ..callbacks import CallbackGroup
+from ..callbacks import CallbacksExecutor
 from ..event import BoundEvent
+from ..event_data import DispatchContext
 from ..event_data import EventData
 from ..event_data import TriggerData
 from ..exceptions import InvalidDefinition
@@ -23,7 +25,6 @@ from ..execution_plan import StateTransition
 from ..execution_plan import StaticTransitionPlan
 from ..execution_plan import enclosing_target_domain
 from ..execution_plan import find_lcca as _find_lcca
-from ..factory import root_state
 from ..invoke import InvokeManager
 from ..orderedset import OrderedSet
 from ..state import HistoryState
@@ -193,15 +194,54 @@ class EventQueue:
 _ERROR_EXECUTION = "error.execution"
 
 
+_EnterExecEntry = tuple[
+    State,
+    Transition,
+    "CallbacksExecutor | None",
+    "Transition | None",
+    "CallbacksExecutor | None",
+]
+
+
+class _BoundStaticPlan:
+    __slots__ = (
+        "before_exec",
+        "exit_execs",
+        "on_exec",
+        "enter_execs",
+        "after_exec",
+        "has_invoke",
+        "has_mid_callbacks",
+    )
+
+    def __init__(
+        self,
+        before_exec: "CallbacksExecutor | None",
+        exit_execs: "tuple[tuple[State, CallbacksExecutor], ...]",
+        on_exec: "CallbacksExecutor | None",
+        enter_execs: "tuple[_EnterExecEntry, ...]",
+        after_exec: "CallbacksExecutor | None",
+        has_invoke: bool,
+    ) -> None:
+        self.before_exec = before_exec
+        self.exit_execs = exit_execs
+        self.on_exec = on_exec
+        self.enter_execs = enter_execs
+        self.after_exec = after_exec
+        self.has_invoke = has_invoke
+        self.has_mid_callbacks = bool(exit_execs or on_exec is not None or enter_execs)
+
+
 class BaseEngine:
     _is_sync: bool = False
 
     def __init__(self, sm: "StateChart"):
+        cls = type(sm)
         self.sm: "StateChart" = sm
         self.external_queue = EventQueue()
         self.internal_queue = EventQueue()
         self._sentinel = _SENTINEL
-        self._root = root_state(type(sm))
+        self._root = cls._root_state
         self.running = True
         self._processing = Lock()
         self._cache: dict = {}  # Cache for _get_args_kwargs results
@@ -209,8 +249,12 @@ class BaseEngine:
         self._macrostep_count: int = 0
         self._microstep_count: int = 0
         self._debug_enabled: bool = logger.isEnabledFor(logging.DEBUG)
-        self._log_id = f"[{type(sm).__name__}]" if self._debug_enabled else ""
-        self._prepare_key = CallbackGroup.PREPARE.build_key(sm._specs)
+        self._log_id = f"[{cls.__name__}]" if self._debug_enabled else ""
+        prep_key: "str | None" = cls.__dict__.get("_prepare_key")
+        if prep_key is None:
+            prep_key = CallbackGroup.PREPARE.build_key(cls._specs)
+            type.__setattr__(cls, "_prepare_key", prep_key)
+        self._prepare_key = prep_key
         self._has_prepare: bool = (
             bool(sm._callbacks._registry) and self._prepare_key in sm._callbacks
         )
@@ -221,7 +265,108 @@ class BaseEngine:
         self._may_have_empty_regions: bool = (
             self._allow_empty_regions or self._complete_on_enclosing_target
         )
-        self._compiled = type(sm)._compiled
+        self._compiled = cls._compiled
+        self._ctx: "DispatchContext | None" = None
+        self._bound_plans: "dict[int, _BoundStaticPlan] | None" = None
+        self._bound_plans_version: int = -1
+
+    def _ensure_ctx(self) -> DispatchContext:
+        ctx = self._ctx
+        if ctx is None:
+            ctx = DispatchContext(self.sm)
+            self._ctx = ctx
+        return ctx
+
+    def _get_bound_plan(
+        self,
+        transition: Transition,
+        t_plan: StaticTransitionPlan,
+        registry: "dict[str, CallbacksExecutor]",
+    ) -> "_BoundStaticPlan | None":
+        ver = self.sm._callbacks._version
+        plans = self._bound_plans
+        if plans is None:
+            plans = {}
+            self._bound_plans = plans
+            self._bound_plans_version = ver
+        elif self._bound_plans_version != ver:
+            plans.clear()
+            self._bound_plans_version = ver
+        tid = id(transition)
+        bplan = plans.get(tid)
+        if bplan is not None:
+            return bplan
+        if t_plan.ordered_exit is None:
+            return None
+
+        before_exec = registry.get(transition.before.key)
+        on_exec = registry.get(transition.on.key)
+        after_exec = registry.get(transition.after.key)
+
+        exit_execs = tuple(
+            (info.state, ex)
+            for info in t_plan.ordered_exit
+            if (ex := registry.get(info.state.exit.key)) is not None
+        )
+
+        init_transitions = t_plan.initial_transitions
+        enter_list = []
+        has_invoke = False
+        for info in t_plan.ordered_entry:
+            target = info.state
+            if target.invoke.key in registry:
+                has_invoke = True
+            enter_ex = registry.get(target.enter.key)
+            init_t = init_transitions.get(target) if init_transitions else None
+            init_ex = registry.get(init_t.on.key) if init_t is not None else None
+            if enter_ex is not None or init_ex is not None:
+                enter_list.append((target, info.transition, enter_ex, init_t, init_ex))
+
+        bplan = _BoundStaticPlan(
+            before_exec=before_exec,
+            exit_execs=exit_execs,
+            on_exec=on_exec,
+            enter_execs=tuple(enter_list),
+            after_exec=after_exec,
+            has_invoke=has_invoke,
+        )
+        plans[tid] = bplan
+        return bplan
+
+    def _record_static_history(self, t_plan: StaticTransitionPlan, raw_val: Any) -> None:
+        if t_plan.ordered_exit is not None:
+            for state in t_plan.exited_with_history:
+                self._record_history(state)
+            if t_plan.records_root_history:
+                self._record_history(self._root)
+        else:
+            states_map = self.sm.states_map
+            exited = sorted(
+                (states_map[v] for v in raw_val),
+                key=lambda s: s.document_order,
+                reverse=True,
+            )
+            for state in exited:
+                if state.history:
+                    self._record_history(state)
+            if self._root.history and any(s._parent is self._root for s in exited):
+                self._record_history(self._root)
+
+    def _handle_static_finals(
+        self,
+        t_plan: StaticTransitionPlan,
+        entry_results_by_state: "dict[State, list[Any]] | None",
+    ) -> None:
+        pending_parallels: dict[State, tuple[tuple, dict]] = {}
+        for info in t_plan.ordered_entry:
+            target = info.state
+            if target.final:
+                on_entry_res = (
+                    entry_results_by_state.get(target, []) if entry_results_by_state else []
+                )
+                self._handle_final_state(target, on_entry_res, pending_parallels)
+        if pending_parallels:
+            self._complete_parallels(pending_parallels)
 
     def _transition_plan(self, transition: Transition) -> "StaticTransitionPlan | None":
         if not self._may_have_empty_regions:
@@ -280,6 +425,14 @@ class BaseEngine:
         """Cancel the event with the given send_id."""
         self.external_queue.cancel(send_id)
 
+    def _on_block_error(self, error: Exception) -> None:
+        if isinstance(error, InvalidDefinition):
+            raise error
+        # Per-block errors always queue error.execution, even when the current event is
+        # error.execution (SCXML W3C test 152); the infinite-loop guard lives in
+        # _send_error_execution.
+        BoundEvent(_ERROR_EXECUTION, internal=True, _sm=self.sm).put(error=error)
+
     def _on_error_handler(self) -> "Callable[[Exception], None] | None":
         """Return a per-block error handler, or ``None``.
 
@@ -289,18 +442,7 @@ class BaseEngine:
         """
         if not self.sm.catch_errors_as_events:
             return None
-
-        def handler(error: Exception) -> None:
-            if isinstance(error, InvalidDefinition):
-                raise error
-            # Per-block errors always queue error.execution — even when the current
-            # event is itself error.execution.  The SCXML spec mandates that the
-            # new error.execution is a separate event that may trigger a different
-            # transition (see W3C test 152).  The infinite-loop guard lives at the
-            # *microstep* level (in ``_send_error_execution``), not here.
-            BoundEvent(_ERROR_EXECUTION, internal=True, _sm=self.sm).put(error=error)
-
-        return handler
+        return self._on_block_error
 
     def _on_error_initial_handler(
         self,
@@ -532,16 +674,14 @@ class BaseEngine:
         if not self._has_prepare:
             if val_exec is None and cond_exec is None:
                 return True
-            if (val_exec is None or val_exec.can_call_noargs) and (
-                cond_exec is None or cond_exec.can_call_noargs
-            ):
-                event = trigger_data.event
-                ev_str = str(event) if event is not None else None
-                if val_exec is not None:
-                    val_exec.call_noargs(ev_str, None)
-                if cond_exec is not None:
-                    return cond_exec.all_noargs(ev_str, self._on_error_handler())
-                return True
+            ctx = self._ensure_ctx()
+            ctx.set_from_trigger(trigger_data)
+            ctx.set_transition(transition)
+            if val_exec is not None:
+                val_exec.call_ctx(ctx, None)
+            if cond_exec is not None:
+                return cond_exec.all_ctx(ctx, self._on_error_handler())
+            return True
 
         args, kwargs = self._get_args_kwargs(transition, trigger_data)
         on_error = self._on_error_handler()
@@ -644,6 +784,19 @@ class BaseEngine:
                 if executor.can_call_noargs:
                     result += executor.call_noargs(ev_str, on_error)
                     continue
+                ctx = self._ensure_ctx()
+                ctx.set_from_trigger(trigger_data)
+                target = transition.target if set_target_as_state else None
+                ctx.set_transition(transition, target=target)
+                if kwargs_extra:
+                    ctx.previous_configuration = kwargs_extra.get("previous_configuration")
+                    ctx.new_configuration = kwargs_extra.get("new_configuration")
+                    ctx.has_configs = True
+                try:
+                    result += executor.call_ctx(ctx, on_error)
+                finally:
+                    ctx.has_configs = False
+                continue
             target = transition.target if set_target_as_state else None
             args, kwargs = self._get_args_kwargs(
                 transition,
@@ -867,6 +1020,10 @@ class BaseEngine:
                 return []
             if executor.can_call_noargs:
                 return executor.call_noargs(ev_str, on_error)
+            ctx = self._ensure_ctx()
+            ctx.set_from_trigger(trigger_data)
+            ctx.set_transition(transition, target=target, source=source)
+            return executor.call_ctx(ctx, on_error)
         args, kwargs = self._get_args_kwargs(
             transition, trigger_data, target=target, source=source
         )

@@ -15,6 +15,7 @@ from .exceptions import InvalidDefinition
 from .i18n import _
 
 if TYPE_CHECKING:
+    from .event import Event
     from .statemachine import State
 
 
@@ -146,7 +147,12 @@ class Transition:
             if internal:
                 raise InvalidDefinition(_("Initial transitions cannot be marked internal."))
 
-        self._events = Events() if event is None else Events().add(event)
+        if event is None:
+            ev = object.__new__(Events)
+            ev._items = []
+            self._events = ev
+        else:
+            self._events = Events().add(event)
         self._specs = CallbackSpecList()
         self._order: int = _next_transition_order()
         if (
@@ -158,6 +164,61 @@ class Transition:
             or unless is not None
         ):
             self._add_inline_callbacks(validators, before, on, after, cond, unless)
+
+    @classmethod
+    def _dsl_single(cls, source: "State", target: "State | None") -> "Transition":
+        self = object.__new__(cls)
+        self.source = source
+        self._targets = [target] if target is not None else []
+        self.internal = False
+        self.initial = False
+        self.is_self = target is source
+        ev = object.__new__(Events)
+        ev._items = []
+        self._events = ev
+        self._specs = CallbackSpecList._empty()
+        self._order = _next_transition_order()
+        return self
+
+    @classmethod
+    def _compiled(
+        cls,
+        source: "State",
+        target: "State | list[State] | None" = None,
+        *,
+        internal: bool = False,
+        initial: bool = False,
+        events: "list[Event] | None" = None,
+    ) -> "Transition":
+        self = object.__new__(cls)
+        self.source = source
+        if isinstance(target, list):
+            self._targets = target
+            first_target = target[0] if target else None
+        elif target is not None:
+            self._targets = [target]
+            first_target = target
+        else:
+            self._targets = []
+            first_target = None
+        self.internal = internal
+        self.initial = initial
+        self.is_self = first_target is source
+        if internal and not (
+            self.is_self or (first_target is not None and first_target.is_descendant(source))
+        ):
+            raise InvalidDefinition(
+                _(
+                    "Not a valid internal transition from source {source!r}, "
+                    "target {target!r} should be self or a descendant."
+                ).format(source=source, target=first_target)
+            )
+        ev = object.__new__(Events)
+        ev._items = events if events is not None else []
+        self._events = ev
+        self._specs = CallbackSpecList._empty()
+        self._order = 0
+        return self
 
     def _add_inline_callbacks(self, validators, before, on, after, cond, unless) -> None:
         if validators is not None:
@@ -227,7 +288,7 @@ class Transition:
             return
 
         events = self._events._items
-        if not specs.items:
+        if not specs._items:
             if not events:
                 specs._add_conventions_unchecked(
                     _GENERIC_TRANSITION_SPECS,

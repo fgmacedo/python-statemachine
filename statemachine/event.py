@@ -15,6 +15,7 @@ from .transition_mixin import AddCallbacksMixin
 from .utils import humanize_id
 
 if TYPE_CHECKING:
+    from .blueprint import EventSpec
     from .statemachine import StateChart
     from .transition import Transition
     from .transition_list import TransitionList
@@ -163,6 +164,37 @@ class Event(AddCallbacksMixin, str):
         instance._match_prefix = f"{stripped}." if stripped else ""
         return instance
 
+    @classmethod
+    def _from_spec(cls, spec: "EventSpec") -> "Event":
+        eid = spec.id
+        instance = str.__new__(cls, eid)
+        d = instance.__dict__
+        d["id"] = eid
+        name = spec.name
+        if name:
+            d["name"] = name
+            d["_explicit_name"] = name
+        else:
+            d["name"] = humanize_id(eid)
+        if spec.delay is not None:
+            d["delay"] = spec.delay
+            d["_explicit_delay"] = spec.delay
+        if spec.internal is not None:
+            d["internal"] = spec.internal
+            d["_explicit_internal"] = spec.internal
+        d["_has_real_id"] = True
+        if eid == "*":
+            stripped = ""
+        elif eid.endswith(".*"):
+            stripped = eid[:-2]
+        elif eid.endswith("."):
+            stripped = eid[:-1]
+        else:
+            stripped = eid
+        d["_match_exact"] = stripped
+        d["_match_prefix"] = f"{stripped}." if stripped else ""
+        return instance
+
     @property
     def _sm(self) -> "StateChart | None":
         ref = self._sm_ref
@@ -263,10 +295,15 @@ class Event(AddCallbacksMixin, str):
         process that may result in executing a transition.
         """
         sm = self._sm
-        if sm is not None and not args and not kwargs and not self.delay and not self.internal:
+        if (
+            sm is not None
+            and not self.delay
+            and not self.internal
+            and (not kwargs or "send_id" not in kwargs)
+        ):
             engine = sm._engine
             if engine._is_sync:
-                return engine.dispatch_external(self)  # type: ignore[union-attr]
+                return engine.dispatch_external(self, args, kwargs)  # type: ignore[union-attr]
         trigger_data = self.put(*args, **kwargs)
         return sm._processing_loop(trigger_data.future)  # type: ignore[union-attr]
 

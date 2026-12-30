@@ -15,6 +15,7 @@ from .blueprint import read_body_blueprint
 from .callback_names import check_callback_names
 from .callback_names import is_convention_callable
 from .callback_names import scoped_ambiguous_callback_names
+from .callbacks import _GROUP_NAMES
 from .callbacks import CallbackGroup
 from .callbacks import CallbackPriority
 from .callbacks import CallbackSpecList
@@ -50,8 +51,11 @@ _INTERNAL_METADATA_ATTRS: frozenset[str] = frozenset(
         "_all_conventional_names",
         "_has_class_callbacks",
         "_compiled",
+        "_prepare_key",
     }
 )
+
+_CONVENTION_PREFIXES = ("on_", "before_", "after_", "prepare_")
 
 _CALLBACK_SKIP_ATTRS: frozenset[str] = _INTERNAL_METADATA_ATTRS | {
     "model",
@@ -191,6 +195,7 @@ class StateMachineMetaclass(type):
     _specs_by_convention: dict[str, tuple[tuple[int, Any, str], ...]]
     _all_conventional_names: frozenset[str]
     _has_class_callbacks: bool
+    _prepare_key: str
 
     @classmethod
     def __prepare__(mcs, _name, _bases, /, **kwargs):  # type: ignore[override]
@@ -260,7 +265,7 @@ class StateMachineMetaclass(type):
 
         pre_blueprint: "StateChartBlueprint | None" = cleaned_attrs.pop("_pre_blueprint", None)
         if pre_blueprint is not None:
-            delattr(cls, "_pre_blueprint")
+            type.__delattr__(cls, "_pre_blueprint")
             return pre_blueprint, pre_blueprint.root, [], []
 
         own_root, history_default_attrs = read_body_blueprint(
@@ -301,52 +306,79 @@ class StateMachineMetaclass(type):
     ) -> None:
         compiled = compile_blueprint(blueprint, owner_cls=cls)
 
-        # Strip user-declared shadows of protected library API names and history-default attrs
-        # BEFORE binding compiled metadata onto `cls` (prevents deleting freshly set metadata).
-        cls._strip_shadowed_body_attrs(history_default_attrs)
+        if history_default_attrs:
+            cls._strip_shadowed_body_attrs(history_default_attrs)
 
-        cls.name = cls.__name__
-        cls.id = cls.name.lower()
-        cls.__blueprint__ = blueprint
-        cls.__own_blueprint__ = own_root
-        cls._compiled = compiled
-        cls._root_state = compiled.root
-        cls.states = compiled.states
-        cls.states_map = compiled.states_map
-        cls._state_aliases = compiled.state_aliases
-        cls._events = compiled.events
-        cls.initial_state = compiled.initial_state
-        cls.final_states = compiled.final_states
-        cls._abstract = compiled.abstract
-        cls._scoped_specs: dict[int, tuple[str, dict[str, Any]]] = {}
-        cls._ambiguous_callback_names = compiled.ambiguous_callback_names
+        set_attr = type.__setattr__
+        set_attr(cls, "name", cls.__name__)
+        set_attr(cls, "id", cls.__name__.lower())
+        set_attr(cls, "__blueprint__", blueprint)
+        set_attr(cls, "__own_blueprint__", own_root)
+        set_attr(cls, "_root_state", compiled.root)
+        set_attr(cls, "states", compiled.states)
+        set_attr(cls, "states_map", compiled.states_map)
+        set_attr(cls, "_state_aliases", compiled.state_aliases)
+        set_attr(cls, "_events", compiled.events)
+        set_attr(cls, "initial_state", compiled.initial_state)
+        set_attr(cls, "final_states", compiled.final_states)
+        set_attr(cls, "_abstract", compiled.abstract)
+        set_attr(cls, "_scoped_specs", {})
+        set_attr(cls, "_ambiguous_callback_names", compiled.ambiguous_callback_names)
 
         cls._publish_states(compiled)
         cls._publish_events(compiled, attrs)
 
         if compiled.abstract:
-            cls._protected_attrs = _CALLBACK_SKIP_ATTRS
+            set_attr(cls, "_protected_attrs", _CALLBACK_SKIP_ATTRS)
+            set_attr(cls, "_compiled", compiled)
             return
 
-        cls._protected_attrs = _CALLBACK_SKIP_ATTRS | cls.states._states.keys()
+        set_attr(cls, "_protected_attrs", _CALLBACK_SKIP_ATTRS | compiled.states._states.keys())
 
         if compiled.nested_methods:
             all_state_ids = {s.id for s in compiled.states_map.values()}
             scoped_by_state = cls._unpack_nested_methods(compiled.nested_methods, all_state_ids)
             if scoped_by_state:
-                cls._scoped_specs = _build_scoped_specs(
-                    compiled.root, compiled.transition_owners, scoped_by_state
+                set_attr(
+                    cls,
+                    "_scoped_specs",
+                    _build_scoped_specs(
+                        compiled.root, compiled.transition_owners, scoped_by_state
+                    ),
                 )
-        if check_names and cls._ambiguous_callback_names:
+        if check_names and compiled.ambiguous_callback_names:
             defined = {
                 name
-                for name in cls._ambiguous_callback_names
+                for name in compiled.ambiguous_callback_names
                 if is_convention_callable(getattr(cls, name, None))
             }
             if cls._scoped_specs:
                 defined |= scoped_ambiguous_callback_names(compiled.root, cls._scoped_specs)
             check_callback_names(cls.__name__, defined, stacklevel=3)
         cls._expand_docstring()
+        set_attr(cls, "_compiled", compiled)
+
+    def _class_has_callbacks(cls) -> bool:
+        has_cb: "bool | None" = cls.__dict__.get("_has_class_callbacks")
+        if has_cb is not None:
+            return has_cb
+        if cls._may_have_class_callbacks():
+            cls._build_callback_index()
+            return cls._has_class_callbacks
+        type.__setattr__(cls, "_has_class_callbacks", False)
+        return False
+
+    def _may_have_class_callbacks(cls) -> bool:
+        if cls._scoped_specs or cls._compiled.has_inline_callbacks:
+            return True
+        protected = cls._protected_attrs
+        for base in cls.__mro__:
+            if base is object or base.__module__ in ("typing", "statemachine.statemachine"):
+                continue
+            for key in base.__dict__:
+                if key not in protected and key.startswith(_CONVENTION_PREFIXES):
+                    return True
+        return False
 
     def _build_callback_index(cls) -> None:
         non_convention: list[tuple[Any, Any, str]] = []
@@ -356,9 +388,11 @@ class StateMachineMetaclass(type):
         for visited in iterate_root_states_and_transitions(cls._root_state):
             nodes.append((visited, visited._specs))
 
+        group_names = _GROUP_NAMES
         for owner, specs in nodes:
+            specs_suffix = f"@{id(specs)}"
             for spec in specs.items:
-                executor_key = specs.grouper(spec.group).key
+                executor_key = f"{group_names[spec.group]}{specs_suffix}"
                 if spec.is_convention:
                     by_convention.setdefault(spec.func, []).append((order_idx, spec, executor_key))
                 else:
@@ -402,20 +436,21 @@ class StateMachineMetaclass(type):
     def _strip_shadowed_body_attrs(cls, history_default_attrs: list[str]) -> None:
         for attr_name in history_default_attrs:
             if attr_name in cls.__dict__:
-                delattr(cls, attr_name)
+                type.__delattr__(cls, attr_name)
 
     def _publish_states(cls, compiled: CompiledStateChart) -> None:
-        for state in compiled.states:
-            if state.id not in _PROTECTED_API_ATTRS:
-                setattr(cls, state.id, state)
+        set_attr = type.__setattr__
+        for state in compiled.states._states.values():
+            if state._id not in _PROTECTED_API_ATTRS:
+                set_attr(cls, state._id, state)
         if compiled.root.history:
             for hist in compiled.root.history:
-                if hist.id not in _PROTECTED_API_ATTRS:
-                    setattr(cls, hist.id, hist)
+                if hist._id not in _PROTECTED_API_ATTRS:
+                    set_attr(cls, hist._id, hist)
         if compiled.state_aliases:
             for alias, state in compiled.state_aliases.items():
                 if alias not in _PROTECTED_API_ATTRS:
-                    setattr(cls, alias, state)
+                    set_attr(cls, alias, state)
 
     def _validate_nested_event_alias(
         cls, alias: str, top_state_ids: "set[str] | tuple[str, ...]", attrs: dict[str, Any]
@@ -432,9 +467,10 @@ class StateMachineMetaclass(type):
             )
 
     def _publish_events(cls, compiled: CompiledStateChart, attrs: dict[str, Any]) -> None:
+        set_attr = type.__setattr__
         for event_id, event in compiled.events.items():
             if event_id not in _PROTECTED_API_ATTRS:
-                setattr(cls, event_id, event)
+                set_attr(cls, event_id, event)
 
         if not compiled.event_aliases:
             return
@@ -450,7 +486,7 @@ class StateMachineMetaclass(type):
                 continue
             if alias in compiled.nested_event_aliases:
                 cls._validate_nested_event_alias(alias, top_state_ids, attrs)
-            setattr(cls, alias, event)
+            set_attr(cls, alias, event)
 
     def _unpack_nested_methods(
         cls,
@@ -498,7 +534,7 @@ class StateMachineMetaclass(type):
                 for state, func in remaining:
                     scoped_by_state.setdefault(id(state), {})[attr_name] = func
             else:
-                setattr(cls, attr_name, remaining[0][1])
+                type.__setattr__(cls, attr_name, remaining[0][1])
 
         return scoped_by_state
 
@@ -541,7 +577,7 @@ class StateMachineMetaclass(type):
     def _expand_docstring(cls) -> None:
         """Replace ``{statechart:FORMAT}`` placeholders in the class docstring."""
         doc = cls.__doc__
-        if not doc or not cls._STATECHART_RE.search(doc):
+        if not doc or "{statechart:" not in doc or not cls._STATECHART_RE.search(doc):
             return
 
         from .contrib.diagram.formatter import formatter

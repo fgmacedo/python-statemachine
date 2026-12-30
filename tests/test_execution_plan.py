@@ -190,8 +190,8 @@ def test_metaclass_dynamic_callback_attach_and_delete_invalidates_mro_cache():
     sm1 = BaseChart()
     sm_sub1 = SubChart()
     assert "_cached_mro_attrs" not in UninstantiatedSub.__dict__
-    assert "_cached_mro_attrs" in BaseChart.__dict__
-    assert "_cached_mro_attrs" in SubChart.__dict__
+    assert BaseChart.__dict__.get("_has_class_callbacks") is False
+    assert SubChart.__dict__.get("_has_class_callbacks") is False
     sm1.go()
     sm_sub1.go()
 
@@ -201,14 +201,16 @@ def test_metaclass_dynamic_callback_attach_and_delete_invalidates_mro_cache():
         calls.append(type(self).__name__)
 
     BaseChart.on_go = on_go  # type: ignore[attr-defined]
-    assert "_cached_mro_attrs" not in BaseChart.__dict__
-    assert "_cached_mro_attrs" not in SubChart.__dict__
+    assert BaseChart.__dict__.get("_has_class_callbacks") is True
+    assert SubChart.__dict__.get("_has_class_callbacks") is True
 
     sm2 = SubChart()
+    assert "_cached_mro_attrs" in SubChart.__dict__
     sm2.go()
     assert calls == ["SubChart"]
 
     del BaseChart.on_go  # type: ignore[attr-defined]
+    assert "_cached_mro_attrs" not in SubChart.__dict__
     sm3 = SubChart()
     sm3.go()
     assert calls == ["SubChart"]

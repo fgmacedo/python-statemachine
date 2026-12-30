@@ -301,3 +301,330 @@ class TestFinalTransitionValidationAndGraphHelpers:
 
         visited = {s.id for s in visit_connected_states(SM.initial_state)}
         assert visited == {"a", "b", "c"}
+
+
+class TestStep1CompileArchOptimizations:
+    def test_default_initial_entry_states_all_topologies_and_caching(self):
+        class Atomic(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+        first = Atomic._compiled.default_initial_entry_states()
+        assert first == (Atomic.a,)
+        assert Atomic._compiled.default_initial_entry_states() is first
+        assert Atomic._compiled.has_inline_callbacks is False
+
+        class CompoundWithHistory(StateChart):
+            class p(State.Compound, initial=True):
+                s1 = State(initial=True)
+                s2 = State()
+                h = HistoryState()
+                h.to(s1)
+                step = s1.to(s2)
+
+            done = State(final=True)
+            finish = p.to(done)
+
+        assert CompoundWithHistory._compiled.default_initial_entry_states() == (
+            CompoundWithHistory.p,
+            CompoundWithHistory.p.s1,
+        )
+
+        class ParallelInit(StateChart):
+            class par(State.Parallel, initial=True):
+                class r1(State.Compound):
+                    a1 = State(initial=True)
+                    a2 = State(final=True)
+                    go1 = a1.to(a2)
+
+                class r2(State.Compound):
+                    b1 = State(initial=True)
+                    b2 = State(final=True)
+                    go2 = b1.to(b2)
+
+            end = State(final=True)
+            finish = par.to(end)
+
+        entries = ParallelInit._compiled.default_initial_entry_states()
+        assert entries is not None
+        assert [s.id for s in entries] == ["par", "r1", "a1", "r2", "b1"]
+
+        class AbstractSM(StateChart):
+            pass
+
+        assert AbstractSM._compiled.default_initial_entry_states() is None
+
+        class FinalInit(StateChart):
+            done = State(initial=True, final=True)
+
+        assert FinalInit._compiled.default_initial_entry_states() is None
+
+        class EmptyRegionInit(StateChart):
+            allow_empty_regions = True
+            validate_disconnected_states = False
+
+            class comp(State.Compound, initial=True):
+                a = State()
+                b = State()
+                step = a.to(b)
+
+            end = State(final=True)
+            finish = comp.to(end)
+
+        assert EmptyRegionInit._compiled.default_initial_entry_states() is None
+
+        class DeepInitialTarget(StateChart):
+            class outer(State.Compound, initial=True):
+                class inner(State.Compound):
+                    a = State(initial=True)
+                    b = State()
+                    step = a.to(b)
+
+            outer.to(outer.inner.a, initial=True)
+            end = State(final=True)
+            finish = outer.to(end)
+
+        assert DeepInitialTarget._compiled.default_initial_entry_states() is None
+
+        class ParallelWithFinalInitChild(StateChart):
+            class par(State.Parallel, initial=True):
+                class r1(State.Compound):
+                    f = State(initial=True, final=True)
+
+                class r2(State.Compound):
+                    b1 = State(initial=True)
+                    b2 = State(final=True)
+                    go2 = b1.to(b2)
+
+            end = State(final=True)
+            finish = par.to(end)
+
+        assert ParallelWithFinalInitChild._compiled.default_initial_entry_states() is None
+
+    def test_has_inline_callbacks_and_no_grouper_allocation_in_callback_index(self):
+        class NoInline(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+        NoInline()
+        assert NoInline._compiled.has_inline_callbacks is False
+        assert NoInline.a._specs._groupers is None
+        assert NoInline.a.transitions.transitions[0]._specs._groupers is None
+
+        class WithInline(StateChart):
+            a = State(initial=True, enter="mark")
+            b = State(final=True)
+            go = a.to(b)
+
+            def mark(self):
+                pass
+
+        assert WithInline._compiled.has_inline_callbacks is True
+
+    def test_nested_state_factory_option_variants_and_lazy_shell_specs(self):
+        entered = []
+
+        class CustomBase(State.Compound):
+            pass
+
+        class SM(StateChart):
+            class c_extra(State.Compound, initial=True, value="custom_c"):
+                x = State(initial=True)
+                y = State()
+                step = x.to(y)
+
+            class p_extra(State.Parallel, enter=lambda: entered.append("p")):
+                class r1(State.Compound):
+                    a1 = State(initial=True)
+                    a2 = State(final=True)
+                    go1 = a1.to(a2)
+
+                class r2(State.Compound):
+                    b1 = State(initial=True)
+                    b2 = State(final=True)
+                    go2 = b1.to(b2)
+
+            @c_extra.enter
+            def on_c(self):
+                entered.append("c")
+
+            to_p = c_extra.to(p_extra)
+            back = p_extra.to(c_extra)
+
+        sm = SM()
+        assert entered == ["c"]
+        sm.to_p()
+        assert entered == ["c", "p"]
+        assert CustomBase._blueprint is not None
+
+        class _ExtraBase:
+            pass
+
+        class MultiBase(State.Compound, _ExtraBase):
+            s = State(initial=True)
+
+        assert MultiBase._blueprint is not None
+
+    def test_transition_compiled_and_internal_validation(self):
+        a = State(initial=True)._set_id("a")
+        b = State()._set_id("b")
+        assert Transition(a, [a, b]).targets == [a, b]
+        t_none = Transition._compiled(a, None)
+        assert t_none.targets == []
+        t_list = Transition._compiled(a, [a, b])
+        assert t_list.targets == [a, b]
+        with pytest.raises(InvalidDefinition, match="Not a valid internal transition"):
+            Transition._compiled(a, b, internal=True)
+
+    def test_graph_disconnected_multi_target_and_targetless(self):
+        class MultiTarget(StateChart):
+            class par(State.Parallel):
+                class r1(State.Compound):
+                    a1 = State(initial=True)
+                    a2 = State()
+                    go1 = a1.to(a2)
+
+                class r2(State.Compound):
+                    b1 = State(initial=True)
+                    b2 = State()
+                    go2 = b1.to(b2)
+
+            idle = State(initial=True)
+            ping = idle.to(None)
+            enter_both = idle.to(par.r1.a2) | par.to(idle)
+
+        sm = MultiTarget()
+        sm.ping()
+        assert sm.idle.is_active
+
+    def test_io_dict_fast_paths_and_edge_cases(self):
+        from statemachine.io import create_machine_class_from_definition
+
+        cls = create_machine_class_from_definition(
+            "IOEdgeBench",
+            states={
+                "p": {
+                    "initial": True,
+                    "states": {
+                        "a": {"initial": True, "on": {"error_boom": [{"target": "b"}]}},
+                        "b": {"on": {"back": [{"target": "a"}]}},
+                    },
+                    "history": {"h": {"type": "shallow"}},
+                },
+                "done": {"final": True},
+            },
+            validate_final_reachability=False,
+            validate_disconnected_states=False,
+            validate_trap_states=False,
+        )
+        assert cls.__blueprint__.root.states[1].scope_id is None
+        assert cls.__blueprint__.root.states[0].scope_id is not None
+        sm = cls()
+        sm.send("error.boom")
+        assert "b" in sm.configuration_values
+
+        with pytest.raises(InvalidDefinition, match="Unknown key"):
+            create_machine_class_from_definition(
+                "BadIO",
+                states={"a": {"initial": True, "bogus": 1}},
+            )
+
+
+class TestStep2LazyIndexEventAndSpecMaterialization:
+    def test_lazy_callback_index_skipped_on_callback_free_machine_and_materialized_on_demand(self):
+        class CleanSM(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+        sm = CleanSM()
+        assert "_all_conventional_names" not in CleanSM.__dict__
+        assert CleanSM.a._specs._pending_setup is not None
+
+        seen: list[str] = []
+
+        class Listener:
+            def on_enter_b(self):
+                seen.append("listener_b")
+
+        sm.add_listener(Listener())
+        assert "_all_conventional_names" in CleanSM.__dict__
+        assert CleanSM.a._specs._pending_setup is None
+        sm.go()
+        assert seen == ["listener_b"]
+
+        class DynamicSM(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+        DynamicSM()
+        assert "_all_conventional_names" not in DynamicSM.__dict__
+
+        dyn_seen: list[str] = []
+        DynamicSM.on_enter_b = lambda self: dyn_seen.append("dyn_b")  # type: ignore[attr-defined]
+        sm2 = DynamicSM()
+        sm2.go()
+        assert dyn_seen == ["dyn_b"]
+
+    def test_lazy_callback_spec_list_materialize_via_conventional_specs_and_empty_access(self):
+        specs = CallbackSpecList()
+        assert specs.conventional_specs == set()
+        specs._materialize()
+
+        class SM(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+        assert SM.a._specs._pending_setup is not None
+        assert "on_enter_a" in SM.a._specs.conventional_specs
+        assert SM.a._specs._pending_setup is None
+
+    def test_event_from_spec_variants_copy_and_pickle(self):
+        import copy
+        import pickle
+
+        from statemachine.blueprint import EventSpec
+
+        for spec in (
+            EventSpec(id="go"),
+            EventSpec(id="go", name="Run", delay=5, internal=False),
+            EventSpec(id="ping", internal=True),
+            EventSpec(id="*"),
+            EventSpec(id="error.*"),
+            EventSpec(id="done."),
+        ):
+            ev = Event._from_spec(spec)
+            ref_ev = Event(id=spec.id, name=spec.name, delay=spec.delay, internal=spec.internal)
+            assert ev == ref_ev
+            assert ev.id == ref_ev.id
+            assert ev.name == ref_ev.name
+            assert ev.delay == ref_ev.delay
+            assert ev.internal == ref_ev.internal
+            assert ev._match_exact == ref_ev._match_exact
+            assert ev._match_prefix == ref_ev._match_prefix
+            assert ev._explicit_name == ref_ev._explicit_name
+            assert ev._explicit_delay == ref_ev._explicit_delay
+            assert ev._explicit_internal == ref_ev._explicit_internal
+            assert ev._has_real_id is True
+            assert copy.copy(ev) == ev
+            unpickled = pickle.loads(pickle.dumps(ev))
+            assert unpickled == ev
+            assert unpickled.name == ev.name
+
+    def test_instance_state_direct_init_and_shared_ref(self):
+        from statemachine.state import InstanceState
+
+        class SM(StateChart):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+        sm = SM()
+        assert sm.a._machine is sm.b._machine
+        direct = InstanceState(SM.a, sm, {})
+        assert direct == SM.a
+        assert direct.is_active is True

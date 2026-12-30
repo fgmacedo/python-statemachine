@@ -8,6 +8,7 @@ root-state structure, and isolation across subclasses.
 from dataclasses import dataclass
 from dataclasses import field
 from typing import Any
+from typing import cast
 
 from .blueprint import AnyStateRef
 from .blueprint import CallbackBinding
@@ -61,8 +62,12 @@ class CompiledStateChart:
     ambiguous_callback_names: frozenset[str] = frozenset()
     has_eventless: bool = False
     has_history: bool = False
+    has_inline_callbacks: bool = False
     _default_initial_transitions: "list[Transition] | None" = field(
         default=None, init=False, repr=False, compare=False
+    )
+    _default_initial_entry_states: Any = field(
+        default=_MISSING, init=False, repr=False, compare=False
     )
     _named_chain_cache: dict[int, tuple[Transition, ...]] = field(
         default_factory=dict, init=False, repr=False, compare=False
@@ -93,6 +98,35 @@ class CompiledStateChart:
         cached = [init_t]
         self._default_initial_transitions = cached
         return cached
+
+    def default_initial_entry_states(self) -> "tuple[State, ...] | None":
+        cached = self._default_initial_entry_states
+        if cached is not _MISSING:
+            return cast("tuple[State, ...] | None", cached)
+        result = self._compute_default_initial_entry_states()
+        self._default_initial_entry_states = result
+        return result
+
+    def _compute_default_initial_entry_states(self) -> "tuple[State, ...] | None":
+        init_state = self.initial_state
+        if init_state is None:
+            return None
+        entry: list[State] = []
+
+        def _visit(state: State) -> bool:
+            if state.is_history or state._final:
+                return False
+            entry.append(state)
+            if state._parallel:
+                return all(_visit(region) for region in state.states)
+            if state.states:
+                init_t = next((t for t in state.transitions.transitions if t.initial), None)
+                if init_t is None:
+                    return False
+                return all(tgt._parent is state and _visit(tgt) for tgt in init_t._targets)
+            return True
+
+        return tuple(entry) if _visit(init_state) else None
 
     def match_event(self, state: State, event_str: str) -> tuple[Transition, ...]:
         sid = id(state)
@@ -145,6 +179,13 @@ class CompiledStateChart:
         return plan
 
 
+def _bp_has_any_ref(node: StateBlueprint) -> bool:
+    for t in node.transitions:
+        if type(t.source) is AnyStateRef:
+            return True
+    return any(_bp_has_any_ref(child) for child in node.states)
+
+
 class _BlueprintCompiler:
     """Compiles one :class:`StateChartBlueprint` into fresh, sealed runtime objects."""
 
@@ -166,13 +207,12 @@ class _BlueprintCompiler:
         self.all_state_callbacks: list[tuple[StateRef, CallbackBinding]] = []
         self.all_event_callbacks: list[tuple[str, CallbackBinding]] = []
         self.has_eventless: bool = False
+        self.has_inline_callbacks: bool = False
+        self._needs_scope_children: bool = _bp_has_any_ref(blueprint.root)
         self.root: State = self._make_root()
 
     def _make_root(self) -> State:
-        root = State(name=self.blueprint.name, value=self.owner_cls or object())
-        root._is_root = True
-        root._set_id("__root__")
-        return root
+        return State._make_root(self.blueprint.name, self.owner_cls or object())
 
     def compile(self) -> CompiledStateChart:
         broot = self.blueprint.root
@@ -234,11 +274,11 @@ class _BlueprintCompiler:
         # 6. Assign document order and default initial states/transitions across the whole tree.
         self._assign_order_and_initials(self.root)
 
-        initial_state = next(s for s in top_states if s.initial)
-        final_states = [s for s in top_states if s.final]
+        initial_state = next(s for s in top_states._states.values() if s._initial)
+        final_states = [s for s in top_states._states.values() if s._final]
 
         # 7. Run structural validations uniformly across the tree.
-        self._validate(top_states, initial_state)
+        self._validate(top_states, initial_state, bool(final_states))
 
         # 8. Setup convention callbacks and seal all states against future mutation.
         self._setup_and_seal(self.root)
@@ -265,6 +305,7 @@ class _BlueprintCompiler:
             ambiguous_callback_names=ambiguous,
             has_eventless=self.has_eventless,
             has_history=bool(self.history_map),
+            has_inline_callbacks=self.has_inline_callbacks,
         )
 
     def _build_state_lookup(self, top_states: States) -> "dict[str, State | None]":
@@ -292,41 +333,12 @@ class _BlueprintCompiler:
                 ).format(bp.id)
             )
 
-    @staticmethod
-    def _instantiate_state(bp: StateBlueprint) -> State:
-        if bp.state_cls is State:
-            state = State(
-                name=bp.name,
-                value=bp.value,
-                initial=bp.initial,
-                final=bp.final,
-                parallel=bp.parallel,
-            )
-        else:
-            state = object.__new__(bp.state_cls)
-            State.__init__(
-                state,
-                name=bp.name,
-                value=bp.value,
-                initial=bp.initial,
-                final=bp.final,
-                parallel=bp.parallel,
-            )
-        if bp.extra_attrs:
-            for attr_name, attr_val in bp.extra_attrs:
-                setattr(state, attr_name, attr_val)
-        return state
-
     def _materialize_state(
         self, bp: StateBlueprint, *, parent: State, path: tuple[str, ...]
     ) -> State:
         self._validate_state_blueprint(bp)
 
-        state = self._instantiate_state(bp)
-        state._set_id(bp.id)
-        state._parent = parent
-        state._blueprint_path = path
-        state._is_declared_initial = bp.initial
+        state = State._compiled(bp, parent, path)
 
         if state.value in self.states_map:
             existing = self.states_map[state.value]
@@ -341,8 +353,9 @@ class _BlueprintCompiler:
         if bp.token is not None:
             self.by_token[bp.token] = state
 
-        for scope_id in bp.origin_scopes:
-            self.scope_children.setdefault(scope_id, []).append(state)
+        if self._needs_scope_children:
+            for scope_id in bp.origin_scopes:
+                self.scope_children.setdefault(scope_id, []).append(state)
 
         if bp.callbacks:
             self._apply_callbacks(state._specs, bp.callbacks)
@@ -358,21 +371,28 @@ class _BlueprintCompiler:
         ):
             self._collect_body_declarations(bp, owner_state=state, is_root=False)
 
+        if bp.states or bp.history:
+            self._materialize_children(state, bp, path)
+
+        return state
+
+    def _materialize_children(
+        self, state: State, bp: StateBlueprint, path: tuple[str, ...]
+    ) -> None:
+        is_parallel = state._parallel
         for child_bp in bp.states:
             child = self._materialize_state(child_bp, parent=state, path=(*path, child_bp.id))
             state.states.append(child)
-            child._initial = child._initial or state.parallel
-            if child.id not in _STATE_RESERVED_ATTRS:
-                setattr(state, child.id, child)
+            if is_parallel:
+                child._initial = True
+            if child._id not in _STATE_RESERVED_ATTRS:
+                setattr(state, child._id, child)
 
         for hist_bp in bp.history:
             hist = self._materialize_history(hist_bp, parent=state, path=(*path, hist_bp.id))
             state.history.append(hist)
-            if hist.id not in _STATE_RESERVED_ATTRS:
-                setattr(state, hist.id, hist)
-
-        state.is_atomic = not bool(state.states)
-        return state
+            if hist._id not in _STATE_RESERVED_ATTRS:
+                setattr(state, hist._id, hist)
 
     def _materialize_history(
         self, bp: HistoryBlueprint, *, parent: State, path: tuple[str, ...]
@@ -472,7 +492,7 @@ class _BlueprintCompiler:
         event_specs = self.event_specs
         for eid in resolved:
             if eid not in event_specs:
-                event_specs[eid] = EventSpec(id=eid)
+                event_specs[eid] = EventSpec._bare(eid)
         return resolved
 
     def _prepare_transitions(
@@ -512,19 +532,18 @@ class _BlueprintCompiler:
         if t_bp.initial:
             self._validate_initial_transition(source, target_arg, event_objs, t_bp)
 
-        transition = Transition(
+        transition = Transition._compiled(
             source=source,
             target=target_arg,
             internal=t_bp.internal,
             initial=t_bp.initial,
+            events=event_objs,
         )
         transition_owner = source if t_bp.initial else owner
         if not transition_owner._is_root:
             self.transition_owners[id(transition._specs)] = transition_owner
         if not source.is_history and not t_bp.initial and event_objs is None:
             self.has_eventless = True
-        if event_objs is not None:
-            transition._events._items = event_objs
         if t_bp.callbacks:
             self._apply_callbacks(transition._specs, t_bp.callbacks)
         source.transitions.transitions.append(transition)
@@ -637,8 +656,10 @@ class _BlueprintCompiler:
             for t in matching:
                 self._apply_callbacks(t._specs, (binding,))
 
-    @staticmethod
-    def _apply_callbacks(specs: CallbackSpecList, bindings: tuple[CallbackBinding, ...]) -> None:
+    def _apply_callbacks(
+        self, specs: CallbackSpecList, bindings: tuple[CallbackBinding, ...]
+    ) -> None:
+        self.has_inline_callbacks = True
         for binding in bindings:
             spec = CallbackSpec(
                 binding.func,
@@ -652,18 +673,42 @@ class _BlueprintCompiler:
             specs._add(spec, group=binding.group)
 
     def _assign_order_and_initials(self, parent: State, order: int = 1) -> None:
-        for state in parent.states:
+        children = (
+            parent.states._states.values() if isinstance(parent.states, States) else parent.states
+        )
+        declared: list[State] = []
+        first_child: "State | None" = None
+        for state in children:
+            if first_child is None:
+                first_child = state
             state.document_order = order
             order += 1
             if state.states:
                 self._assign_order_and_initials(state, order)
+            if state._is_declared_initial:
+                declared.append(state)
 
-        if parent.parallel:
+        if parent._parallel:
             return
 
-        declared = [s for s in parent.states if s._is_declared_initial]
-        explicit = [t for t in parent.transitions if t.initial]
+        explicit = [t for t in parent.transitions.transitions if t.initial]
+        if self._resolve_explicit_or_empty_initial(parent, declared, explicit):
+            return
 
+        initial = declared[0] if declared else first_child
+        assert initial is not None
+        initial._initial = True
+        transition = Transition._compiled(parent, initial, initial=True)
+        if not parent._is_root:
+            self.transition_owners[id(transition._specs)] = parent
+        parent.transitions.transitions.append(transition)
+
+    def _resolve_explicit_or_empty_initial(
+        self,
+        parent: State,
+        declared: list[State],
+        explicit: list[Transition],
+    ) -> bool:
         if len(explicit) > 1:
             raise InvalidDefinition(
                 _("State '{0}' has more than one initial transition.").format(parent.id)
@@ -684,16 +729,8 @@ class _BlueprintCompiler:
             )
         if explicit:
             self._validate_explicit_initial_history(parent, explicit[0])
-            return
-        if not declared and not parent._is_root and self.blueprint.allow_empty_regions:
-            return
-
-        initial = declared[0] if declared else parent.states[0]
-        initial._initial = True
-        transition = Transition(parent, initial, initial=True)
-        if not parent._is_root:
-            self.transition_owners[id(transition._specs)] = parent
-        parent.transitions.transitions.append(transition)
+            return True
+        return not declared and not parent._is_root and self.blueprint.allow_empty_regions
 
     @staticmethod
     def _validate_explicit_initial_history(parent: State, transition: Transition) -> None:
@@ -707,21 +744,23 @@ class _BlueprintCompiler:
                         ).format(parent.id, tgt.id)
                     )
 
-    def _validate(self, top_states: States, initial_state: State) -> None:
-        # 1. Final states must NEVER have outgoing transitions, at ANY level (SCXML & UML).
-        invalid_finals = [
-            state for state in self.states_map.values() if state._final and state.transitions
-        ]
-        if invalid_finals:
-            raise InvalidDefinition(
-                _("Cannot declare transitions from final state. Invalid state(s): {}").format(
-                    [s.id for s in invalid_finals]
+    def _validate(self, top_states: States, initial_state: State, has_top_final: bool) -> None:
+        smap_vals = self.states_map.values()
+        for state in smap_vals:
+            if state._final and state.transitions.transitions:
+                invalid_finals = [
+                    s.id for s in smap_vals if s._final and s.transitions.transitions
+                ]
+                raise InvalidDefinition(
+                    _("Cannot declare transitions from final state. Invalid state(s): {}").format(
+                        invalid_finals
+                    )
                 )
-            )
 
-        # 2. Disconnected states check (when enabled).
         if self.blueprint.validate_disconnected_states:
-            unreachable = disconnected_states(initial_state, self.states_map.values())
+            unreachable = disconnected_states(
+                initial_state, smap_vals, has_history=bool(self.history_map)
+            )
             if unreachable:
                 raise InvalidDefinition(
                     _(
@@ -731,21 +770,23 @@ class _BlueprintCompiler:
                     ).format([s.id for s in unreachable])
                 )
 
-        # 3. Trap states check (top-level non-final states without outgoing transitions).
         if self.blueprint.validate_trap_states:
-            trap_states = [
-                s for s in top_states if not s.final and not s.states and not s.transitions
-            ]
-            if trap_states:
-                raise InvalidDefinition(
-                    _(
-                        "All non-final states should have at least one outgoing transition. "
-                        "These states have no outgoing transition: {!r}"
-                    ).format([s.id for s in trap_states])
-                )
+            top_vals = top_states._states.values()
+            for s in top_vals:
+                if not s._final and not s.states and not s.transitions.transitions:
+                    trap_states = [
+                        st.id
+                        for st in top_vals
+                        if not st._final and not st.states and not st.transitions.transitions
+                    ]
+                    raise InvalidDefinition(
+                        _(
+                            "All non-final states should have at least one outgoing transition. "
+                            "These states have no outgoing transition: {!r}"
+                        ).format(trap_states)
+                    )
 
-        # 4. Reachability to final states (when final states exist at top level).
-        if self.blueprint.validate_final_reachability and any(s.final for s in top_states):
+        if self.blueprint.validate_final_reachability and has_top_final:
             no_path = list(states_without_path_to_final_states(top_states))
             if no_path:
                 raise InvalidDefinition(
@@ -765,13 +806,20 @@ class _BlueprintCompiler:
             self._setup_and_seal_node(hist)
 
     def _setup_and_seal_node(self, node: State) -> None:
-        node._setup()
         node._sealed = True
         specs = node._specs
         specs._sealed = True
         specs._owner = node
+        if specs._items:
+            node._setup()
+        else:
+            specs._pending_setup = node._setup
         for t in node.transitions.transitions:
-            t._setup()
+            tspecs = t._specs
+            if tspecs._items:
+                t._setup()
+            else:
+                tspecs._pending_setup = t._setup
         for child in node.states:
             self._setup_and_seal_node(child)
         for hist in node.history:

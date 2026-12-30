@@ -108,3 +108,154 @@ class EventData:
         kwargs["source"] = self.source
         kwargs["target"] = self.target
         return kwargs
+
+
+EMPTY_KWARGS: dict[str, Any] = {}
+
+BASE_DI_ATTRS: frozenset[str] = frozenset(
+    {
+        "machine",
+        "model",
+        "event",
+        "transition",
+        "state",
+        "source",
+        "target",
+    }
+)
+
+CONFIG_DI_ATTRS: frozenset[str] = frozenset(
+    {
+        "previous_configuration",
+        "new_configuration",
+    }
+)
+
+
+class DispatchContext:
+    """Reusable per-engine step context for compiled dependency-injection callbacks.
+
+    Materializes :class:`TriggerData` and :class:`EventData` lazily only when a
+    callback requests ``event_data`` or ``**kwargs``.
+    """
+
+    __slots__ = (
+        "machine",
+        "model",
+        "event",
+        "event_str",
+        "transition",
+        "state",
+        "source",
+        "target",
+        "args",
+        "kwargs",
+        "previous_configuration",
+        "new_configuration",
+        "has_configs",
+        "trigger_data",
+        "_event_data",
+    )
+
+    def __init__(self, machine: "StateChart") -> None:
+        self.machine: "StateChart" = machine
+        self.model: Any = machine.model
+        self.event: "Event | None" = None
+        self.event_str: "str | None" = None
+        self.transition: Any = None
+        self.state: Any = None
+        self.source: Any = None
+        self.target: Any = None
+        self.args: tuple[Any, ...] = ()
+        self.kwargs: dict[str, Any] = EMPTY_KWARGS
+        self.previous_configuration: Any = None
+        self.new_configuration: Any = None
+        self.has_configs: bool = False
+        self.trigger_data: "TriggerData | None" = None
+        self._event_data: "EventData | None" = None
+
+    def set_payload(
+        self,
+        event: "Event",
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> None:
+        self.event = event
+        self.event_str = event.id
+        self.args = args
+        self.kwargs = kwargs
+        self.trigger_data = None
+        self._event_data = None
+        self.has_configs = False
+
+    def reset_payload(self) -> None:
+        self.event = None
+        self.event_str = None
+        self.args = ()
+        self.kwargs = EMPTY_KWARGS
+        self.trigger_data = None
+        self._event_data = None
+        self.previous_configuration = None
+        self.new_configuration = None
+        self.has_configs = False
+
+    def set_from_trigger(self, td: TriggerData) -> None:
+        ev = td.event
+        self.event = ev
+        self.event_str = str(ev) if ev is not None else None
+        self.args = td.args
+        self.kwargs = td.kwargs
+        self.trigger_data = td
+        self._event_data = None
+        self.has_configs = False
+
+    def set_transition(
+        self,
+        transition: "Transition",
+        *,
+        target: "State | None" = None,
+        source: "State | None" = None,
+    ) -> None:
+        self.transition = transition
+        st = transition.source
+        src = st
+        tgt = transition.target
+        if target is not None:
+            st = target
+            tgt = target
+        if source is not None:
+            st = source
+            src = source
+        self.state = st
+        self.source = src
+        self.target = tgt
+        if self._event_data is not None:
+            self._event_data = None
+
+    def get_trigger_data(self) -> TriggerData:
+        td = self.trigger_data
+        if td is None:
+            ev = self.event
+            if ev is not None:
+                td = ev.build_trigger(*self.args, machine=self.machine, **self.kwargs)
+            else:
+                td = TriggerData(self.machine, event=None, args=self.args, kwargs=self.kwargs)
+            self.trigger_data = td
+        return td
+
+    def get_event_data(self) -> EventData:
+        ed = self._event_data
+        if ed is None:
+            ed = EventData(trigger_data=self.get_trigger_data(), transition=self.transition)
+            ed.state = self.state
+            ed.source = self.source
+            ed.target = self.target
+            self._event_data = ed
+        return ed
+
+    def build_extended_kwargs(self) -> dict[str, Any]:
+        kw: dict[str, Any] = self.get_event_data().extended_kwargs
+        if self.has_configs:
+            kw["previous_configuration"] = self.previous_configuration
+            kw["new_configuration"] = self.new_configuration
+        return kw

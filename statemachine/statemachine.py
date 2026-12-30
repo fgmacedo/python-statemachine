@@ -7,6 +7,7 @@ from typing import Any
 from typing import Generic
 from typing import TypeVar
 from typing import cast
+from weakref import ref
 
 from statemachine.orderedset import OrderedSet
 
@@ -30,6 +31,7 @@ from .exceptions import InvalidDefinition
 from .exceptions import InvalidStateValue
 from .exceptions import StateMachineError
 from .exceptions import TransitionNotAllowed
+from .factory import _CONVENTION_PREFIXES
 from .factory import _PROTECTED_API_ATTRS
 from .factory import StateMachineMetaclass
 from .graph import iterate_root_states_and_transitions
@@ -253,24 +255,29 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
     def _build_configuration(self) -> Configuration:
         """Create InstanceState entries and return a new Configuration."""
+        cls = type(self)
+        smap = cls.states_map
+        events = cls._events
         instance_states: dict[Any, Any] = {}
         inst_dict: dict[str, Any] = object.__getattribute__(self, "__dict__")
-        events = self.__class__._events
-        for state in self.states_map.values():
-            ist = InstanceState(state, self, instance_states)
-            instance_states[state.value] = ist
-            if state.id not in events and state.id not in _PROTECTED_API_ATTRS:
-                inst_dict[state.id] = ist
-        state_aliases = self.__class__._state_aliases
+        machine_ref = ref(self)
+        from_ref = InstanceState._from_ref
+        for val, state in smap.items():
+            ist = from_ref(state, machine_ref, instance_states)
+            instance_states[val] = ist
+            sid = state._id
+            if sid not in events and sid not in _PROTECTED_API_ATTRS:
+                inst_dict[sid] = ist
+        state_aliases = cls._state_aliases
         if state_aliases:
             for alias, state in state_aliases.items():
                 if alias not in events and alias not in _PROTECTED_API_ATTRS:
                     inst_dict[alias] = instance_states[state.value]
         return Configuration(
             instance_states=instance_states,
-            model=self.model,
-            state_field=self.state_field,
-            states_map=self.states_map,
+            model=inst_dict["model"],
+            state_field=inst_dict["state_field"],
+            states_map=smap,
         )
 
     def activate_initial_state(self) -> Any:
@@ -362,14 +369,17 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
                 setattr(target, event, event)
 
     def _add_listener(self, listeners: "Listeners", allowed_references: SpecReference = SPECS_ALL):
+        cls = type(self)
+        if "_all_conventional_names" not in cls.__dict__:
+            cls._build_callback_index()
         registry = self._callbacks
-        for _owner, spec, executor_key in self._non_convention_specs:
+        for _owner, spec, executor_key in cls._non_convention_specs:
             if spec.reference in allowed_references:
                 listeners.resolve_single(spec, executor_key, registry)
 
-        matched_names = listeners.all_attrs & self._all_conventional_names
+        matched_names = listeners.all_attrs & cls._all_conventional_names
         if matched_names:
-            specs_by_conv = self._specs_by_convention
+            specs_by_conv = cls._specs_by_convention
             if len(matched_names) == 1:
                 (only_name,) = matched_names
                 for _idx, spec, executor_key in specs_by_conv[only_name]:
@@ -388,19 +398,19 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
     def _register_callbacks(self, listeners: list[object], check_names: bool = True):
         cls = type(self)
-        if "_all_conventional_names" not in cls.__dict__:
-            cls._build_callback_index()
-
         inst_dict: dict[str, Any] = object.__getattribute__(self, "__dict__")
         if (
-            not cls._has_class_callbacks
+            not cls._class_has_callbacks()
             and not listeners
             and type(self.model) is Model
             and len(self.model.__dict__) == 1
             and self.state_field == "state"
-            and inst_dict.keys().isdisjoint(cls._all_conventional_names)
+            and not any(k.startswith(_CONVENTION_PREFIXES) for k in inst_dict)
         ):
             return
+
+        if "_all_conventional_names" not in cls.__dict__:
+            cls._build_callback_index()
 
         tail_listeners = (
             Listener.from_obj(self.model, skip_attrs={self.state_field}),
@@ -659,14 +669,12 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
                 if len(bound_events) < 256:
                     bound_events[event_instance.id] = event_instance
             if (
-                not args
-                and not kwargs
-                and send_id is None
+                send_id is None
                 and not event_instance.delay
                 and not event_instance.internal
                 and self._engine._is_sync
             ):
-                return self._engine.dispatch_external(event_instance)  # type: ignore[union-attr]
+                return self._engine.dispatch_external(event_instance, args, kwargs)  # type: ignore[union-attr]
         else:
             event_instance = BoundEvent.for_machine(self, event, delay=delay, internal=internal)
         result = event_instance(*args, send_id=send_id, **kwargs)

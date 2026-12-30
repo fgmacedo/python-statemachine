@@ -138,6 +138,14 @@ class AsyncEngine(BaseEngine):
                 if cond_exec is not None:
                     return await cond_exec.async_all_noargs(ev_str, self._on_error_handler())
                 return True
+            ctx = self._ensure_ctx()
+            ctx.set_from_trigger(trigger_data)
+            ctx.set_transition(transition)
+            if val_exec is not None:
+                await val_exec.async_call_ctx(ctx, None)
+            if cond_exec is not None:
+                return await cond_exec.async_all_ctx(ctx, self._on_error_handler())
+            return True
 
         args, kwargs = await self._get_args_kwargs(transition, trigger_data)
         on_error = self._on_error_handler()
@@ -215,6 +223,19 @@ class AsyncEngine(BaseEngine):
                 if executor.can_async_call_noargs:
                     result += await executor.async_call_noargs(ev_str, on_error)
                     continue
+                ctx = self._ensure_ctx()
+                ctx.set_from_trigger(trigger_data)
+                target = transition.target if set_target_as_state else None
+                ctx.set_transition(transition, target=target)
+                if kwargs_extra:
+                    ctx.previous_configuration = kwargs_extra.get("previous_configuration")
+                    ctx.new_configuration = kwargs_extra.get("new_configuration")
+                    ctx.has_configs = True
+                try:
+                    result += await executor.async_call_ctx(ctx, on_error)
+                finally:
+                    ctx.has_configs = False
+                continue
             target = transition.target if set_target_as_state else None
             args, kwargs = await self._get_args_kwargs(
                 transition,
@@ -254,6 +275,10 @@ class AsyncEngine(BaseEngine):
                 return []
             if executor.can_async_call_noargs:
                 return await executor.async_call_noargs(ev_str, on_error)
+            ctx = self._ensure_ctx()
+            ctx.set_from_trigger(trigger_data)
+            ctx.set_transition(transition, target=target, source=source)
+            return await executor.async_call_ctx(ctx, on_error)
         args, kwargs = await self._get_args_kwargs(
             transition, trigger_data, target=target, source=source
         )

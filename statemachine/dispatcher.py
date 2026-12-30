@@ -13,8 +13,11 @@ from .callbacks import SPECS_ALL
 from .callbacks import SpecReference
 from .callbacks import allways_true
 from .event import Event
+from .event_data import BASE_DI_ATTRS
+from .event_data import CONFIG_DI_ATTRS
 from .exceptions import InvalidDefinition
 from .i18n import _
+from .signature import CompiledContextPlan
 from .signature import SignatureAdapter
 from .signature import returns_coroutine
 from .spec_parser import UnsupportedExpression
@@ -290,41 +293,78 @@ class Listeners:
             yield from attr_matches
 
 
+class _CompiledCallback:
+    __slots__ = (
+        "_fn",
+        "_plan",
+        "__name__",
+        "_doc",
+        "is_coroutine",
+        "_raw_noargs",
+        "_raw_async_noargs",
+        "unique_key",
+    )
+
+    def __init__(self, fn: Callable, plan: CompiledContextPlan, is_coroutine: bool) -> None:
+        self._fn = fn
+        self._plan = plan
+        meta = fn.func if isinstance(fn, partial) else fn
+        self.__name__ = meta.__name__
+        self._doc = meta.__doc__
+        self.is_coroutine = is_coroutine
+        if plan.is_noargs:
+            self._raw_noargs: "Callable[[], Any] | None" = None if is_coroutine else fn
+            self._raw_async_noargs: "Callable[[], Any] | None" = fn if is_coroutine else None
+        else:
+            self._raw_noargs = None
+            self._raw_async_noargs = None
+        self.unique_key: str = ""
+
+    @property
+    def __doc__(self) -> Any:  # type: ignore[override]
+        return self._doc
+
+    def __call__(self, /, *args: Any, **kwargs: Any) -> Any:
+        return self._plan.direct_invoker(self._fn, args, kwargs)
+
+
+def _invoke_attr(cb: "_AttrCallback", _ctx: Any) -> Any:
+    return cb._getter(cb._obj)
+
+
+class _AttrCallback:
+    __slots__ = (
+        "_getter",
+        "_obj",
+        "__name__",
+        "is_coroutine",
+        "_raw_noargs",
+        "_raw_async_noargs",
+        "unique_key",
+    )
+
+    _ctx_invoker = staticmethod(_invoke_attr)
+
+    def __init__(self, attribute: str, obj: Any, is_coroutine: bool = False) -> None:
+        getter = attrgetter(attribute)
+        self._getter = getter
+        self._obj = obj
+        self.__name__ = attribute
+        self.is_coroutine = is_coroutine
+        self._raw_noargs: "Callable[[], Any] | None" = (
+            None if is_coroutine else partial(getter, obj)
+        )
+        self._raw_async_noargs: "Callable[[], Any] | None" = None
+        self.unique_key: str = ""
+
+    def __call__(self, /, *args: Any, **kwargs: Any) -> Any:
+        return self._getter(self._obj)
+
+
 def callable_method(a_callable) -> Callable:
     sig = SignatureAdapter.from_callable(a_callable)
-    bind_call = sig.bind_call
-
-    metadata_to_copy = a_callable.func if isinstance(a_callable, partial) else a_callable
-
-    if sig.is_coroutine:
-        if sig.parameters:
-
-            async def signature_adapter(*args: Any, **kwargs: Any) -> Any:  # pyright: ignore[reportRedeclaration]
-                call_args, call_kwargs = bind_call(args, kwargs)
-                return await a_callable(*call_args, **call_kwargs)
-        else:
-
-            async def signature_adapter(*args: Any, **kwargs: Any) -> Any:  # pyright: ignore[reportRedeclaration]
-                return await a_callable()
-
-            signature_adapter._raw_async_noargs = a_callable  # type: ignore[attr-defined]
-    elif sig.parameters:
-
-        def signature_adapter(*args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
-            call_args, call_kwargs = bind_call(args, kwargs)
-            return a_callable(*call_args, **call_kwargs)
-    else:
-
-        def signature_adapter(*args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
-            return a_callable()
-
-        signature_adapter._raw_noargs = a_callable  # type: ignore[attr-defined]
-
-    signature_adapter.__name__ = metadata_to_copy.__name__
-    signature_adapter.__doc__ = metadata_to_copy.__doc__
-    signature_adapter.is_coroutine = sig.is_coroutine  # type: ignore[attr-defined]
-
-    return signature_adapter
+    plan = sig.compile_context_plan(BASE_DI_ATTRS, CONFIG_DI_ATTRS, "event_data")
+    return _CompiledCallback(a_callable, plan, sig.is_coroutine)
 
 
 def _class_attr(cls: type, name: str) -> Any:
@@ -342,16 +382,7 @@ def is_async_property(obj, name: str) -> bool:
 
 
 def attr_method(attribute, obj, is_coroutine: bool = False) -> Callable:
-    getter = attrgetter(attribute)
-
-    def method(*args, **kwargs):
-        return getter(obj)
-
-    method.__name__ = attribute
-    method.is_coroutine = is_coroutine  # type: ignore[attr-defined]
-    if not is_coroutine:
-        method._raw_noargs = partial(getter, obj)  # type: ignore[attr-defined]
-    return method
+    return _AttrCallback(attribute, obj, is_coroutine=is_coroutine)
 
 
 def event_method(func) -> Callable:
