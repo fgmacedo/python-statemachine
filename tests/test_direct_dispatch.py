@@ -1167,6 +1167,7 @@ class TestPublicContractRegressions:
         await int_stopper_task
         assert sm_int.turns == 3
 
+    @pytest.mark.skipif(not hasattr(inspect, "markcoroutinefunction"), reason="Python 3.12+")
     async def test_marked_coroutine_guard_returning_future_is_awaited(self):
         def guard_future_false():
             fut = asyncio.get_running_loop().create_future()
@@ -1222,6 +1223,33 @@ class TestPublicContractRegressions:
         await sm_prep.activate_initial_state()
         await sm_prep.send("blocked")
         assert sm_prep.current_state_value == "s1"
+
+    async def test_compiled_callback_coroutine_wrapper_awaits_future_across_versions(self):
+        from statemachine.context_plan import compile_context_plan
+        from statemachine.dispatcher import _CompiledCallback
+        from statemachine.event_data import DispatchContext
+        from statemachine.signature import SignatureAdapter
+
+        def make_false_future():
+            fut = asyncio.get_running_loop().create_future()
+            fut.set_result(False)
+            return fut
+
+        def make_immediate_false():
+            return False
+
+        sig_f = SignatureAdapter.from_callable(make_false_future)
+        cb_f = _CompiledCallback(make_false_future, compile_context_plan(sig_f), is_coroutine=True)
+        ctx = DispatchContext(FlatToggle())
+        assert await cb_f._ctx_invoker(make_false_future, ctx) is False
+        assert await cb_f() is False
+
+        sig_i = SignatureAdapter.from_callable(make_immediate_false)
+        cb_i = _CompiledCallback(
+            make_immediate_false, compile_context_plan(sig_i), is_coroutine=True
+        )
+        assert cb_i._ctx_invoker(make_immediate_false, ctx) is False
+        assert cb_i() is False
 
     @staticmethod
     def _build_concurrent_subclasses(mixin_cls: type, count: int) -> list[type[StateChart]]:
