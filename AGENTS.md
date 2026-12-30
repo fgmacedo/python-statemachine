@@ -162,6 +162,24 @@ timeout 120 uv run pytest -n 4
 
 Testes normally run under 60s (~40s on average), so take a closer look if they take longer, it can be a regression.
 
+### Performance regression checks
+
+Two mechanisms guard runtime, instantiation, and compilation hot paths against accidental regressions (especially when evolving SCXML or `UMLStateMachine` / PSSM semantics):
+
+1. **Deterministic call-budget and scaling gates (`tests/test_performance_guards.py`):** run automatically in every `pytest` and `pre-commit` invocation. They enforce per-operation package call-count ceilings (flat, DI + payload, compound, parallel, `UMLStateMachine`, and `AsyncEngine` with zero event-loop `call_soon` yields), lazy queue/spec invariants, and linear $O(N)$ scaling of `compile_blueprint` and MRO subclassing. Never raise a ceiling in `tests/test_performance_guards.py` without measuring and justifying why the extra calls are required.
+2. **Base-vs-HEAD microbenchmark comparison (`tests/test_profiling.py` + `scripts/bench_compare.py`):** whenever modifying `engines/`, `compiler.py`, `execution_plan.py`, `context_plan.py`, `callbacks.py`, `blueprint.py`, `factory.py`, `configuration.py`, or `UMLStateMachine` behavior, compare `tests/test_profiling.py` against `main` locally before opening a PR (CI also publishes the comparison table and `::warning::` annotations in `--warn-only` mode on pull requests so shared runner noise does not cause flaky failures):
+
+```bash
+# On main checkout (or base commit)
+uv run pytest tests/test_profiling.py --benchmark-only --benchmark-disable-gc --benchmark-json=/tmp/bench-main.json
+
+# On feature branch / worktree
+uv run pytest tests/test_profiling.py --benchmark-only --benchmark-disable-gc --benchmark-json=/tmp/bench-head.json
+
+# Fail if any benchmark regresses by more than 20%
+uv run python scripts/bench_compare.py /tmp/bench-main.json /tmp/bench-head.json --max-regression 1.20
+```
+
 ### Debug logging
 
 `log_cli_level` defaults to `WARNING` in `pyproject.toml`. The engine caches a no-op

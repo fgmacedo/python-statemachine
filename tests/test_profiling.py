@@ -1,3 +1,4 @@
+import asyncio
 import weakref
 
 import pytest
@@ -6,6 +7,7 @@ from statemachine.io import create_machine_class_from_definition
 from statemachine import HistoryState
 from statemachine import State
 from statemachine import StateChart
+from statemachine import UMLStateMachine
 
 # ---------------------------------------------------------------------------
 # Machines under test
@@ -152,6 +154,86 @@ class ManyTransitionsSC(StateChart):
     reset = s2.to(s1) | s3.to(s1) | s4.to(s1) | s5.to(s1)
 
 
+class DIPayloadSC(StateChart):
+    idle = State(initial=True)
+    charged = State()
+
+    charge = idle.to(charged, cond="can_charge", on="apply_charge") | charged.to(
+        idle, cond="can_charge", on="apply_charge"
+    )
+
+    def can_charge(self, amount, state):
+        return amount > 0 and state is not None
+
+    def apply_charge(self, amount, source, target, currency="BRL"):
+        return (amount, source.id, target.id, currency)
+
+
+class EventlessChainSC(StateChart):
+    s0 = State(initial=True)
+    s1 = State()
+    s2 = State()
+    s3 = State()
+
+    trigger = s0.to(s1)
+    s1.to(s2, cond="ready")
+    s2.to(s3, cond="ready")
+    reset = s3.to(s0)
+
+    def ready(self):
+        return True
+
+
+class UMLWorkflowSC(UMLStateMachine):
+    class active(State.Compound, initial=True):
+        draft = State(initial=True)
+        review = State()
+        advance = draft.to(review) | review.to(draft)
+
+    complete = active.review.to(active)
+    archived = State()
+    archive = active.to(archived)
+    reopen = archived.to(active)
+
+
+class UMLOrthogonalSC(UMLStateMachine):
+    class processing(State.Parallel, initial=True):
+        class payment(State.Compound):
+            p_wait = State(initial=True)
+            p_ok = State()
+            pay_step = p_wait.to(p_ok) | p_ok.to(p_wait)
+
+        class fulfillment(State.Compound):
+            f_wait = State(initial=True)
+            f_ok = State()
+            pack_step = f_wait.to(f_ok) | f_ok.to(f_wait)
+
+
+class AsyncWorkflowSC(StateChart):
+    idle = State(initial=True)
+    busy = State()
+
+    toggle = idle.to(busy) | busy.to(idle)
+
+    async def on_toggle(self):
+        return True
+
+
+class AsyncDIPayloadSC(StateChart):
+    idle = State(initial=True)
+    busy = State()
+
+    dispatch = idle.to(busy, cond="is_allowed", on="process") | busy.to(
+        idle, cond="is_allowed", on="process"
+    )
+
+    def is_allowed(self, amount, state):
+        return amount > 0 and state is not None
+
+    async def process(self, amount, source, target, currency="BRL"):
+        return (amount, source.id, target.id, currency)
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -293,6 +375,26 @@ class TestEventPerformance:
 
         benchmark.pedantic(cycle, rounds=10, iterations=500)
 
+    def test_di_payload_cycle(self, benchmark):
+        """Dependency-injected guard and action with positional and keyword payloads."""
+        sm = DIPayloadSC()
+
+        def cycle():
+            sm.charge(50, currency="USD")
+            sm.charge(50, currency="BRL")
+
+        benchmark.pedantic(cycle, rounds=10, iterations=500)
+
+    def test_eventless_chain(self, benchmark):
+        """Automatic eventless macrostep chain with guard evaluation."""
+        sm = EventlessChainSC()
+
+        def cycle():
+            sm.trigger()
+            sm.reset()
+
+        benchmark.pedantic(cycle, rounds=10, iterations=250)
+
 
 # ---------------------------------------------------------------------------
 # Benchmark: class creation, inheritance, and IO factory
@@ -397,3 +499,94 @@ class TestClassCreationPerformance:
 
     def test_io_dict_3_states(self, benchmark):
         benchmark.pedantic(_make_io_dict_class, rounds=10, iterations=200)
+
+    def test_uml_class_compound(self, benchmark):
+        def make_uml_class():
+            class UMLBench(UMLStateMachine):
+                class phase(State.Compound, initial=True):
+                    step_a = State(initial=True)
+                    step_b = State()
+                    advance = step_a.to(step_b)
+
+                finish = phase.step_b.to(phase)
+                done = State(final=True)
+                close = phase.to(done)
+
+            return UMLBench
+
+        benchmark.pedantic(make_uml_class, rounds=10, iterations=100)
+
+
+@pytest.mark.slow()
+class TestUMLPerformance:
+    """Benchmark UMLStateMachine setup, enclosing-target completion, and orthogonal regions."""
+
+    def test_uml_setup(self, benchmark):
+        benchmark.pedantic(UMLWorkflowSC, rounds=10, iterations=500)
+
+    def test_uml_enclosing_completion(self, benchmark):
+        sm = UMLWorkflowSC()
+
+        def cycle():
+            sm.advance()
+            sm.complete()
+            sm.archive()
+            sm.reopen()
+
+        benchmark.pedantic(cycle, rounds=10, iterations=250)
+
+    def test_uml_orthogonal_regions(self, benchmark):
+        sm = UMLOrthogonalSC()
+
+        def cycle():
+            sm.pay_step()
+            sm.pack_step()
+            sm.pay_step()
+            sm.pack_step()
+
+        benchmark.pedantic(cycle, rounds=10, iterations=250)
+
+
+@pytest.mark.slow()
+class TestAsyncPerformance:
+    """Benchmark native AsyncEngine transitions with and without dependency-injected payloads."""
+
+    def test_async_flat_cycle(self, benchmark):
+        loop = asyncio.new_event_loop()
+        try:
+
+            async def setup() -> AsyncWorkflowSC:
+                instance = AsyncWorkflowSC()
+                await instance.activate_initial_state()
+                return instance
+
+            sm = loop.run_until_complete(setup())
+
+            async def batch():
+                for _ in range(50):
+                    await sm.toggle()
+                    await sm.toggle()
+
+            benchmark.pedantic(lambda: loop.run_until_complete(batch()), rounds=10, iterations=1)
+        finally:
+            loop.close()
+
+    def test_async_di_payload_cycle(self, benchmark):
+        loop = asyncio.new_event_loop()
+        try:
+
+            async def setup() -> AsyncDIPayloadSC:
+                instance = AsyncDIPayloadSC()
+                await instance.activate_initial_state()
+                return instance
+
+            sm = loop.run_until_complete(setup())
+
+            async def batch():
+                for _ in range(50):
+                    await sm.dispatch(25, currency="USD")
+                    await sm.dispatch(25, currency="BRL")
+
+            benchmark.pedantic(lambda: loop.run_until_complete(batch()), rounds=10, iterations=1)
+        finally:
+            loop.close()
