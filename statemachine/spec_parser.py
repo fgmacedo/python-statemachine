@@ -8,7 +8,10 @@ from typing import Any
 
 replacements = {"!": "not ", "^": " and ", "v": " or "}
 
-pattern = re.compile(r"\!(?!=)|\^|\bv\b")
+pattern = re.compile(
+    r"""'''(?:\\.|(?!''').)*'''|\"\"\"(?:\\.|(?!\"\"\").)*\"\"\"|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\!(?!=)|\^|\bv\b""",
+    re.DOTALL,
+)
 
 comparison_repr = {
     operator.eq: "==",
@@ -51,7 +54,8 @@ def awaited_in_guard(value: Any) -> bool:
 def replace_operators(expr: str) -> str:
     # preprocess the expression adding support for classical logical operators
     def match_func(match):
-        return replacements[match.group(0)]
+        token = match.group(0)
+        return replacements.get(token, token)
 
     return pattern.sub(match_func, expr)
 
