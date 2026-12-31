@@ -617,9 +617,15 @@ class BaseEngine:
             if skip and history in skip:
                 continue
             if history.type.is_deep:
-                history_value = [s for s in self.sm.configuration if s.is_descendant(state)]
+                history_value = [
+                    getattr(s, "_state", s)
+                    for s in self.sm.configuration
+                    if s.is_descendant(state)
+                ]
             else:  # shallow history
-                history_value = [s for s in self.sm.configuration if s._parent == state]
+                history_value = [
+                    getattr(s, "_state", s) for s in self.sm.configuration if s._parent == state
+                ]
 
             self._debug(
                 "%s Saving '%s.%s' history state: '%s'",
