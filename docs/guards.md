@@ -227,9 +227,9 @@ True
 ```
 
 ```{tip}
-All condition expressions are validated when the `StateChart` class is
-created. Invalid attribute names raise `InvalidDefinition` immediately,
-helping you catch typos early.
+All condition expressions are resolved and validated when the `StateChart`
+instance is initialized, before any event is processed. Invalid attribute
+names raise `InvalidDefinition` at that point, helping you catch typos early.
 ```
 
 #### Syntax elements
@@ -250,6 +250,40 @@ listeners. They can point to properties, attributes, or methods:
 **Comparison operators:**
 
 `>`, `>=`, `==`, `!=`, `<`, `<=`
+
+**State checks:** `In("state_id")` is true while that state is active. With more
+than one id, `In("a", "b")` is true only when **all** of them are active. It takes one
+or more state ids, written as string literals; anything else raises `InvalidDefinition`.
+It combines with the other operators, which is useful to coordinate parallel regions:
+
+```py
+>>> class Launch(StateChart):
+...     class systems(State.Parallel):
+...         class engine(State.Compound):
+...             cold = State(initial=True)
+...             hot = State()
+...             heat = cold.to(hot)
+...         class crew(State.Compound):
+...             boarding = State(initial=True)
+...             seated = State()
+...             board = boarding.to(seated)
+...     orbit = State(final=True)
+...
+...     launch = systems.to(orbit, cond='In("hot", "seated") and not is_aborted')
+...
+...     is_aborted = False
+
+>>> sm = Launch()
+>>> sm.send("heat")
+>>> [e.id for e in sm.enabled_events() if e.id == "launch"]
+[]
+
+>>> sm.send("board")
+>>> sm.send("launch")
+>>> "orbit" in sm.configuration_values
+True
+
+```
 
 **Parentheses** control evaluation order:
 

@@ -96,3 +96,15 @@ def test_should_not_mask_errors_raised_while_resolving_names():
     model = Model()
     with pytest.raises(ValueError, match="the model is not configured"):
         AnyConditionSM(model)
+
+
+@pytest.mark.parametrize("cond", ["In(s2)", "In(state_id='s2')", "In()"])
+def test_should_raise_invalid_definition_on_invalid_in_call(cond):
+    class InvalidInCallSM(StateChart):
+        s1 = State(initial=True)
+        s2 = State(final=True)
+
+        go = s1.to(s2, cond=cond)
+
+    with pytest.raises(InvalidDefinition, match="Failed to parse boolean expression"):
+        InvalidInCallSM()
