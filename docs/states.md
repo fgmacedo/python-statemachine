@@ -360,6 +360,52 @@ active at runtime.
 ```
 
 
+(state-equality)=
+
+## State identity and equality
+
+The `value` of a state identifies it in the whole statechart, and two states are equal when
+their values are equal. The `id` and the `name` do not count, so states that share an `id` in
+different regions are different states, as long as each one has its own `value`:
+
+```py
+>>> class Office(StateChart):
+...     class open(State.Parallel, initial=True):
+...         class printer(State.Compound):
+...             idle = State(value="printer_idle", initial=True)
+...             busy = State(value="printer_busy")
+...             print_page = idle.to(busy)
+...         class scanner(State.Compound):
+...             idle = State(value="scanner_idle", initial=True)
+...             busy = State(value="scanner_busy")
+...             scan_page = idle.to(busy)
+
+>>> Office.open.printer.idle == Office.open.scanner.idle
+False
+
+>>> sm = Office()
+>>> sm.send("scan_page")
+>>> sorted(sm.configuration_values)
+['open', 'printer', 'printer_idle', 'scanner', 'scanner_busy']
+
+```
+
+The same state seen through the class, an instance or a subclass is equal, and a state is also
+equal to its raw value, with the same hash:
+
+```py
+>>> sm.open.printer.idle == Office.open.printer.idle
+True
+
+>>> "printer_idle" in sm.configuration
+True
+
+```
+
+A state that is not part of a statechart yet and has no `value` is equal only to itself, and a
+history state is never equal to a regular state.
+
+
 (states from enum types)=
 
 ## States from Enum types

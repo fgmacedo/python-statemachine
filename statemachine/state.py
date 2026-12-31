@@ -383,7 +383,6 @@ class State:
         "transitions",
         "_specs",
         "document_order",
-        "_hash",
         "enter",
         "exit",
         "invoke",
@@ -435,7 +434,6 @@ class State:
             validate_donedata_final(final)
             self._specs.add(donedata, group=CallbackGroup.ENTER, priority=CallbackPriority.INLINE)
         self.document_order = 0
-        self._hash = id(self)
         if self.states or self.history:
             self._init_states()
 
@@ -461,7 +459,6 @@ class State:
         self.transitions = TransitionList._from_list([])
         self._specs = CallbackSpecList._empty()
         self.document_order = 0
-        self._hash = hash((str(name), "__root__"))
         return self
 
     @classmethod
@@ -489,7 +486,6 @@ class State:
         self.transitions = TransitionList._from_list([])
         self._specs = CallbackSpecList._empty()
         self.document_order = 0
-        self._hash = hash((str(name), sid))
         if bp.extra_attrs:
             for attr_name, attr_val in bp.extra_attrs:
                 setattr(self, attr_name, attr_val)
@@ -539,17 +535,20 @@ class State:
     def __eq__(self, other):
         if self is other:
             return True
-        if self._is_root or (isinstance(other, State) and other._is_root):
+        value = self.value
+        if value is None or self._is_root:
             return False
-        return (
-            isinstance(other, State)
-            and self.name == other.name
-            and self.id == other.id
-            or (self.value == other)
-        )
+        if isinstance(other, State):
+            return (
+                bool(value == other.value)
+                and not other._is_root
+                and self.is_history == other.is_history
+            )
+        return bool(value == other)
 
     def __hash__(self):
-        return self._hash
+        value = self.value
+        return id(self) if value is None else hash(value)
 
     def _setup(self):
         specs = self._specs
@@ -606,7 +605,6 @@ class State:
             self.value = id
         if not self.name:
             self.name = humanize_id(self._id)
-        self._hash = hash((str(self.name), self._id))
 
         return self
 
@@ -708,7 +706,6 @@ class _NestedStateShell(State):
         self._token = token
         self.transitions = TransitionList._from_list([])
         self.document_order = 0
-        self._hash = id(self)
         if parent is not None:
             self._set_id(bp.id)
 
@@ -785,7 +782,6 @@ class InstanceState(State):
         self._state = state
         self._machine = ref(machine)
         self._instance_states = instance_states
-        self._hash = state._hash
         # No _init_states(): it would rebind the shared children's ``parent`` to this proxy.
 
     @classmethod
@@ -799,7 +795,6 @@ class InstanceState(State):
         self._state = state
         self._machine = machine_ref
         self._instance_states = instance_states
-        self._hash = state._hash
         return self
 
     def __getattr__(self, name: str):
@@ -815,7 +810,7 @@ class InstanceState(State):
         return self._state == other
 
     def __hash__(self):
-        return self._hash
+        return hash(self._state.value)
 
     def __repr__(self):
         return repr(self._state)
@@ -825,7 +820,6 @@ class InstanceState(State):
         copied._state = self._state
         copied._machine = self._machine
         copied._instance_states = self._instance_states
-        copied._hash = self._hash
         return copied
 
     @property
