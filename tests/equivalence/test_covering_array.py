@@ -12,19 +12,22 @@ native JSON IO.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import json
 import pickle
 from typing import Any
 
 import pytest
+from statemachine.io import load as io_load
 
 from statemachine import State
 from statemachine import StateChart
 from tests.equivalence.builders import CALLBACK_TIER_FACTORIES
 from tests.equivalence.builders import DICT_TOPOLOGIES
 from tests.equivalence.builders import FLAG_PROFILES
+from tests.equivalence.builders import FlagProfile
 from tests.equivalence.builders import build_action_sequence
 from tests.equivalence.builders import build_chart_class
-from tests.equivalence.builders import load_validated_json_chart
 from tests.equivalence.builders import make_instance_factory
 from tests.equivalence.covering_array import generate_covering_array
 from tests.equivalence.covering_array import verify_coverage
@@ -127,28 +130,24 @@ class TestOrthogonalCoveringArrayEquivalence:
         assert_snapshots_equal("sync_fast", fast_snaps, "async_engine", async_snaps, context=ctx)
 
         if boundary == "pickle_mid_run":
+            for snap in fast_snaps:
+                if snap.action.startswith("pickle:"):
+                    assert snap.trace_slice == (), (
+                        f"Unexpected callbacks during pickle ({ctx}): {snap.trace_slice!r}"
+                    )
             no_pickle_actions = [a for a in actions if a.kind is not ActionKind.PICKLE]
             plain_snaps = run_sync_sequence(
                 make_sync, no_pickle_actions, reference_mode=False, swap_model_factory=swap_fn
             )
-            pickled_non_meta = [s for s in fast_snaps if not s.action.startswith("pickle:")]
-            assert len(plain_snaps) == len(pickled_non_meta)
-            for p_snap, m_snap in zip(plain_snaps, pickled_non_meta, strict=True):
-                assert (
-                    p_snap.outcome_kind,
-                    p_snap.outcome,
-                    p_snap.configuration_values,
-                    p_snap.is_terminated,
-                    p_snap.history_values,
-                    p_snap.trace_slice,
-                ) == (
-                    m_snap.outcome_kind,
-                    m_snap.outcome,
-                    m_snap.configuration_values,
-                    m_snap.is_terminated,
-                    m_snap.history_values,
-                    m_snap.trace_slice,
-                ), f"Unpickled run diverged from plain run ({ctx}) at {p_snap.action}"
+            pickled_non_meta = [
+                dataclasses.replace(s, step_index=idx)
+                for idx, s in enumerate(
+                    s for s in fast_snaps if not s.action.startswith("pickle:")
+                )
+            ]
+            assert_snapshots_equal(
+                "plain_sync", plain_snaps, "pickled_sync", pickled_non_meta, context=ctx
+            )
 
 
 class _IoParityModel:
@@ -260,6 +259,201 @@ def _build_dsl_for_io_parity(topology: str, flags_name: str) -> type[StateChart]
     return ParDsl
 
 
+def _native_states_for_topology(topology: str, has_err: bool) -> dict[str, Any]:
+    if topology == "flat_self":
+        s1_t: list[dict[str, Any]] = [
+            {"event": "go", "target": "s2", "on": "record_on"},
+            {"event": "self_ext", "target": "s1", "on": "record_on"},
+            {"event": "self_int", "target": "s1", "internal": True, "on": "record_on"},
+            {"event": "noop_tl", "on": "record_on"},
+            {"event": "finish", "target": "done"},
+        ]
+        s2_t: list[dict[str, Any]] = [
+            {"event": "go", "target": "s1", "on": "record_on"},
+            {"event": "finish", "target": "done"},
+        ]
+        if has_err:
+            s1_t.append({"event": "error.execution", "target": "err", "on": "record_err"})
+            s2_t.append({"event": "error.execution", "target": "err", "on": "record_err"})
+        states: dict[str, Any] = {
+            "s1": {
+                "initial": True,
+                "enter": "record_enter",
+                "exit": "record_exit",
+                "transitions": s1_t,
+            },
+            "s2": {"enter": "record_enter", "exit": "record_exit", "transitions": s2_t},
+            "done": {"final": True, "enter": "record_enter"},
+        }
+        if has_err:
+            states["err"] = {
+                "enter": "record_enter",
+                "transitions": [{"event": "finish", "target": "done"}],
+            }
+        return states
+    if topology == "compound_deep":
+        return {
+            "outer": {
+                "initial": True,
+                "enter": "record_enter",
+                "exit": "record_exit",
+                "transitions": [
+                    {"event": "leave_outer", "target": "outside", "on": "record_on"},
+                    {"event": "finish", "target": "top_done"},
+                ],
+                "states": {
+                    "inner": {
+                        "initial": True,
+                        "enter": "record_enter",
+                        "exit": "record_exit",
+                        "transitions": [
+                            {"event": "done.state.inner", "target": "sibling", "on": "record_on"}
+                        ],
+                        "states": {
+                            "leaf_a": {
+                                "initial": True,
+                                "enter": "record_enter",
+                                "exit": "record_exit",
+                                "transitions": [
+                                    {"event": "step", "target": "leaf_b", "on": "record_on"},
+                                    {
+                                        "event": "to_empty",
+                                        "target": "empty_box",
+                                        "on": "record_on",
+                                    },
+                                ],
+                            },
+                            "leaf_b": {
+                                "enter": "record_enter",
+                                "exit": "record_exit",
+                                "transitions": [
+                                    {"event": "step", "target": "leaf_a", "on": "record_on"},
+                                    {
+                                        "event": "to_enclosing",
+                                        "target": "inner",
+                                        "on": "record_on",
+                                    },
+                                    {"event": "finish_inner", "target": "inner_done"},
+                                ],
+                            },
+                            "inner_done": {"final": True, "enter": "record_enter"},
+                        },
+                    },
+                    "empty_box": {
+                        "enter": "record_enter",
+                        "exit": "record_exit",
+                        "transitions": [
+                            {
+                                "event": "done.state.empty_box",
+                                "target": "sibling",
+                                "on": "record_on",
+                            }
+                        ],
+                        "states": {
+                            "eb_child": {
+                                "enter": "record_enter",
+                                "transitions": [{"event": "back_inner", "target": "inner"}],
+                            }
+                        },
+                    },
+                    "sibling": {
+                        "enter": "record_enter",
+                        "transitions": [
+                            {"event": "enter_eb", "target": "eb_child"},
+                            {"event": "back_inner", "target": "inner", "on": "record_on"},
+                        ],
+                    },
+                },
+            },
+            "outside": {
+                "enter": "record_enter",
+                "transitions": [
+                    {"event": "enter_deep", "target": "leaf_b", "on": "record_on"},
+                    {"event": "finish", "target": "top_done"},
+                ],
+            },
+            "top_done": {"final": True, "enter": "record_enter"},
+        }
+    if topology == "parallel_regions":
+        return {
+            "active": {
+                "initial": True,
+                "parallel": True,
+                "enter": "record_enter",
+                "exit": "record_exit",
+                "transitions": [
+                    {"event": "pause", "target": "idle", "on": "record_on"},
+                    {"event": "done.state.active", "target": "all_done", "on": "record_on"},
+                ],
+                "states": {
+                    "r1": {
+                        "states": {
+                            "a1": {
+                                "initial": True,
+                                "enter": "record_enter",
+                                "transitions": [
+                                    {"event": "step_both", "target": "a2", "on": "record_on"},
+                                    {"event": "fin_r1", "target": "a_done"},
+                                ],
+                            },
+                            "a2": {
+                                "enter": "record_enter",
+                                "transitions": [
+                                    {"event": "step_both", "target": "a1", "on": "record_on"},
+                                    {
+                                        "event": "to_enclosing_p",
+                                        "target": "active",
+                                        "on": "record_on",
+                                    },
+                                    {"event": "fin_r1", "target": "a_done"},
+                                ],
+                            },
+                            "a_done": {"final": True, "enter": "record_enter"},
+                        }
+                    },
+                    "r2": {
+                        "states": {
+                            "b1": {
+                                "initial": True,
+                                "enter": "record_enter",
+                                "transitions": [
+                                    {"event": "step_both", "target": "b2", "on": "record_on"},
+                                    {"event": "fin_r2", "target": "b_done"},
+                                ],
+                            },
+                            "b2": {
+                                "enter": "record_enter",
+                                "transitions": [
+                                    {"event": "step_both", "target": "b1", "on": "record_on"},
+                                    {"event": "fin_r2", "target": "b_done"},
+                                ],
+                            },
+                            "b_done": {"final": True, "enter": "record_enter"},
+                        }
+                    },
+                },
+            },
+            "idle": {
+                "enter": "record_enter",
+                "transitions": [
+                    {"event": "resume", "target": "active", "on": "record_on"},
+                    {"event": "finish", "target": "all_done"},
+                ],
+            },
+            "all_done": {"final": True, "enter": "record_enter"},
+        }
+    raise ValueError(f"Unsupported native JSON topology: {topology}")
+
+
+def _load_validated_json_chart(topology: str, profile: FlagProfile) -> type[StateChart]:
+    doc = {
+        "name": f"Json_{topology}_{profile.name}",
+        "options": profile.effective_flags(),
+        "states": _native_states_for_topology(topology, profile.has_error_handler),
+    }
+    return io_load(json.dumps(doc), format="json", validate=True)
+
+
 def _io_parity_actions(topology: str) -> list[StepAction]:
     events_by_topo = {
         "flat_self": ["self_int", "noop_tl", "self_ext", "go", "unknown_ev", "go", "finish"],
@@ -293,7 +487,7 @@ class TestFrontendEquivalence:
     def test_dsl_vs_validated_json_io(self, topology: str, flags_name: str):
         profile = FLAG_PROFILES[flags_name]
         dsl_cls = _build_dsl_for_io_parity(topology, flags_name)
-        json_cls = load_validated_json_chart(topology, profile)
+        json_cls = _load_validated_json_chart(topology, profile)
 
         actions = _io_parity_actions(topology)
         ctx = f"{topology}-{flags_name}"

@@ -3,7 +3,6 @@ host-Python boundary configurations."""
 
 from __future__ import annotations
 
-import json
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -12,7 +11,6 @@ from typing import Any
 from typing import cast
 
 from statemachine.io import create_machine_class_from_definition
-from statemachine.io import load as io_load
 from statemachine.orderedset import OrderedSet
 
 from statemachine import Event
@@ -123,52 +121,33 @@ class PrepareClassListener:
             rec.record("cls_lst_after", str(event), machine)
 
 
-def _init_trace(self: Any) -> None:
-    if not hasattr(self, "_trace"):
-        object.__setattr__(self, "_trace", TraceRecorder())
-    if not hasattr(self, "_auto_ready"):
-        object.__setattr__(self, "_auto_ready", False)
-    if not hasattr(self, "_dyn_added"):
-        object.__setattr__(self, "_dyn_added", False)
-    if not hasattr(self, "_flag_a"):
-        object.__setattr__(self, "_flag_a", True)
-    if not hasattr(self, "_flag_b"):
-        object.__setattr__(self, "_flag_b", False)
-
-
 def _flag_a(self: Any, allow: bool = True) -> bool:
-    _init_trace(self)
     _rec(self, "cond_a", allow)
-    return bool(allow) and self._flag_a
+    return bool(allow)
 
 
 def _flag_b(self: Any, block: bool = False) -> bool:
-    _init_trace(self)
     _rec(self, "cond_b", block)
-    return bool(block) or self._flag_b
+    return bool(block)
 
 
 def _auto_ready(self: Any) -> bool:
-    _init_trace(self)
-    return bool(self._auto_ready)
+    return bool(getattr(self, "_auto_ready", False))
 
 
 def _validate_ok(self: Any, reject: bool = False) -> None:
-    _init_trace(self)
     _rec(self, "val", reject)
     if reject:
         raise ValueError("validator_rejected")
 
 
 def _boom_before(self: Any, fail_phase: str = "on") -> None:
-    _init_trace(self)
     _rec(self, "boom_before", fail_phase)
     if fail_phase == "before":
         raise RuntimeError("boom_before")
 
 
 def _boom_on(self: Any, fail_phase: str = "on") -> str:
-    _init_trace(self)
     _rec(self, "boom_on", fail_phase)
     if fail_phase == "on":
         raise RuntimeError("boom_on")
@@ -176,20 +155,17 @@ def _boom_on(self: Any, fail_phase: str = "on") -> str:
 
 
 def _boom_after(self: Any, fail_phase: str = "on") -> None:
-    _init_trace(self)
     _rec(self, "boom_after", fail_phase)
     if fail_phase == "after":
         raise RuntimeError("boom_after")
 
 
 def _on_hist_default(self: Any) -> str:
-    _init_trace(self)
     _rec(self, "hist_default", "dh")
     return "hist_def"
 
 
 def _do_kick(self: Any, mode: str = "auto") -> str:
-    _init_trace(self)
     _rec(self, "kick", mode)
     if mode == "auto":
         object.__setattr__(self, "_auto_ready", True)
@@ -202,8 +178,7 @@ def _do_kick(self: Any, mode: str = "auto") -> str:
 
 
 def _on_enter_chained(self: Any) -> None:
-    _init_trace(self)
-    _rec(self, "enter_chained", self._auto_ready)
+    _rec(self, "enter_chained", getattr(self, "_auto_ready", False))
     object.__setattr__(self, "_auto_ready", False)
     res = self.raise_("internal_hop")
     if iscoroutine(res):
@@ -211,7 +186,6 @@ def _on_enter_chained(self: Any) -> None:
 
 
 def _on_error_handler(self: Any, error: Any = None) -> str:
-    _init_trace(self)
     _rec(self, "err_handled", type(error).__name__ if error is not None else "none")
     return "recovered_err"
 
@@ -219,7 +193,6 @@ def _on_error_handler(self: Any, error: Any = None) -> str:
 def _common_helpers() -> dict[str, Any]:
     """Shared picklable helper methods attached to every built chart class."""
     return {
-        "_init_trace": _init_trace,
         "flag_a": _flag_a,
         "flag_b": _flag_b,
         "auto_ready": _auto_ready,
@@ -1228,9 +1201,83 @@ TOPOLOGY_INITIAL_SET: dict[str, tuple[str, ...]] = {
 }
 
 
+_BASE_EVENTS_BY_TOPOLOGY: dict[
+    str, tuple[tuple[str, tuple[Any, ...], tuple[tuple[str, Any], ...]], ...]
+] = {
+    "flat_self": (
+        ("go", (), (("allow", False),)),
+        ("self_int", (), ()),
+        ("noop_tl", ("pos1",), (("bonus", 7),)),
+        ("self_ext", (), ()),
+        ("go", (), (("allow", True), ("val", 3))),
+        ("unknown_ev", (), ()),
+        ("go", (), (("allow", True), ("val", 4))),
+        ("boom", (), (("fail_phase", "on"),)),
+        ("finish", (), ()),
+        ("go", (), ()),
+    ),
+    "compound_deep": (
+        ("step", (), (("allow", False),)),
+        ("step", (), (("allow", True), ("val", 2))),
+        ("to_enclosing", (), ()),
+        ("to_empty", (), ()),
+        ("back_inner", (), ()),
+        ("leave_outer", (), ()),
+        ("enter_deep", (), ()),
+        ("finish_inner", (), ()),
+        ("boom", (), (("fail_phase", "on"),)),
+        ("finish", (), ()),
+    ),
+    "parallel_regions": (
+        ("step_r1", (), (("allow", False),)),
+        ("step_r1", (), (("allow", True), ("val", 5))),
+        ("to_enclosing_p", (), ()),
+        ("step_both", (), ()),
+        ("pause", (), ()),
+        ("resume", (), ()),
+        ("boom", (), (("fail_phase", "on"),)),
+        ("fin_r1", (), ()),
+        ("fin_r2", (), ()),
+        ("finish", (), ()),
+    ),
+    "history_shallow_deep": (
+        ("enter_dh", (), ()),
+        ("park", (), ()),
+        ("enter_sh", (), ()),
+        ("step", (), (("allow", False),)),
+        ("step", (), (("allow", True), ("val", 6))),
+        ("park", (), ()),
+        ("enter_dh", (), ()),
+        ("hop", (), ()),
+        ("restore_sh", (), ()),
+        ("boom", (), (("fail_phase", "on"),)),
+        ("finish", (), ()),
+    ),
+    "eventless_internal_wildcard": (
+        ("kick", (), (("allow", False),)),
+        ("kick", (), (("allow", True), ("mode", "auto"))),
+        ("sig.reset", (), ()),
+        ("kick", (), (("allow", True), ("mode", "raise"))),
+        ("unknown_ev", (), ()),
+        ("boom", (), (("fail_phase", "on"),)),
+        ("finish", (), ()),
+    ),
+    "compound_parallel_mix": (
+        ("advance", (), (("allow", False),)),
+        ("advance", (), (("allow", True), ("val", 9))),
+        ("to_wrapper", (), ()),
+        ("go_offline", (), ()),
+        ("restore_wh", (), ()),
+        ("fin_lanes", (), ()),
+        ("boom", (), (("fail_phase", "on"),)),
+        ("finish", (), ()),
+    ),
+}
+
+
 def build_action_sequence(topology: str, boundary: str) -> list[StepAction]:
     """Return a deterministic event/mutation sequence for ``topology`` + ``boundary``."""
-    base_events = _base_events_for_topology(topology)
+    base_events = _BASE_EVENTS_BY_TOPOLOGY[topology]
     actions: list[StepAction] = []
     for idx, (ev, args, kw) in enumerate(base_events):
         kind = _pick_dispatch_kind(boundary, idx)
@@ -1254,86 +1301,6 @@ def _pick_dispatch_kind(boundary: str, idx: int) -> ActionKind:
     if idx % 2 == 0:
         return ActionKind.ATTR_CALL
     return ActionKind.SEND
-
-
-def _base_events_for_topology(
-    topology: str,
-) -> list[tuple[str, tuple[Any, ...], tuple[tuple[str, Any], ...]]]:
-    if topology == "flat_self":
-        return [
-            ("go", (), (("allow", False),)),
-            ("self_int", (), ()),
-            ("noop_tl", ("pos1",), (("bonus", 7),)),
-            ("self_ext", (), ()),
-            ("go", (), (("allow", True), ("val", 3))),
-            ("unknown_ev", (), ()),
-            ("go", (), (("allow", True), ("val", 4))),
-            ("boom", (), (("fail_phase", "on"),)),
-            ("finish", (), ()),
-            ("go", (), ()),
-        ]
-    if topology == "compound_deep":
-        return [
-            ("step", (), (("allow", False),)),
-            ("step", (), (("allow", True), ("val", 2))),
-            ("to_enclosing", (), ()),
-            ("to_empty", (), ()),
-            ("back_inner", (), ()),
-            ("leave_outer", (), ()),
-            ("enter_deep", (), ()),
-            ("finish_inner", (), ()),
-            ("boom", (), (("fail_phase", "on"),)),
-            ("finish", (), ()),
-        ]
-    if topology == "parallel_regions":
-        return [
-            ("step_r1", (), (("allow", False),)),
-            ("step_r1", (), (("allow", True), ("val", 5))),
-            ("to_enclosing_p", (), ()),
-            ("step_both", (), ()),
-            ("pause", (), ()),
-            ("resume", (), ()),
-            ("boom", (), (("fail_phase", "on"),)),
-            ("fin_r1", (), ()),
-            ("fin_r2", (), ()),
-            ("finish", (), ()),
-        ]
-    if topology == "history_shallow_deep":
-        return [
-            ("enter_dh", (), ()),
-            ("park", (), ()),
-            ("enter_sh", (), ()),
-            ("step", (), (("allow", False),)),
-            ("step", (), (("allow", True), ("val", 6))),
-            ("park", (), ()),
-            ("enter_dh", (), ()),
-            ("hop", (), ()),
-            ("restore_sh", (), ()),
-            ("boom", (), (("fail_phase", "on"),)),
-            ("finish", (), ()),
-        ]
-    if topology == "eventless_internal_wildcard":
-        return [
-            ("kick", (), (("allow", False),)),
-            ("kick", (), (("allow", True), ("mode", "auto"))),
-            ("sig.reset", (), ()),
-            ("kick", (), (("allow", True), ("mode", "raise"))),
-            ("unknown_ev", (), ()),
-            ("boom", (), (("fail_phase", "on"),)),
-            ("finish", (), ()),
-        ]
-    if topology == "compound_parallel_mix":
-        return [
-            ("advance", (), (("allow", False),)),
-            ("advance", (), (("allow", True), ("val", 9))),
-            ("to_wrapper", (), ()),
-            ("go_offline", (), ()),
-            ("restore_wh", (), ()),
-            ("fin_lanes", (), ()),
-            ("boom", (), (("fail_phase", "on"),)),
-            ("finish", (), ()),
-        ]
-    raise ValueError(f"Unknown topology: {topology}")
 
 
 def make_instance_factory(
@@ -1374,209 +1341,3 @@ def make_instance_factory(
         return cls(listeners=list(listeners))
 
     return make_default, None
-
-
-# --- Schema-validated native JSON IO document builder for frontend equivalence ---
-
-
-def build_native_json_document(topology: str, profile: FlagProfile) -> str:
-    """Build a schema-valid native JSON document matching the declarative topology."""
-    states = _native_states_for_topology(topology, profile.has_error_handler)
-    doc = {
-        "name": f"Json_{topology}_{profile.name}",
-        "options": profile.effective_flags(),
-        "states": states,
-    }
-    return json.dumps(doc)
-
-
-def _native_states_for_topology(topology: str, has_err: bool) -> dict[str, Any]:
-    if topology == "flat_self":
-        s1_t: list[dict[str, Any]] = [
-            {"event": "go", "target": "s2", "on": "record_on"},
-            {"event": "self_ext", "target": "s1", "on": "record_on"},
-            {"event": "self_int", "target": "s1", "internal": True, "on": "record_on"},
-            {"event": "noop_tl", "on": "record_on"},
-            {"event": "finish", "target": "done"},
-        ]
-        s2_t: list[dict[str, Any]] = [
-            {"event": "go", "target": "s1", "on": "record_on"},
-            {"event": "finish", "target": "done"},
-        ]
-        if has_err:
-            s1_t.append({"event": "error.execution", "target": "err", "on": "record_err"})
-            s2_t.append({"event": "error.execution", "target": "err", "on": "record_err"})
-        states: dict[str, Any] = {
-            "s1": {
-                "initial": True,
-                "enter": "record_enter",
-                "exit": "record_exit",
-                "transitions": s1_t,
-            },
-            "s2": {"enter": "record_enter", "exit": "record_exit", "transitions": s2_t},
-            "done": {"final": True, "enter": "record_enter"},
-        }
-        if has_err:
-            states["err"] = {
-                "enter": "record_enter",
-                "transitions": [{"event": "finish", "target": "done"}],
-            }
-        return states
-    if topology == "compound_deep":
-        return {
-            "outer": {
-                "initial": True,
-                "enter": "record_enter",
-                "exit": "record_exit",
-                "transitions": [
-                    {"event": "leave_outer", "target": "outside", "on": "record_on"},
-                    {"event": "finish", "target": "top_done"},
-                ],
-                "states": {
-                    "inner": {
-                        "initial": True,
-                        "enter": "record_enter",
-                        "exit": "record_exit",
-                        "transitions": [
-                            {"event": "done.state.inner", "target": "sibling", "on": "record_on"}
-                        ],
-                        "states": {
-                            "leaf_a": {
-                                "initial": True,
-                                "enter": "record_enter",
-                                "exit": "record_exit",
-                                "transitions": [
-                                    {"event": "step", "target": "leaf_b", "on": "record_on"},
-                                    {
-                                        "event": "to_empty",
-                                        "target": "empty_box",
-                                        "on": "record_on",
-                                    },
-                                ],
-                            },
-                            "leaf_b": {
-                                "enter": "record_enter",
-                                "exit": "record_exit",
-                                "transitions": [
-                                    {"event": "step", "target": "leaf_a", "on": "record_on"},
-                                    {
-                                        "event": "to_enclosing",
-                                        "target": "inner",
-                                        "on": "record_on",
-                                    },
-                                    {"event": "finish_inner", "target": "inner_done"},
-                                ],
-                            },
-                            "inner_done": {"final": True, "enter": "record_enter"},
-                        },
-                    },
-                    "empty_box": {
-                        "enter": "record_enter",
-                        "exit": "record_exit",
-                        "transitions": [
-                            {
-                                "event": "done.state.empty_box",
-                                "target": "sibling",
-                                "on": "record_on",
-                            }
-                        ],
-                        "states": {
-                            "eb_child": {
-                                "enter": "record_enter",
-                                "transitions": [{"event": "back_inner", "target": "inner"}],
-                            }
-                        },
-                    },
-                    "sibling": {
-                        "enter": "record_enter",
-                        "transitions": [
-                            {"event": "enter_eb", "target": "eb_child"},
-                            {"event": "back_inner", "target": "inner", "on": "record_on"},
-                        ],
-                    },
-                },
-            },
-            "outside": {
-                "enter": "record_enter",
-                "transitions": [
-                    {"event": "enter_deep", "target": "leaf_b", "on": "record_on"},
-                    {"event": "finish", "target": "top_done"},
-                ],
-            },
-            "top_done": {"final": True, "enter": "record_enter"},
-        }
-    if topology == "parallel_regions":
-        return {
-            "active": {
-                "initial": True,
-                "parallel": True,
-                "enter": "record_enter",
-                "exit": "record_exit",
-                "transitions": [
-                    {"event": "pause", "target": "idle", "on": "record_on"},
-                    {"event": "done.state.active", "target": "all_done", "on": "record_on"},
-                ],
-                "states": {
-                    "r1": {
-                        "states": {
-                            "a1": {
-                                "initial": True,
-                                "enter": "record_enter",
-                                "transitions": [
-                                    {"event": "step_both", "target": "a2", "on": "record_on"},
-                                    {"event": "fin_r1", "target": "a_done"},
-                                ],
-                            },
-                            "a2": {
-                                "enter": "record_enter",
-                                "transitions": [
-                                    {"event": "step_both", "target": "a1", "on": "record_on"},
-                                    {
-                                        "event": "to_enclosing_p",
-                                        "target": "active",
-                                        "on": "record_on",
-                                    },
-                                    {"event": "fin_r1", "target": "a_done"},
-                                ],
-                            },
-                            "a_done": {"final": True, "enter": "record_enter"},
-                        }
-                    },
-                    "r2": {
-                        "states": {
-                            "b1": {
-                                "initial": True,
-                                "enter": "record_enter",
-                                "transitions": [
-                                    {"event": "step_both", "target": "b2", "on": "record_on"},
-                                    {"event": "fin_r2", "target": "b_done"},
-                                ],
-                            },
-                            "b2": {
-                                "enter": "record_enter",
-                                "transitions": [
-                                    {"event": "step_both", "target": "b1", "on": "record_on"},
-                                    {"event": "fin_r2", "target": "b_done"},
-                                ],
-                            },
-                            "b_done": {"final": True, "enter": "record_enter"},
-                        }
-                    },
-                },
-            },
-            "idle": {
-                "enter": "record_enter",
-                "transitions": [
-                    {"event": "resume", "target": "active", "on": "record_on"},
-                    {"event": "finish", "target": "all_done"},
-                ],
-            },
-            "all_done": {"final": True, "enter": "record_enter"},
-        }
-    raise ValueError(f"Unsupported native JSON topology: {topology}")
-
-
-def load_validated_json_chart(topology: str, profile: FlagProfile) -> type[StateChart]:
-    """Load a schema-validated JSON chart via ``statemachine.io.load(..., validate=True)``."""
-    raw = build_native_json_document(topology, profile)
-    return io_load(raw, format="json", validate=True)

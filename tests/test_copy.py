@@ -261,6 +261,7 @@ def test_copy_preserves_recorded_history_and_rebinds_state_callbacks(copy_method
     # Pre-copy canonical State identity verifies BaseEngine._record_history unwraps InstanceState.
     assert all(s is _PicklableHistoryChart.states_map[s.value] for s in sm.history_values["dh"])
     assert all(s is _PicklableHistoryChart.states_map[s.value] for s in sm.history_values["sh"])
+    assert sm.__getstate__()["history_values"] == {"dh": ["inner", "b"], "sh": ["inner"]}
 
     sm2 = copy_method(sm)
     assert [s.id for s in sm2.history_values["dh"]] == [s.id for s in sm.history_values["dh"]]

@@ -9,6 +9,7 @@ import threading
 from collections.abc import Callable
 from collections.abc import Sequence
 from contextlib import contextmanager
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum
 from inspect import isawaitable
@@ -261,8 +262,6 @@ def _exec_step_sync(
     label = _action_label(action)
     if action.kind in _MUTATION_KINDS:
         sm, res = _apply_mutation(sm, action, swap_model_factory)
-        if action.kind is ActionKind.PICKLE:
-            trace_start = _trace_len(sm)
         return sm, _make_snapshot(idx, label, "value", res, sm, trace_start)
     try:
         raw = _call_event_action(sm, action)
@@ -283,8 +282,6 @@ async def _exec_step_async(
         sm, res = _apply_mutation(sm, action, swap_model_factory)
         if action.kind is ActionKind.PICKLE:
             assert isinstance(sm._engine, AsyncEngine)
-            # Capture trace_start before activate_initial_state() so spurious re-entries surface.
-            trace_start = _trace_len(sm)
             act = sm.activate_initial_state()
             if isawaitable(act):
                 await act
@@ -307,7 +304,7 @@ def run_sync_sequence(
 ) -> list[StepSnapshot]:
     """Execute ``actions`` synchronously and return per-step observable snapshots."""
     snapshots: list[StepSnapshot] = []
-    cm = force_reference_sync_engine() if reference_mode else _noop_cm()
+    cm = force_reference_sync_engine() if reference_mode else nullcontext()
     with cm:
         sm = make_sm()
         assert isinstance(sm._engine, SyncEngine)
@@ -347,11 +344,6 @@ def run_async_sequence(
     return asyncio.run(
         _run_async_sequence_coro(make_sm, actions, swap_model_factory=swap_model_factory)
     )
-
-
-@contextmanager
-def _noop_cm():
-    yield
 
 
 def assert_snapshots_equal(
