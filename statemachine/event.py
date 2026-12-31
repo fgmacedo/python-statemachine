@@ -7,6 +7,7 @@ from uuid import uuid4
 from ._body_scope import EventCallbackAttachment
 from ._body_scope import current_body_scope
 from .callbacks import CallbackGroup
+from .event_data import BASE_DI_ATTRS
 from .event_data import TriggerData
 from .exceptions import InvalidDefinition
 from .i18n import _
@@ -14,6 +15,7 @@ from .transition_mixin import AddCallbacksMixin
 from .utils import humanize_id
 
 if TYPE_CHECKING:
+    from .blueprint import EventSpec
     from .statemachine import StateChart
     from .transition import Transition
     from .transition_list import TransitionList
@@ -41,16 +43,19 @@ def _expand_event_id(key: str) -> list[str]:
     return [key]
 
 
-_event_data_kwargs = {
-    "event_data",
-    "machine",
-    "event",
-    "model",
-    "transition",
-    "state",
-    "source",
-    "target",
-}
+def _event_match_parts(eid: str) -> tuple[str, str]:
+    if eid == "*":
+        stripped = ""
+    elif eid.endswith(".*"):
+        stripped = eid[:-2]
+    elif eid.endswith("."):
+        stripped = eid[:-1]
+    else:
+        stripped = eid
+    return stripped, f"{stripped}." if stripped else ""
+
+
+_event_data_kwargs: frozenset[str] = BASE_DI_ATTRS | {"event_data"}
 
 
 def raise_delayed_internal(event_id: str):
@@ -91,7 +96,6 @@ class Event(AddCallbacksMixin, str):
     """Indicates if the events should be placed on the internal event queue."""
 
     _sm: "StateChart | None" = None
-    """The state machine instance."""
 
     _transitions: "TransitionList | None" = None
     _has_real_id = False
@@ -99,6 +103,8 @@ class Event(AddCallbacksMixin, str):
     _explicit_delay: "float | None" = None
     _explicit_internal: "bool | None" = None
     _token: int = 0
+    _match_exact: str = ""
+    _match_prefix: str = ""
 
     def __new__(
         cls,
@@ -147,8 +153,32 @@ class Event(AddCallbacksMixin, str):
         if transitions:
             instance._transitions = transitions  # type: ignore[assignment]
         instance._has_real_id = _has_real_id
-        instance._sm = _sm
+        if _sm is not None:
+            instance._sm = _sm
         instance._token = 0 if _has_real_id else _next_event_token()
+        instance._match_exact, instance._match_prefix = _event_match_parts(id)
+        return instance
+
+    @classmethod
+    def _from_spec(cls, spec: "EventSpec") -> "Event":
+        eid = spec.id
+        instance = str.__new__(cls, eid)
+        d = instance.__dict__
+        d["id"] = eid
+        name = spec.name
+        if name:
+            d["name"] = name
+            d["_explicit_name"] = name
+        else:
+            d["name"] = humanize_id(eid)
+        if spec.delay is not None:
+            d["delay"] = spec.delay
+            d["_explicit_delay"] = spec.delay
+        if spec.internal is not None:
+            d["internal"] = spec.internal
+            d["_explicit_internal"] = spec.internal
+        d["_has_real_id"] = True
+        d["_match_exact"], d["_match_prefix"] = _event_match_parts(eid)
         return instance
 
     def __repr__(self):
@@ -198,26 +228,33 @@ class Event(AddCallbacksMixin, str):
         """
         if instance is None:
             return self
+        cls_events = getattr(instance.__class__, "_events", None)
+        if self._has_real_id and cls_events is not None and cls_events.get(self.id) is self:
+            bound_events: dict[str, BoundEvent] | None = instance._bound_events
+            if bound_events is not None:
+                bound = bound_events.get(self.id)
+                if bound is None:
+                    bound = BoundEvent._bind_declared(self, instance)
+                    bound_events[self.id] = bound
+                return bound
         return BoundEvent(
             id=self.id, name=self.name, delay=self.delay, internal=self.internal, _sm=instance
         )
 
     def put(self, *args, send_id: "str | None" = None, **kwargs):
-        # The `__call__` is declared here to help IDEs knowing that an `Event`
-        # can be called as a method. But it is not meant to be called without
-        # an SM instance. Such SM instance is provided by `__get__` method when
-        # used as a property descriptor.
-        assert self._sm is not None
-        trigger_data = self.build_trigger(*args, machine=self._sm, send_id=send_id, **kwargs)
-        self._sm._put_nonblocking(trigger_data, internal=self.internal)
+        sm = self._sm
+        assert sm is not None
+        trigger_data = self.build_trigger(*args, machine=sm, send_id=send_id, **kwargs)
+        sm._put_nonblocking(trigger_data, internal=self.internal)
         return trigger_data
 
     def build_trigger(self, *args, machine: "StateChart", send_id: "str | None" = None, **kwargs):
         if machine is None:
             raise RuntimeError(_("Event {} cannot be called without a SM instance").format(self))
 
-        kwargs = {k: v for k, v in kwargs.items() if k not in _event_data_kwargs}
-        trigger_data = TriggerData(
+        if kwargs:
+            kwargs = {k: v for k, v in kwargs.items() if k not in _event_data_kwargs}
+        return TriggerData(
             machine=machine,
             event=self,
             send_id=send_id,
@@ -225,20 +262,24 @@ class Event(AddCallbacksMixin, str):
             kwargs=kwargs,
         )
 
-        return trigger_data
-
     def __call__(self, *args, **kwargs) -> Any:
         """Send this event to the current state machine.
 
         Triggering an event on a state machine means invoking or sending a signal, initiating the
         process that may result in executing a transition.
         """
-        # The `__call__` is declared here to help IDEs knowing that an `Event`
-        # can be called as a method. But it is not meant to be called without
-        # an SM instance. Such SM instance is provided by `__get__` method when
-        # used as a property descriptor.
+        sm = self._sm
+        assert sm is not None
+        if (
+            not self.delay
+            and not self.internal
+            and (not kwargs or ("send_id" not in kwargs and "machine" not in kwargs))
+        ):
+            engine = sm._engine
+            if engine._is_sync:
+                return engine.dispatch_external(self, args, kwargs)  # type: ignore[union-attr]
         trigger_data = self.put(*args, **kwargs)
-        return self._sm._processing_loop(trigger_data.future)  # type: ignore[union-attr]
+        return sm._processing_loop(trigger_data.future)
 
     def split(  # type: ignore[override]
         self, sep: "str | None" = None, maxsplit: int = -1
@@ -252,34 +293,33 @@ class Event(AddCallbacksMixin, str):
         ]
 
     def match(self, event: str) -> bool:
-        if self == "*":
+        exact = self._match_exact
+        if not exact:
             return True
-
-        # Normalize descriptor by removing trailing '.*' or '.'
-        # to handle cases like 'error', 'error.', 'error.*'
-        descriptor = cast(str, self)
-        if descriptor.endswith(".*"):
-            descriptor = descriptor[:-2]
-        elif descriptor.endswith("."):
-            descriptor = descriptor[:-1]
-
-        # Check prefix match:
-        # The descriptor must be a prefix of the event.
-        # Split both descriptor and event into tokens
-        descriptor_tokens = descriptor.split(".") if descriptor else []
-        event_tokens = event.split(".") if event else []
-
-        if len(descriptor_tokens) > len(event_tokens):
-            return False
-
-        for d_token, e_token in zip(descriptor_tokens, event_tokens):  # noqa: B905
-            if d_token != e_token:
-                return False
-
-        return True
+        return event == exact or bool(event and event.startswith(self._match_prefix))
 
 
 class BoundEvent(Event):
+    @classmethod
+    def _bind_declared(cls, event: Event, sm: "StateChart") -> "BoundEvent":
+        instance = str.__new__(cls, event.id)
+        d = instance.__dict__
+        d["id"] = event.id
+        d["name"] = event.name
+        if event._explicit_name is not None:
+            d["_explicit_name"] = event._explicit_name
+        if event.delay or event._explicit_delay is not None:
+            d["delay"] = event.delay
+            d["_explicit_delay"] = event._explicit_delay
+        if event.internal or event._explicit_internal is not None:
+            d["internal"] = event.internal
+            d["_explicit_internal"] = event._explicit_internal
+        d["_has_real_id"] = True
+        d["_sm"] = sm
+        d["_match_exact"] = event._match_exact
+        d["_match_prefix"] = event._match_prefix
+        return instance
+
     @classmethod
     def for_machine(
         cls,

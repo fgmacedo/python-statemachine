@@ -8,6 +8,7 @@ from types import FrameType
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import overload
+from weakref import WeakSet
 
 from .callbacks import CallbackGroup
 from .callbacks import CallbackPriority
@@ -72,7 +73,12 @@ class EventCallbackAttachment:
 class BodyScope:
     """Captures transitions and decorator callbacks evaluated inside a class body."""
 
-    __slots__ = ("transitions", "callback_attachments", "event_callback_attachments")
+    __slots__ = (
+        "__weakref__",
+        "transitions",
+        "callback_attachments",
+        "event_callback_attachments",
+    )
 
     def __init__(self) -> None:
         self.transitions: list[Transition] = []
@@ -262,21 +268,31 @@ class _BodyNamespace(dict):
             old = self[key]
             if old is not value:
                 _check_rebinding(key, old, value, self._body_scope, self)
-        super().__setitem__(key, value)
+        dict.__setitem__(self, key, value)
+
+
+_active_scopes: WeakSet[BodyScope] = WeakSet()
 
 
 def push_body_scope() -> _BodyNamespace:
     """Create and return a class-body namespace owning a fresh :class:`BodyScope`."""
-    return _BodyNamespace(BodyScope())
+    scope = BodyScope()
+    _active_scopes.add(scope)
+    return _BodyNamespace(scope)
 
 
 def pop_body_scope(namespace: Mapping[str, Any]) -> "BodyScope | None":
     """Return the :class:`BodyScope` attached to ``namespace``, if any."""
-    return getattr(namespace, "_body_scope", None)
+    scope: BodyScope | None = getattr(namespace, "_body_scope", None)
+    if scope is not None:
+        _active_scopes.discard(scope)
+    return scope
 
 
 def current_body_scope() -> "BodyScope | None":
     """Return the innermost active :class:`BodyScope` on the live call stack, or ``None``."""
+    if not _active_scopes:
+        return None
     frame: FrameType | None = sys._getframe(1)
     while frame is not None:
         if not (frame.f_code.co_flags & 0x01):

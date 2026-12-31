@@ -137,11 +137,11 @@ class TestInvokeIInvokeProtocol:
 
     async def test_each_sm_instance_gets_own_handler(self, sm_runner):
         """Each StateChart instance must get a fresh IInvoke instance."""
-        handler_ids = []
+        handlers = []
 
         class TrackingInvoker:
             def run(self, ctx: InvokeContext):
-                handler_ids.append(id(self))
+                handlers.append(self)
                 return None
 
         class SM(StateChart):
@@ -157,8 +157,8 @@ class TestInvokeIInvokeProtocol:
         await sm_runner.sleep(0.15)
         await sm_runner.processing_loop(sm2)
 
-        assert len(handler_ids) == 2
-        assert handler_ids[0] != handler_ids[1], "Each SM must get its own handler instance"
+        assert len(handlers) == 2
+        assert handlers[0] is not handlers[1], "Each SM must get its own handler instance"
 
 
 class TestInvokeCancelOnExit:

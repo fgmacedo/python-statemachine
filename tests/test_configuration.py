@@ -6,6 +6,8 @@ exercised by the higher-level state machine tests.
 
 import warnings
 
+import pytest
+from statemachine.exceptions import InvalidStateValue
 from statemachine.orderedset import OrderedSet
 
 from statemachine import State
@@ -39,6 +41,22 @@ class TestConfigurationStatesSetter:
         sm.configuration = OrderedSet([s1_inst, s2_inst])
         assert isinstance(sm.current_state_value, OrderedSet)
         assert sm.current_state_value == OrderedSet([ParallelSM.s1.value, ParallelSM.s2.value])
+
+    def test_set_unknown_state_in_configuration_and_value_raises_invalid_state_value(self):
+        sm = ParallelSM()
+        bogus = State("Bogus", value="bogus")
+
+        with pytest.raises(InvalidStateValue):
+            sm.configuration = OrderedSet([bogus])
+        assert sm.current_state_value == ParallelSM.s1.value
+
+        with pytest.raises(InvalidStateValue):
+            sm.configuration = OrderedSet([sm.s1, bogus])
+        assert sm.current_state_value == ParallelSM.s1.value
+
+        with pytest.raises(InvalidStateValue):
+            sm.current_state_value = OrderedSet([ParallelSM.s1.value, "bogus"])
+        assert sm.current_state_value == ParallelSM.s1.value
 
 
 class TestConfigurationValueSetter:

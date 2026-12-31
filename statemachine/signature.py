@@ -188,6 +188,97 @@ def signature_cache(user_function):
     return cached_function
 
 
+def _bind_dict(  # noqa: C901
+    parameters_tuple: tuple[Parameter, ...],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> dict[str, Any]:
+    """Map ``args`` and ``kwargs`` to ``parameters_tuple`` without raising ``TypeError``.
+
+    Adapted from the internal ``inspect.Signature._bind``.
+    """
+    arguments: dict[str, Any] = {}
+
+    parameters = iter(parameters_tuple)
+    arg_vals = iter(enumerate(args))
+    kwargs_param = None
+
+    while True:
+        try:
+            index, arg_val = next(arg_vals)
+        except StopIteration:
+            break
+        else:
+            try:
+                param = next(parameters)
+            except StopIteration:
+                break
+            else:
+                if param.kind == Parameter.VAR_KEYWORD:
+                    kwargs_param = param
+                    break
+
+                if param.kind == Parameter.KEYWORD_ONLY:
+                    break
+
+                if param.kind == Parameter.VAR_POSITIONAL:
+                    arguments[param.name] = args[index:]
+                    break
+
+                if param.name in kwargs and param.kind != Parameter.POSITIONAL_ONLY:
+                    arguments[param.name] = kwargs.pop(param.name)
+                else:
+                    arguments[param.name] = arg_val
+
+    for param in parameters:
+        if param.kind == Parameter.VAR_KEYWORD:
+            kwargs_param = param
+            continue
+
+        if param.kind in (Parameter.VAR_POSITIONAL, Parameter.POSITIONAL_ONLY):
+            continue
+
+        param_name = param.name
+        try:
+            arg_val = kwargs.pop(param_name)
+        except KeyError:
+            pass
+        else:
+            arguments[param_name] = arg_val
+
+    if kwargs and kwargs_param is not None:
+        arguments[kwargs_param.name] = kwargs
+
+    return arguments
+
+
+def bind_call_with_cache(
+    parameters_tuple: tuple[Parameter, ...],
+    bind_cache: dict[BindCacheKey, BindTemplate],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> tuple[list[Any], dict[str, Any]]:
+    """Bind ``args`` and ``kwargs`` using ``bind_cache``, without retaining a SignatureAdapter."""
+    cache_key: BindCacheKey = (len(args), tuple(kwargs))
+    template = bind_cache.get(cache_key)
+    if template is None:
+        bound = BoundArguments(
+            Signature(parameters_tuple),
+            _bind_dict(
+                parameters_tuple,
+                tuple(range(cache_key[0])),
+                {name: name for name in cache_key[1]},
+            ),
+        )
+        template = bind_cache[cache_key] = BindTemplate(bound.args, tuple(bound.kwargs))
+
+    arg_sources, kwarg_names = template
+    return (
+        [args[s] if isinstance(s, int) else kwargs[s] for s in arg_sources],
+        {name: kwargs[name] for name in kwarg_names},
+    )
+
+
 class SignatureAdapter(Signature):
     """How to call a callable: the names and kinds of its parameters.
 
@@ -197,10 +288,21 @@ class SignatureAdapter(Signature):
 
     is_coroutine: bool = False
     _bind_cache: dict[BindCacheKey, BindTemplate]
+    _params_tuple: tuple[Parameter, ...]
+    _cached_hash: int | None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._bind_cache = {}
+        self._params_tuple = tuple(self.parameters.values())
+        self._cached_hash = None
+
+    def __hash__(self) -> int:
+        cached = self._cached_hash
+        if cached is None:
+            cached = super().__hash__()
+            self._cached_hash = cached
+        return cached
 
     @classmethod
     @signature_cache
@@ -216,85 +318,10 @@ class SignatureAdapter(Signature):
         """The ``args`` and ``kwargs`` of `bind_expected`, bound only once for all the calls with
         the same number of positional arguments and the same keywords.
         """
-        cache_key: BindCacheKey = (len(args), tuple(kwargs))
-        template = self._bind_cache.get(cache_key)
-        if template is None:
-            template = self._bind_cache[cache_key] = self._bind_template(*cache_key)
-
-        arg_sources, kwarg_names = template
-        return (
-            [args[s] if isinstance(s, int) else kwargs[s] for s in arg_sources],
-            {name: kwargs[name] for name in kwarg_names},
-        )
-
-    def _bind_template(self, args_count: int, keywords: tuple[str, ...]) -> BindTemplate:
-        """Bind the positions and the keywords themselves, to see where each one ends up."""
-        bound = self._bind(tuple(range(args_count)), {name: name for name in keywords})
-        return BindTemplate(bound.args, tuple(bound.kwargs))
+        return bind_call_with_cache(self._params_tuple, self._bind_cache, args, kwargs)
 
     def bind_expected(self, *args: Any, **kwargs: Any) -> BoundArguments:
         return self._bind(args, kwargs)
 
-    def _bind(  # noqa: C901
-        self, args: tuple[Any, ...], kwargs: dict[str, Any]
-    ) -> BoundArguments:
-        """Get a BoundArguments object, that maps the passed `args`
-        and `kwargs` to the function's signature.  It avoids to raise `TypeError`
-        trying to fill all the required arguments and ignoring the unknown ones.
-
-        Adapted from the internal `inspect.Signature._bind`.
-        """
-        arguments: dict[str, Any] = {}
-
-        parameters = iter(self.parameters.values())
-        arg_vals = iter(enumerate(args))
-        kwargs_param = None
-
-        while True:
-            try:
-                index, arg_val = next(arg_vals)
-            except StopIteration:
-                break
-            else:
-                try:
-                    param = next(parameters)
-                except StopIteration:
-                    break
-                else:
-                    if param.kind == Parameter.VAR_KEYWORD:
-                        kwargs_param = param
-                        break
-
-                    if param.kind == Parameter.KEYWORD_ONLY:
-                        break
-
-                    if param.kind == Parameter.VAR_POSITIONAL:
-                        arguments[param.name] = args[index:]
-                        break
-
-                    if param.name in kwargs and param.kind != Parameter.POSITIONAL_ONLY:
-                        arguments[param.name] = kwargs.pop(param.name)
-                    else:
-                        arguments[param.name] = arg_val
-
-        for param in parameters:
-            if param.kind == Parameter.VAR_KEYWORD:
-                kwargs_param = param
-                continue
-
-            if param.kind in (Parameter.VAR_POSITIONAL, Parameter.POSITIONAL_ONLY):
-                continue
-
-            param_name = param.name
-            try:
-                arg_val = kwargs.pop(param_name)
-            except KeyError:
-                pass
-            else:
-                arguments[param_name] = arg_val
-
-        if kwargs:
-            if kwargs_param is not None:
-                arguments[kwargs_param.name] = kwargs  # type: ignore[assignment]
-
-        return BoundArguments(self, arguments)  # type: ignore[arg-type]
+    def _bind(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> BoundArguments:
+        return BoundArguments(self, _bind_dict(self._params_tuple, args, kwargs))

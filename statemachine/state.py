@@ -10,6 +10,9 @@ from weakref import ref
 from ._body_scope import current_body_scope
 from ._body_scope import pop_body_scope
 from ._body_scope import push_body_scope
+from .callbacks import _GENERIC_ENTER_STATE
+from .callbacks import _GENERIC_EXIT_STATE
+from .callbacks import _GENERIC_INVOKE_STATE
 from .callbacks import CallbackGroup
 from .callbacks import CallbackPriority
 from .callbacks import CallbackSpec
@@ -29,6 +32,28 @@ if TYPE_CHECKING:
 
 _state_token_gen = count(1)
 _next_state_token = _state_token_gen.__next__
+_BLUEPRINT_HELPERS: Any = None
+
+
+def _get_blueprint_helpers() -> Any:
+    global _BLUEPRINT_HELPERS
+    if _BLUEPRINT_HELPERS is None:
+        from .blueprint import _DEFAULT_BODY_OPTIONS
+        from .blueprint import _INITIAL_BODY_OPTIONS
+        from .blueprint import _PARALLEL_BODY_OPTIONS
+        from .blueprint import _PARALLEL_INITIAL_BODY_OPTIONS
+        from .blueprint import StateBodyOptions
+        from .blueprint import read_body_blueprint
+
+        _BLUEPRINT_HELPERS = (
+            read_body_blueprint,
+            StateBodyOptions,
+            _DEFAULT_BODY_OPTIONS,
+            _INITIAL_BODY_OPTIONS,
+            _PARALLEL_BODY_OPTIONS,
+            _PARALLEL_INITIAL_BODY_OPTIONS,
+        )
+    return _BLUEPRINT_HELPERS
 
 
 class _TransitionBuilder:
@@ -49,17 +74,18 @@ class _ToState(_TransitionBuilder):
 
     def __call__(self, *states: "State | NestedStateFactory | None", **kwargs):
         source = self._state
-        transitions = [
-            Transition(source, cast("State | None", state), **kwargs) for state in states
-        ]
+        if not kwargs and len(states) == 1 and (states[0] is None or isinstance(states[0], State)):
+            transitions = [Transition._dsl_single(source, states[0])]
+        else:
+            transitions = [
+                Transition(source, cast("State | None", state), **kwargs) for state in states
+            ]
         scope = current_body_scope()
         if scope is not None:
             scope.transitions.extend(transitions)
         elif not source._sealed:
             source.transitions.transitions.extend(transitions)
-        tl = TransitionList()
-        tl.transitions = transitions
-        return tl
+        return TransitionList._from_list(transitions)
 
 
 class _FromState(_TransitionBuilder):
@@ -81,9 +107,7 @@ class _FromState(_TransitionBuilder):
             elif not state._sealed:
                 state.transitions.transitions.append(transition)
             transitions.append(transition)
-        tl = TransitionList()
-        tl.transitions = transitions
-        return tl
+        return TransitionList._from_list(transitions)
 
 
 def _build_history_stub(bp: "HistoryBlueprint", parent: "State") -> "HistoryState":
@@ -95,6 +119,34 @@ def _build_history_stub(bp: "HistoryBlueprint", parent: "State") -> "HistoryStat
     hist_stub._specs._sealed = True
     hist_stub._specs._owner = hist_stub
     return hist_stub
+
+
+def _resolve_nested_body_options(bases: tuple[type, ...], kwargs: dict[str, Any]) -> Any:
+    (
+        _read_body_blueprint,
+        body_options_cls,
+        opt_default,
+        opt_initial,
+        opt_parallel,
+        opt_parallel_initial,
+    ) = _get_blueprint_helpers()
+    if len(bases) == 1 and bases[0] is State.Compound:
+        if not kwargs:
+            return opt_default
+        if len(kwargs) == 1 and kwargs.get("initial") is True:
+            return opt_initial
+        return body_options_cls(**kwargs)
+    if len(bases) == 1 and bases[0] is State.Parallel:
+        if not kwargs:
+            return opt_parallel
+        if len(kwargs) == 1 and kwargs.get("initial") is True:
+            return opt_parallel_initial
+        return body_options_cls(**{"parallel": True, **kwargs})
+    inherited_kwargs: dict[str, Any] = {}
+    for base in bases:
+        inherited_kwargs.update(getattr(base, "_factory_kwargs", {}))
+    inherited_kwargs.update(kwargs)
+    return body_options_cls(**inherited_kwargs)
 
 
 class NestedStateFactory(type):
@@ -112,16 +164,9 @@ class NestedStateFactory(type):
             new_cls._factory_kwargs = kwargs  # type: ignore [attr-defined]
             return new_cls  # type: ignore [return-value]
 
-        from .blueprint import StateBodyOptions
-        from .blueprint import read_body_blueprint
-
+        read_body_blueprint = _get_blueprint_helpers()[0]
         scope = pop_body_scope(attrs)
-
-        # Inherit factory kwargs from base classes (e.g., parallel=True from State.Parallel)
-        inherited_kwargs: dict = {}
-        for base in bases:
-            inherited_kwargs.update(getattr(base, "_factory_kwargs", {}))
-        inherited_kwargs.update(kwargs)
+        options = _resolve_nested_body_options(bases, kwargs)
 
         shell_token = _next_state_token()
         blueprint, _ = read_body_blueprint(
@@ -131,7 +176,7 @@ class NestedStateFactory(type):
             nested=True,
             name=name,
             token=shell_token,
-            options=StateBodyOptions(**inherited_kwargs),
+            options=options,
         )
 
         return _NestedStateShell(blueprint, token=shell_token)
@@ -378,8 +423,8 @@ class State:
         self._blueprint: "StateBlueprint | None" = None
         self._blueprint_path: "tuple[str, ...] | None" = None
         self._token: int = _next_state_token()
-        self.transitions = TransitionList()
-        self._specs = CallbackSpecList()
+        self.transitions = TransitionList._from_list([])
+        self._specs = CallbackSpecList._empty()
         if enter is not None:
             self._specs.add(enter, group=CallbackGroup.ENTER, priority=CallbackPriority.INLINE)
         if exit is not None:
@@ -393,6 +438,62 @@ class State:
         self._hash = id(self)
         if self.states or self.history:
             self._init_states()
+
+    @classmethod
+    def _make_root(cls, name: str, value: Any) -> "State":
+        self = object.__new__(cls)
+        self.name = name
+        self.value = value
+        self._parallel = False
+        self.states = []
+        self.history = []
+        self.is_atomic = True
+        self._initial = False
+        self._final = False
+        self._id = "__root__"
+        self._parent = None
+        self._sealed = False
+        self._is_root = True
+        self._is_declared_initial = False
+        self._blueprint = None
+        self._blueprint_path = None
+        self._token = 0
+        self.transitions = TransitionList._from_list([])
+        self._specs = CallbackSpecList._empty()
+        self.document_order = 0
+        self._hash = hash((str(name), "__root__"))
+        return self
+
+    @classmethod
+    def _compiled(cls, bp: "StateBlueprint", parent: "State", path: "tuple[str, ...]") -> "State":
+        state_cls = bp.state_cls
+        self: State = object.__new__(cls if state_cls is cls else state_cls)
+        sid = bp.id
+        name = bp.name or humanize_id(sid)
+        self.name = name
+        self.value = sid if bp.value is None else bp.value
+        self._parallel = bp.parallel
+        self.states = []
+        self.history = []
+        self.is_atomic = not bp.states
+        self._initial = bp.initial
+        self._final = bp.final
+        self._id = sid
+        self._parent = parent
+        self._sealed = False
+        self._is_root = False
+        self._is_declared_initial = bp.initial
+        self._blueprint = None
+        self._blueprint_path = path
+        self._token = id(self)
+        self.transitions = TransitionList._from_list([])
+        self._specs = CallbackSpecList._empty()
+        self.document_order = 0
+        self._hash = hash((str(name), sid))
+        if bp.extra_attrs:
+            for attr_name, attr_val in bp.extra_attrs:
+                setattr(self, attr_name, attr_val)
+        return self
 
     def __copy__(self) -> "State":
         cls = type(self)
@@ -436,8 +537,10 @@ class State:
             setattr(self, history.id, history)
 
     def __eq__(self, other):
+        if self is other:
+            return True
         if self._is_root or (isinstance(other, State) and other._is_root):
-            return self is other
+            return False
         return (
             isinstance(other, State)
             and self.name == other.name
@@ -454,45 +557,16 @@ class State:
         enter_name = f"on_enter_{sid}"
         exit_name = f"on_exit_{sid}"
         invoke_name = f"on_invoke_{sid}"
-        if not specs.items and sid != "state":
+        if not specs._items and sid != "state":
+            conv = CallbackSpec._convention
             specs._add_conventions_unchecked(
                 (
-                    CallbackSpec(
-                        "on_enter_state",
-                        CallbackGroup.ENTER,
-                        is_convention=True,
-                        priority=CallbackPriority.GENERIC,
-                    ),
-                    CallbackSpec(
-                        enter_name,
-                        CallbackGroup.ENTER,
-                        is_convention=True,
-                        priority=CallbackPriority.NAMING,
-                    ),
-                    CallbackSpec(
-                        "on_exit_state",
-                        CallbackGroup.EXIT,
-                        is_convention=True,
-                        priority=CallbackPriority.GENERIC,
-                    ),
-                    CallbackSpec(
-                        exit_name,
-                        CallbackGroup.EXIT,
-                        is_convention=True,
-                        priority=CallbackPriority.NAMING,
-                    ),
-                    CallbackSpec(
-                        "on_invoke_state",
-                        CallbackGroup.INVOKE,
-                        is_convention=True,
-                        priority=CallbackPriority.GENERIC,
-                    ),
-                    CallbackSpec(
-                        invoke_name,
-                        CallbackGroup.INVOKE,
-                        is_convention=True,
-                        priority=CallbackPriority.NAMING,
-                    ),
+                    _GENERIC_ENTER_STATE,
+                    conv(enter_name, CallbackGroup.ENTER, CallbackPriority.NAMING),
+                    _GENERIC_EXIT_STATE,
+                    conv(exit_name, CallbackGroup.EXIT, CallbackPriority.NAMING),
+                    _GENERIC_INVOKE_STATE,
+                    conv(invoke_name, CallbackGroup.INVOKE, CallbackPriority.NAMING),
                 ),
                 (
                     "on_enter_state",
@@ -504,12 +578,13 @@ class State:
                 ),
             )
             return
+        add_spec = specs._add_convention_spec
         add = specs._add_convention
-        add("on_enter_state", CallbackGroup.ENTER, CallbackPriority.GENERIC)
+        add_spec(_GENERIC_ENTER_STATE)
         add(enter_name, CallbackGroup.ENTER, CallbackPriority.NAMING)
-        add("on_exit_state", CallbackGroup.EXIT, CallbackPriority.GENERIC)
+        add_spec(_GENERIC_EXIT_STATE)
         add(exit_name, CallbackGroup.EXIT, CallbackPriority.NAMING)
-        add("on_invoke_state", CallbackGroup.INVOKE, CallbackPriority.GENERIC)
+        add_spec(_GENERIC_INVOKE_STATE)
         add(invoke_name, CallbackGroup.INVOKE, CallbackPriority.NAMING)
 
     def __repr__(self):
@@ -589,9 +664,10 @@ class State:
             selected = selected._parent
 
     def is_descendant(self, state: "State") -> bool:
+        target = state._state if type(state) is InstanceState else state
         selected = self._parent
         while selected is not None:
-            if selected == state:
+            if selected is target or selected == target:
                 return True
             selected = selected._parent
         return False
@@ -630,10 +706,7 @@ class _NestedStateShell(State):
         if token is None:
             token = bp.token if bp.token is not None else id(self)
         self._token = token
-        self.transitions = TransitionList()
-        self._specs = CallbackSpecList()
-        self._specs._sealed = True
-        self._specs._owner = self
+        self.transitions = TransitionList._from_list([])
         self.document_order = 0
         self._hash = id(self)
         if parent is not None:
@@ -664,6 +737,12 @@ class _NestedStateShell(State):
         return stub
 
     def __getattr__(self, name: str) -> Any:
+        if name == "_specs":
+            specs = CallbackSpecList()
+            specs._sealed = True
+            specs._owner = self
+            self._specs = specs
+            return specs
         if name == "_blueprint" or (name.startswith("__") and name.endswith("__")):
             raise AttributeError(name)
         bp = self._blueprint
@@ -706,8 +785,22 @@ class InstanceState(State):
         self._state = state
         self._machine = ref(machine)
         self._instance_states = instance_states
-        self._hash = hash(state)
+        self._hash = state._hash
         # No _init_states(): it would rebind the shared children's ``parent`` to this proxy.
+
+    @classmethod
+    def _from_ref(
+        cls,
+        state: State,
+        machine_ref: "ref[Any]",
+        instance_states: "Mapping[Any, State]",
+    ) -> "InstanceState":
+        self = object.__new__(cls)
+        self._state = state
+        self._machine = machine_ref
+        self._instance_states = instance_states
+        self._hash = state._hash
+        return self
 
     def __getattr__(self, name: str):
         if name == "_state" or (name.startswith("__") and name.endswith("__")):

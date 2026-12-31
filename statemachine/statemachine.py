@@ -7,6 +7,7 @@ from typing import Any
 from typing import Generic
 from typing import TypeVar
 from typing import cast
+from weakref import ref
 
 from statemachine.orderedset import OrderedSet
 
@@ -30,6 +31,7 @@ from .exceptions import InvalidDefinition
 from .exceptions import InvalidStateValue
 from .exceptions import StateMachineError
 from .exceptions import TransitionNotAllowed
+from .factory import _CONVENTION_PREFIXES
 from .factory import _PROTECTED_API_ATTRS
 from .factory import StateMachineMetaclass
 from .graph import iterate_root_states_and_transitions
@@ -40,10 +42,18 @@ from .state import InstanceState
 from .utils import run_async_from_sync
 
 if TYPE_CHECKING:
+    from .compiler import CompiledStateChart
     from .state import State
     from .states import States
 
 TModel = TypeVar("TModel")
+
+
+def _resolve_bound_event(sm: "StateChart", event: str) -> BoundEvent:
+    declared = sm.__class__._events.get(event)
+    if declared is not None:
+        return cast(BoundEvent, declared.__get__(sm, None))
+    return BoundEvent.for_machine(sm, event)
 
 
 class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
@@ -152,6 +162,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     """List of top-level :ref:`State` objects marked as ``final``."""
 
     _abstract: bool
+    _compiled: "CompiledStateChart"
     _events: "dict[str, Event]"
     _protected_attrs: frozenset[str]
     _specs: CallbackSpecList
@@ -159,6 +170,28 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     _ambiguous_callback_names: frozenset[str]
     _root_state: "State"
     _scoped_specs: "dict[int, tuple[str, dict[str, Any]]]"
+    _non_convention_specs: tuple[tuple[Any, Any, str], ...]
+    _specs_by_convention: dict[str, tuple[tuple[int, Any, str], ...]]
+    _all_conventional_names: frozenset[str]
+    _has_class_callbacks: bool
+
+    state_field: str
+    _callbacks: CallbacksRegistry
+    _config: Configuration
+    _engine: "SyncEngine | AsyncEngine"
+    _bound_events: "dict[str, BoundEvent] | None" = None
+
+    model: TModel
+    """The external model object that holds domain state, or an internal
+    :class:`Model` instance when none is provided.  See :ref:`domain models`."""
+
+    history_values: "dict[str, list[State]]"
+    """Mapping from compound state IDs to the list of states that were active
+    the last time that compound state was exited. Used by history pseudo-states
+    to restore previous configurations."""
+
+    _listeners: dict[int, Any]
+    """Listeners that provides attributes to be used as callbacks."""
 
     def __init__(
         self,
@@ -168,40 +201,46 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         listeners: "list[object] | None" = None,
         **kwargs: Any,
     ):
-        self.model: TModel = model if model is not None else cast(TModel, Model())
-        """The external model object that holds domain state, or an internal
-        :class:`Model` instance when none is provided.  See :ref:`domain models`."""
-
-        self.history_values: dict[str, list[State]] = {}
-        """Mapping from compound state IDs to the list of states that were active
-        the last time that compound state was exited. Used by history pseudo-states
-        to restore previous configurations."""
-        self.state_field = state_field
-        self.start_configuration_values = (
-            [start_value] if start_value is not None else list(self.start_configuration_values)
-        )
-        self._callbacks = CallbacksRegistry()
-        self._config = self._build_configuration()
-        self._listeners: dict[int, Any] = {}
-        """Listeners that provides attributes to be used as callbacks."""
-
         if self._abstract:
             raise InvalidDefinition(_("There are no states or transitions."))
 
-        class_listener_instances = self._resolve_class_listeners(**kwargs)
-        all_listeners = class_listener_instances + (listeners or [])
-        self._register_callbacks(all_listeners)
+        resolved_model: TModel = model if model is not None else cast(TModel, Model())
+        start_values = (
+            [start_value] if start_value is not None else list(self.start_configuration_values)
+        )
+        inst_dict: dict[str, Any] = object.__getattribute__(self, "__dict__")
+        has_pre_init_attrs = bool(inst_dict)
+        set_attr = (
+            object.__setattr__ if type(self).__setattr__ is StateChart.__setattr__ else setattr
+        )
+        set_attr(self, "model", resolved_model)
+        set_attr(self, "history_values", {})
+        set_attr(self, "state_field", state_field)
+        set_attr(self, "start_configuration_values", start_values)
+        set_attr(self, "_callbacks", CallbacksRegistry())
+        set_attr(self, "_listeners", {})
+        set_attr(self, "_bound_events", {})
+        set_attr(self, "_config", self._build_configuration())
+
+        all_listeners: list[object] = (
+            self._resolve_class_listeners(**kwargs) if self._class_listeners else []
+        )
+        if listeners:
+            all_listeners.extend(listeners)
+        self._register_callbacks(all_listeners, has_pre_init_attrs=has_pre_init_attrs)
 
         # Activate the initial state, this only works if the outer scope is sync code.
         # for async code, the user should manually call `await sm.activate_initial_state()`
         # after state machine creation.
-        self._engine = self._get_engine()
-        self._engine.start(**kwargs)
+        engine = self._get_engine()
+        set_attr(self, "_engine", engine)
+        engine.start(**kwargs)
 
     def _get_engine(self):
-        self._callbacks.async_or_sync(self.model)
-        if self._callbacks.has_async_callbacks:
-            return AsyncEngine(self)
+        if self._callbacks._registry:
+            self._callbacks.async_or_sync(self.model)
+            if self._callbacks.has_async_callbacks:
+                return AsyncEngine(self)
 
         return SyncEngine(self)
 
@@ -227,23 +266,29 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
     def _build_configuration(self) -> Configuration:
         """Create InstanceState entries and return a new Configuration."""
+        cls = type(self)
+        smap = cls.states_map
+        events = cls._events
         instance_states: dict[Any, Any] = {}
-        events = self.__class__._events
-        for state in self.states_map.values():
-            ist = InstanceState(state, self, instance_states)
-            instance_states[state.value] = ist
-            if state.id not in events and state.id not in _PROTECTED_API_ATTRS:
-                vars(self)[state.id] = ist
-        state_aliases = self.__class__._state_aliases
+        inst_dict: dict[str, Any] = object.__getattribute__(self, "__dict__")
+        machine_ref = ref(self)
+        from_ref = InstanceState._from_ref
+        for val, state in smap.items():
+            ist = from_ref(state, machine_ref, instance_states)
+            instance_states[val] = ist
+            sid = state._id
+            if sid not in events and sid not in _PROTECTED_API_ATTRS:
+                inst_dict[sid] = ist
+        state_aliases = cls._state_aliases
         if state_aliases:
             for alias, state in state_aliases.items():
                 if alias not in events and alias not in _PROTECTED_API_ATTRS:
-                    vars(self)[alias] = instance_states[state.value]
+                    inst_dict[alias] = instance_states[state.value]
         return Configuration(
             instance_states=instance_states,
             model=self.model,
             state_field=self.state_field,
-            states_map=self.states_map,
+            states_map=smap,
         )
 
     def activate_initial_state(self) -> Any:
@@ -253,14 +298,9 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         return run_async_from_sync(result)
 
     def _processing_loop(self, caller_future: "Any | None" = None) -> Any:
-        # Only the async engine gives an event a future, for its caller to await the result by.
         if isinstance(self._engine, AsyncEngine):
-            result = self._engine.processing_loop(caller_future)
-        else:
-            result = self._engine.processing_loop()
-        if not isawaitable(result):
-            return result
-        return run_async_from_sync(result)
+            return run_async_from_sync(self._engine.processing_loop(caller_future))
+        return self._engine.processing_loop()
 
     def __setattr__(self, name, value):
         # Fast path: internal/private attributes are never state IDs.
@@ -287,15 +327,19 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         return formatter.render(self, fmt)
 
     def __getstate__(self):
-        state = {k: v for k, v in self.__dict__.items() if not isinstance(v, InstanceState)}
+        inst_dict: dict[str, Any] = object.__getattribute__(self, "__dict__")
+        state = {k: v for k, v in inst_dict.items() if not isinstance(v, InstanceState)}
         del state["_callbacks"]
         del state["_config"]
         del state["_engine"]
+        del state["_bound_events"]
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         listeners = state.pop("_listeners")
-        vars(self).update(state)
+        inst_dict: dict[str, Any] = object.__getattribute__(self, "__dict__")
+        inst_dict.update(state)
+        self._bound_events = {}
         self._callbacks = CallbacksRegistry()
         self._config = self._build_configuration()
         self._listeners = {}
@@ -334,18 +378,60 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
                 setattr(target, event, event)
 
     def _add_listener(self, listeners: "Listeners", allowed_references: SpecReference = SPECS_ALL):
+        cls = type(self)
+        if "_all_conventional_names" not in cls.__dict__:
+            cls._build_callback_index()
         registry = self._callbacks
-        listeners.resolve(self._specs, registry=registry, allowed_references=allowed_references)
-        for visited in iterate_root_states_and_transitions(self._root_state):
-            listeners.resolve(
-                visited._specs,
-                registry=registry,
-                allowed_references=allowed_references,
-            )
+        for _owner, spec, executor_key in cls._non_convention_specs:
+            if spec.reference in allowed_references:
+                listeners.resolve_single(spec, executor_key, registry)
 
+        matched_names = listeners.all_attrs & cls._all_conventional_names
+        if matched_names:
+            specs_by_conv = cls._specs_by_convention
+            if len(matched_names) == 1:
+                (only_name,) = matched_names
+                for _idx, spec, executor_key in specs_by_conv[only_name]:
+                    listeners.resolve_single(spec, executor_key, registry)
+            else:
+                entries = [item for name in matched_names for item in specs_by_conv[name]]
+                entries.sort(key=lambda item: item[0])
+                for _idx, spec, executor_key in entries:
+                    listeners.resolve_single(spec, executor_key, registry)
+
+        inst_dict: dict[str, Any] = object.__getattribute__(self, "__dict__")
+        engine = inst_dict.get("_engine")
+        if engine is not None:
+            engine._on_callbacks_changed()
         return self
 
-    def _register_callbacks(self, listeners: list[object], check_names: bool = True):
+    def _register_callbacks(
+        self,
+        listeners: list[object],
+        check_names: bool = True,
+        *,
+        has_pre_init_attrs: bool = True,
+    ):
+        cls = type(self)
+        if (
+            not cls._class_has_callbacks()
+            and not listeners
+            and type(self.model) is Model
+            and len(self.model.__dict__) == 1
+            and self.state_field == "state"
+            and (
+                not has_pre_init_attrs
+                or not any(
+                    k.startswith(_CONVENTION_PREFIXES)
+                    for k in object.__getattribute__(self, "__dict__")
+                )
+            )
+        ):
+            return
+
+        if "_all_conventional_names" not in cls.__dict__:
+            cls._build_callback_index()
+
         tail_listeners = (
             Listener.from_obj(self.model, skip_attrs={self.state_field}),
             *(Listener.from_obj(listener) for listener in listeners),
@@ -353,8 +439,13 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         if check_names:
             self._check_instance_callback_names(stacklevel=3)
             self._check_listener_names(tail_listeners, stacklevel=3)
-        self._listeners.update({id(listener): listener for listener in listeners})
-        machine_listener = Listener.from_obj(self, skip_attrs=self._protected_attrs)
+        if listeners:
+            self._listeners.update({id(listener): listener for listener in listeners})
+        machine_listener = Listener.from_obj(
+            self,
+            skip_attrs=self._protected_attrs,
+            mro_attrs=cls._get_mro_attrs(),
+        )
         base_listeners = Listeners.from_listeners((machine_listener, *tail_listeners))
 
         if not self._scoped_specs:
@@ -362,14 +453,15 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         else:
             self._resolve_with_scoped_methods(machine_listener, tail_listeners, base_listeners)
 
-        check_callbacks = self._callbacks.check
-        for visited in iterate_root_states_and_transitions(self._root_state):
-            try:
-                check_callbacks(visited._specs)
-            except Exception as err:
-                raise InvalidDefinition(
-                    f"Error on {visited!s} when resolving callbacks: {err}"
-                ) from err
+        if self._non_convention_specs:
+            check_spec = self._callbacks.check_spec
+            for visited, meta, executor_key in self._non_convention_specs:
+                try:
+                    check_spec(meta, executor_key)
+                except Exception as err:
+                    raise InvalidDefinition(
+                        f"Error on {visited!s} when resolving callbacks: {err}"
+                    ) from err
 
     def _resolve_with_scoped_methods(
         self,
@@ -383,7 +475,7 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         scoped_specs = self._scoped_specs
 
         for visited in iterate_root_states_and_transitions(self._root_state):
-            entry = scoped_specs.get(id(visited._specs))
+            entry = scoped_specs.get(visited._specs._uid)
             if entry is None:
                 base_listeners.resolve(visited._specs, registry=registry)
                 continue
@@ -527,7 +619,15 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
     def _bind_event(self, event: Event) -> Event:
         """Bind the canonical Event for this id to ``self``."""
-        return self.__class__._events.get(event, event).__get__(self, None)
+        bound_events = self._bound_events
+        if bound_events is not None:
+            cached = bound_events.get(event)
+            if cached is not None:
+                return cached
+        declared = self.__class__._events.get(event)
+        if declared is not None:
+            return declared.__get__(self, None)
+        return event.__get__(self, None)
 
     @property
     def allowed_events(self) -> "list[Event]":
@@ -587,7 +687,21 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
             See: :ref:`triggering events`.
         """
-        event_instance = BoundEvent.for_machine(self, event, delay=delay, internal=internal)
+        if delay is None and internal is None and (type(event) is str or isinstance(event, Event)):
+            bound_events = self._bound_events
+            event_instance = bound_events.get(event) if bound_events is not None else None
+            if event_instance is None:
+                event_instance = _resolve_bound_event(self, event)
+            if (
+                send_id is None
+                and not event_instance.delay
+                and not event_instance.internal
+                and self._engine._is_sync
+                and (not kwargs or "machine" not in kwargs)
+            ):
+                return self._engine.dispatch_external(event_instance, args, kwargs)  # type: ignore[union-attr]
+        else:
+            event_instance = BoundEvent.for_machine(self, event, delay=delay, internal=internal)
         result = event_instance(*args, send_id=send_id, **kwargs)
         if not isawaitable(result):
             return result

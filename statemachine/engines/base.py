@@ -1,13 +1,14 @@
 import logging
 from collections.abc import Callable
 from collections.abc import Iterator
+from collections.abc import MutableSet
+from collections.abc import Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
-from dataclasses import field
 from heapq import heappop
+from heapq import heappush
+from queue import Empty
 from queue import PriorityQueue
-from queue import Queue
 from threading import Lock
 from typing import TYPE_CHECKING
 from typing import Any
@@ -15,14 +16,23 @@ from typing import cast
 
 from ..callbacks import CallbackGroup
 from ..event import BoundEvent
+from ..event_data import DispatchContext
 from ..event_data import EventData
 from ..event_data import TriggerData
 from ..exceptions import InvalidDefinition
 from ..exceptions import TransitionNotAllowed
-from ..factory import root_state
+from ..execution_plan import StateTransition
+from ..execution_plan import StaticTransitionPlan
+from ..execution_plan import add_ancestors_to_enter
+from ..execution_plan import add_compound_initial_to_enter
+from ..execution_plan import add_descendants_to_enter
+from ..execution_plan import find_lcca as _find_lcca
+from ..execution_plan import populate_entry_set
+from ..execution_plan import resolve_transition_domain
 from ..invoke import InvokeManager
 from ..orderedset import OrderedSet
 from ..state import HistoryState
+from ..state import InstanceState
 from ..state import State
 from ..transition import Transition
 from ..utils import reject_future
@@ -30,6 +40,42 @@ from ..utils import resolve_future
 
 if TYPE_CHECKING:
     from ..statemachine import StateChart
+
+_PLAN_MISSING: Any = object()
+_SENTINEL: Any = object()
+_QUEUE_INIT_LOCK = Lock()
+
+
+def _set_matches_static_exit(t_plan: StaticTransitionPlan, active: Any) -> bool:
+    exit_values = t_plan.exit_values
+    if t_plan.is_root_domain and len(active) != len(exit_values):
+        return False
+    if not (exit_values <= active):
+        return False
+    other = t_plan.other_domain_values
+    return not other or other.isdisjoint(active)
+
+
+def _static_exit_matches_raw(t_plan: StaticTransitionPlan, raw_val: Any) -> bool:
+    """Whether ``raw_val`` contains the exact active states assumed by ``t_plan.ordered_exit``."""
+    if t_plan.ordered_exit is None or raw_val is None:
+        return False
+    exit_values = t_plan.exit_values
+    if not exit_values:
+        return True
+    raw_type = type(raw_val)
+    if raw_type is str:
+        return len(exit_values) == 1 and raw_val in exit_values
+    if raw_type is OrderedSet:
+        return _set_matches_static_exit(t_plan, raw_val._d.keys())
+    if isinstance(raw_val, MutableSet):
+        return _set_matches_static_exit(t_plan, raw_val)
+    return len(exit_values) == 1 and raw_val in exit_values
+
+
+def _noop_debug(*_args: Any, **_kwargs: Any) -> None:
+    """No-op debug logger cached when ``DEBUG`` logging is disabled at engine init."""
+
 
 logger = logging.getLogger(__name__)
 
@@ -52,45 +98,66 @@ def _processing_step(engine: "BaseEngine") -> Iterator[None]:
         _running_engine.reset(token)
 
 
-@dataclass(frozen=True, unsafe_hash=True, eq=True)
-class StateTransition:
-    transition: Transition = field(compare=False)
-    state: State
-
-
 #: What entering states needs, worked out before any callback runs: the states in entry order,
 #: those entered by default, the default history content, and the new configuration.
 _EntryPlan = tuple[
-    list[StateTransition], OrderedSet[StateTransition], dict[State, Any], OrderedSet[State]
+    Sequence[StateTransition], dict[State, Transition], dict[State, Any], OrderedSet[State]
 ]
 
 
 class EventQueue:
     def __init__(self):
-        self.queue: Queue = PriorityQueue()
+        self._queue: "PriorityQueue[TriggerData] | None" = None
+
+    @property
+    def queue(self) -> "PriorityQueue[TriggerData]":
+        q = self._queue
+        if q is not None:
+            return q
+        with _QUEUE_INIT_LOCK:
+            if self._queue is None:  # pragma: no branch
+                self._queue = PriorityQueue()
+            return self._queue
 
     def __repr__(self):
-        return f"EventQueue({self.queue.queue!r}, size={self.queue.qsize()})"
+        q = self._queue
+        if q is None:
+            return "EventQueue([], size=0)"
+        return f"EventQueue({q.queue!r}, size={q.qsize()})"
 
-    def is_empty(self):
+    def is_empty(self) -> bool:
         """Whether the queue holds no trigger that has not been cancelled."""
-        with self.queue.mutex:
-            self._drop_cancelled_head()
-            return not self.queue.queue
+        q = self._queue
+        if q is None:
+            return True
+        with q.mutex:
+            self._drop_cancelled_head(q)
+            return not q.queue
 
-    def _drop_cancelled_head(self):
+    @staticmethod
+    def _drop_cancelled_head(q: "PriorityQueue[TriggerData]") -> None:
         """Drop the cancelled triggers at the head. The caller holds the queue's mutex."""
-        heap = self.queue.queue
+        heap = q.queue
         while heap and heap[0].cancelled:
             heappop(heap)
 
     def put(self, trigger_data: TriggerData):
         """Put the trigger on the queue without blocking the caller."""
-        self.queue.put(trigger_data)
+        q = self._queue
+        if q is None:
+            q = self.queue
+        with q.mutex:
+            heappush(q.queue, trigger_data)
 
-    def pop(self):
+    def pop(self) -> TriggerData:
         """Pop a trigger from the queue without blocking the caller."""
-        return self.queue.get(block=False)
+        q = self._queue
+        if q is None:
+            raise Empty
+        with q.mutex:
+            if not q.queue:
+                raise Empty
+            return heappop(q.queue)
 
     def pop_due(self, now: float) -> "TriggerData | None":
         """Pop the trigger at the head if it is due by ``now``.
@@ -98,22 +165,31 @@ class EventQueue:
         Returns ``None`` when the queue is empty or its head is not yet due. The head stays in
         the queue until it is popped, so a :meth:`cancel` from another thread always finds it.
         """
-        with self.queue.mutex:
-            self._drop_cancelled_head()
-            heap: list[TriggerData] = self.queue.queue
+        q = self._queue
+        if q is None:
+            return None
+        with q.mutex:
+            self._drop_cancelled_head(q)
+            heap: list[TriggerData] = q.queue
             if not heap or heap[0].execution_time > now:
                 return None
             return heappop(heap)
 
     def clear(self):
-        with self.queue.mutex:
-            self.queue.queue.clear()
+        q = self._queue
+        if q is None:
+            return
+        with q.mutex:
+            q.queue.clear()
 
     def drain(self) -> list[TriggerData]:
         """Remove every trigger from the queue and return those not cancelled."""
-        with self.queue.mutex:
-            triggers = [trigger for trigger in self.queue.queue if not trigger.cancelled]
-            self.queue.queue.clear()
+        q = self._queue
+        if q is None:
+            return []
+        with q.mutex:
+            triggers = [trigger for trigger in q.queue if not trigger.cancelled]
+            q.queue.clear()
         return triggers
 
     def reject_futures(self, exc: Exception):
@@ -122,8 +198,11 @@ class EventQueue:
         Called when the processing loop exits abnormally so that coroutines
         awaiting their futures don't hang forever.
         """
-        with self.queue.mutex:
-            for trigger_data in self.queue.queue:
+        q = self._queue
+        if q is None:
+            return
+        with q.mutex:
+            for trigger_data in q.queue:
                 reject_future(trigger_data.future, exc)
 
     def cancel(self, send_id: str):
@@ -134,8 +213,11 @@ class EventQueue:
         """Cancel every trigger that ``matches``, and answer a caller awaiting one with
         ``None``. Each stays where it is, so the heap keeps its order, until :meth:`is_empty`
         drops it from the head."""
-        with self.queue.mutex:
-            for trigger_data in self.queue.queue:
+        q = self._queue
+        if q is None:
+            return
+        with q.mutex:
+            for trigger_data in q.queue:
                 if not trigger_data.cancelled and matches(trigger_data):
                     trigger_data.cancelled = True
                     resolve_future(trigger_data.future, None)
@@ -145,26 +227,61 @@ _ERROR_EXECUTION = "error.execution"
 
 
 class BaseEngine:
+    _is_sync: bool = False
+
     def __init__(self, sm: "StateChart"):
+        cls = type(sm)
         self.sm: "StateChart" = sm
         self.external_queue = EventQueue()
         self.internal_queue = EventQueue()
-        self._sentinel = object()
-        self._root = root_state(type(sm))
+        self._sentinel = _SENTINEL
+        self._root = cls._root_state
         self.running = True
         self._processing = Lock()
         self._cache: dict = {}  # Cache for _get_args_kwargs results
         self._invoke_manager = InvokeManager(self)
         self._macrostep_count: int = 0
         self._microstep_count: int = 0
-        self._log_id = f"[{type(sm).__name__}]"
-        self._prepare_key = CallbackGroup.PREPARE.build_key(sm._specs)
-        self._debug = logger.debug if logger.isEnabledFor(logging.DEBUG) else lambda *a, **k: None
+        self._debug_enabled: bool = logger.isEnabledFor(logging.DEBUG)
+        self._log_id = f"[{cls.__name__}]" if self._debug_enabled else ""
+        self._prepare_key: str = CallbackGroup.PREPARE.build_key(sm._specs)
+        self._has_prepare: bool = (
+            bool(sm._callbacks._registry) and self._prepare_key in sm._callbacks
+        )
+        self._callbacks_generation: int = 0
+        self._debug = logger.debug if self._debug_enabled else _noop_debug
         self._root_parallel_final_pending: "State | None" = None
         self._allow_empty_regions: bool = sm.allow_empty_regions
         self._complete_on_enclosing_target: bool = sm.complete_on_enclosing_target
         self._may_have_empty_regions: bool = (
             self._allow_empty_regions or self._complete_on_enclosing_target
+        )
+        self._compiled = cls._compiled
+        self._ctx: "DispatchContext | None" = None
+
+    def _on_callbacks_changed(self) -> None:
+        self._callbacks_generation += 1
+        self._has_prepare = self._prepare_key in self.sm._callbacks
+
+    def _ensure_ctx(self) -> DispatchContext:
+        ctx = self._ctx
+        if ctx is None:
+            ctx = DispatchContext(self.sm)
+            self._ctx = ctx
+        return ctx
+
+    def _reset_ctx(self) -> None:
+        ctx = self._ctx
+        if ctx is not None:
+            ctx.reset_payload()
+
+    def _transition_plan(self, transition: Transition) -> "StaticTransitionPlan | None":
+        if not self._may_have_empty_regions:
+            cached = self._compiled._default_plan_cache.get(id(transition), _PLAN_MISSING)
+            if cached is not _PLAN_MISSING:
+                return cached
+        return self._compiled.transition_plan(
+            transition, self._allow_empty_regions, self._complete_on_enclosing_target
         )
 
     def clear_cache(self):
@@ -215,6 +332,14 @@ class BaseEngine:
         """Cancel the event with the given send_id."""
         self.external_queue.cancel(send_id)
 
+    def _on_block_error(self, error: Exception) -> None:
+        if isinstance(error, InvalidDefinition):
+            raise error
+        # Per-block errors always queue error.execution, even when the current event is
+        # error.execution (SCXML W3C test 152); the infinite-loop guard lives in
+        # _send_error_execution.
+        BoundEvent(_ERROR_EXECUTION, internal=True, _sm=self.sm).put(error=error)
+
     def _on_error_handler(self) -> "Callable[[Exception], None] | None":
         """Return a per-block error handler, or ``None``.
 
@@ -224,18 +349,7 @@ class BaseEngine:
         """
         if not self.sm.catch_errors_as_events:
             return None
-
-        def handler(error: Exception) -> None:
-            if isinstance(error, InvalidDefinition):
-                raise error
-            # Per-block errors always queue error.execution — even when the current
-            # event is itself error.execution.  The SCXML spec mandates that the
-            # new error.execution is a separate event that may trigger a different
-            # transition (see W3C test 152).  The infinite-loop guard lives at the
-            # *microstep* level (in ``_send_error_execution``), not here.
-            BoundEvent(_ERROR_EXECUTION, internal=True, _sm=self.sm).put(error=error)
-
-        return handler
+        return self._on_block_error
 
     def _on_error_initial_handler(
         self,
@@ -286,15 +400,10 @@ class BaseEngine:
         BoundEvent("__initial__", _sm=self.sm).put(**kwargs)
 
     def _initial_transitions(self, trigger_data):
-        empty_state = State()
-        empty_state._parent = self._root
+        if not self.sm.start_configuration_values:
+            return self._compiled.default_initial_transitions()
         configuration = self.sm._get_initial_configuration()
-        transitions = [
-            Transition(empty_state, state, event="__initial__") for state in configuration
-        ]
-        for transition in transitions:
-            transition._specs.clear()
-        return transitions
+        return [self._compiled.initial_transition_for(state) for state in configuration]
 
     def _transition_conflict_set(self, transition: Transition) -> OrderedSet[StateTransition]:
         exit_set = self._compute_exit_set([transition])
@@ -367,22 +476,6 @@ class BaseEngine:
 
         return states_to_exit
 
-    def _enclosing_target_domain(self, transition: Transition) -> "State | None":
-        """UML/PSSM domain when a descendant targets its enclosing composite state."""
-        if len(transition.targets) != 1:
-            return None
-        target = transition.targets[0]
-        prev: State = transition.source
-        curr = prev._parent
-        while curr is not None:
-            if curr == target:
-                if target.is_compound:
-                    return target
-                return prev if prev.is_compound else None
-            prev = curr
-            curr = curr._parent
-        return None
-
     def get_transition_domain(self, transition: Transition) -> "State | None":
         """
         Return the compound state such that
@@ -390,48 +483,14 @@ class BaseEngine:
            descendants of it
         2) no descendant of it has this property.
         """
-        if not transition.targets:
-            return None
-        if self._complete_on_enclosing_target:
-            enclosing = self._enclosing_target_domain(transition)
-            if enclosing is not None:
-                return enclosing
-        states = self.get_effective_target_states(transition)
-        source = transition.source
-        if not states:  # pragma: no cover - defensive when history recorded empty set
-            return self._root
-        elif (
-            transition.internal
-            and source.is_compound
-            and all(target.is_descendant(source) for target in transition.targets)
-            # An empty history state of the source stands for the source's default entry.
-            and all(state == source or state.is_descendant(source) for state in states)
-        ):
-            return source
-        elif transition.is_atomic_internal_self:
-            return source
-        else:
-            return self.find_lcca([transition.source] + list(states)) or self._root
+        return resolve_transition_domain(
+            self._root,
+            transition,
+            self._complete_on_enclosing_target,
+            self.get_effective_target_states,
+        )
 
-    @staticmethod
-    def find_lcca(states: list[State]) -> "State | None":
-        """
-        Find the Least Common Compound Ancestor (LCCA) of the given list of states.
-
-        Args:
-            state_list: A list of states.
-
-        Returns:
-            The LCCA state, which is a proper ancestor of all states in the list,
-            or None if no such ancestor exists.
-        """
-        # Get ancestors of the first state in the list, filtering for compound or SCXML elements
-        head, *tail = states
-        for ancestor in head.ancestors():
-            if ancestor.is_compound and all(state.is_descendant(ancestor) for state in tail):
-                return ancestor
-
-        return None
+    find_lcca = staticmethod(_find_lcca)
 
     def get_effective_target_states(self, transition: Transition) -> OrderedSet[State]:
         targets = OrderedSet[State]()
@@ -489,17 +548,49 @@ class BaseEngine:
         return args, kwargs
 
     def _conditions_match(self, transition: Transition, trigger_data: TriggerData):
+        registry = self.sm._callbacks._registry
+        val_exec = registry.get(transition.validators.key)
+        cond_exec = registry.get(transition.cond.key)
+        if not self._has_prepare:
+            if val_exec is None and cond_exec is None:
+                return True
+            ctx = self._ensure_ctx()
+            ctx.set_from_trigger(trigger_data)
+            ctx.set_transition(transition)
+            if val_exec is not None:
+                val_exec.call_ctx(ctx, None)
+            if cond_exec is not None:
+                return cond_exec.all_ctx(ctx, self._on_error_handler())
+            return True
+
         args, kwargs = self._get_args_kwargs(transition, trigger_data)
         on_error = self._on_error_handler()
 
-        self.sm._callbacks.call(transition.validators.key, *args, on_error=None, **kwargs)
-        return self.sm._callbacks.all(transition.cond.key, *args, on_error=on_error, **kwargs)
+        if val_exec is not None:
+            val_exec.call(*args, on_error=None, **kwargs)
+        if cond_exec is not None:
+            return cond_exec.all(*args, on_error=on_error, **kwargs)
+        return True
+
+    def _record_static_plan_history(self, t_plan: StaticTransitionPlan) -> None:
+        for state in t_plan.exited_with_history:
+            self._record_history(state)
+        if t_plan.records_root_history:
+            self._record_history(self._root)
 
     def _prepare_exit_states(
         self,
         enabled_transitions: list[Transition],
-    ) -> "tuple[list[StateTransition], OrderedSet[State]]":
+    ) -> "tuple[Sequence[StateTransition], OrderedSet[State]]":
         """Compute exit set, sort, and update history. Pure computation, no callbacks."""
+        if len(enabled_transitions) == 1:
+            t_plan = self._transition_plan(enabled_transitions[0])
+            if t_plan is not None and _static_exit_matches_raw(t_plan, self.sm._config.value):
+                assert t_plan.ordered_exit is not None
+                self._debug("%s States to exit: %s", self._log_id, t_plan.exit_states_ordered)
+                self._record_static_plan_history(t_plan)
+                return t_plan.ordered_exit, t_plan.exit_states_ordered
+
         states_to_exit = self._compute_exit_set(enabled_transitions)
 
         ordered_states = sorted(
@@ -553,19 +644,42 @@ class BaseEngine:
         trigger_data: TriggerData,
         get_key: Callable[[Transition], str],
         set_target_as_state: bool = False,
+        on_error: "Callable[[Exception], None] | None" = None,
         **kwargs_extra,
     ):
         result = []
+        registry = self.sm._callbacks._registry
+        has_prepare = self._has_prepare
         for transition in enabled_transitions:
+            key = get_key(transition)
+            executor = registry.get(key)
+            if not has_prepare:
+                if executor is None:
+                    continue
+                ctx = self._ensure_ctx()
+                ctx.set_from_trigger(trigger_data)
+                target = transition.target if set_target_as_state else None
+                ctx.set_transition(transition, target=target)
+                if kwargs_extra:
+                    ctx.previous_configuration = kwargs_extra.get("previous_configuration")
+                    ctx.new_configuration = kwargs_extra.get("new_configuration")
+                    ctx.has_configs = True
+                try:
+                    result += executor.call_ctx(ctx, on_error)
+                finally:
+                    ctx.has_configs = False
+                continue
             target = transition.target if set_target_as_state else None
             args, kwargs = self._get_args_kwargs(
                 transition,
                 trigger_data,
                 target=target,
             )
-            kwargs.update(kwargs_extra)
+            if kwargs_extra:
+                kwargs.update(kwargs_extra)
 
-            result += self.sm._callbacks.call(get_key(transition), *args, **kwargs)
+            if executor is not None:
+                result += executor.call(*args, on_error=on_error, **kwargs)
 
         return result
 
@@ -588,8 +702,28 @@ class BaseEngine:
         """Compute entry set, ordering, and new configuration. Pure computation, no callbacks.
 
         Returns:
-            (ordered_states, states_for_default_entry, default_history_content, new_configuration)
+            (ordered_states, initial_transitions, default_history_content, new_configuration)
         """
+        if len(enabled_transitions) == 1:
+            t_plan = self._transition_plan(enabled_transitions[0])
+            if t_plan is not None:
+                if t_plan.unchanged_config:
+                    new_configuration = previous_configuration
+                elif (
+                    t_plan.is_root_domain
+                    and t_plan.ordered_exit is not None
+                    and len(previous_configuration) == len(states_to_exit)
+                    and len(states_to_exit) == len(t_plan.ordered_exit)
+                ):
+                    new_configuration = OrderedSet(t_plan.entry_states)
+                else:
+                    new_configuration = OrderedSet(
+                        s for s in previous_configuration if s not in states_to_exit
+                    )
+                    new_configuration.update(t_plan.entry_states)
+                self._debug("%s States to enter: %s", self._log_id, t_plan.entry_states)
+                return t_plan.ordered_entry, t_plan.initial_transitions, {}, new_configuration
+
         states_to_enter = OrderedSet[StateTransition]()
         states_for_default_entry = OrderedSet[StateTransition]()
         default_history_content: dict[State, Any] = {}
@@ -612,7 +746,8 @@ class BaseEngine:
         new_configuration.update(states_targets_to_enter)
         self._debug("%s States to enter: %s", self._log_id, states_targets_to_enter)
 
-        return ordered_states, states_for_default_entry, default_history_content, new_configuration
+        initial_transitions = {i.state: i.transition for i in states_for_default_entry}
+        return ordered_states, initial_transitions, default_history_content, new_configuration
 
     def _add_state_to_configuration(self, target: State):
         """Add a state to the configuration if not using atomic updates."""
@@ -639,6 +774,16 @@ class BaseEngine:
         config = self.sm.configuration
         parents = {state._parent for state in config}
         return (state for state in config if state.is_atomic or state not in parents)
+
+    def _iter_active_atomic_states(self) -> Iterator[State]:
+        """Yield compiled atomic states active as leaves in the current configuration."""
+        if self._may_have_empty_regions:
+            for state in self._active_leaf_states():
+                yield state._state if type(state) is InstanceState else state
+            return
+        for state in self.sm.configuration:
+            if state.is_atomic:
+                yield state._state if type(state) is InstanceState else state
 
     def _emit_done_state(
         self,
@@ -737,6 +882,30 @@ class BaseEngine:
         if pending_parallels:
             self._complete_parallels(pending_parallels)
 
+    def _call_state_callbacks(
+        self,
+        key: str,
+        transition: Transition,
+        trigger_data: TriggerData,
+        on_error: "Callable[[Exception], None] | None",
+        target: "State | None" = None,
+        source: "State | None" = None,
+    ) -> list:
+        executor = self.sm._callbacks._registry.get(key)
+        if not self._has_prepare:
+            if executor is None:
+                return []
+            ctx = self._ensure_ctx()
+            ctx.set_from_trigger(trigger_data)
+            ctx.set_transition(transition, target=target, source=source)
+            return executor.call_ctx(ctx, on_error)
+        args, kwargs = self._get_args_kwargs(
+            transition, trigger_data, target=target, source=source
+        )
+        if executor is None:
+            return []
+        return executor.call(*args, on_error=on_error, **kwargs)
+
     def _enter_states(
         self,
         enabled_transitions: list[Transition],
@@ -746,7 +915,7 @@ class BaseEngine:
     ):
         """Enter the states as determined by the given transitions."""
         on_error = self._on_error_handler()
-        ordered_states, states_for_default_entry, default_history_content, new_configuration = (
+        ordered_states, initial_transitions, default_history_content, new_configuration = (
             self._prepare_entry_states(enabled_transitions, states_to_exit, previous_configuration)
         )
 
@@ -787,33 +956,23 @@ class BaseEngine:
             {s._parent for s in new_configuration} if self._may_have_empty_regions else None
         )
         pending_parallels: dict[State, tuple[tuple, dict]] = {}
-        initial_transitions = {i.state: i.transition for i in states_for_default_entry}
+        registry = self.sm._callbacks._registry
         for info in ordered_states:
             target = info.state
-            transition = info.transition
-            args, kwargs = self._get_args_kwargs(
-                transition,
-                trigger_data,
-                target=target,
-            )
-
             self._debug("%s Entering state: %s", self._log_id, target)
             self._add_state_to_configuration(target)
 
-            # Execute `onentry` handlers — each handler is a separate block per
-            # SCXML spec: errors in one block MUST NOT affect other blocks.
-            on_entry_result = self.sm._callbacks.call(
-                target.enter.key, *args, on_error=on_error, **kwargs
+            on_entry_result = self._call_state_callbacks(
+                target.enter.key, info.transition, trigger_data, on_error, target=target
             )
 
             initial_transition = initial_transitions.get(target)
-            if initial_transition is not None and initial_transition.on.key in self.sm._callbacks:
-                init_args, init_kwargs = self._get_args_kwargs(initial_transition, trigger_data)
-                self.sm._callbacks.call(
+            if initial_transition is not None and initial_transition.on.key in registry:
+                self._call_state_callbacks(
                     initial_transition.on.key,
-                    *init_args,
-                    on_error=on_error_initial,
-                    **init_kwargs,
+                    initial_transition,
+                    trigger_data,
+                    on_error_initial,
                 )
 
             if default_history_content:
@@ -826,7 +985,7 @@ class BaseEngine:
                 )
 
             # Mark state for invocation if it has invoke callbacks registered
-            if target.invoke.key in self.sm._callbacks:
+            if target.invoke.key in registry:
                 self._invoke_manager.mark_for_invoke(target, trigger_data.kwargs)
 
             if target.final:
@@ -848,93 +1007,25 @@ class BaseEngine:
     def compute_entry_set(
         self, transitions, states_to_enter, states_for_default_entry, default_history_content
     ):
-        """
-        Compute the set of states to be entered based on the given transitions.
-
-        Args:
-            transitions: A list of transitions.
-            states_to_enter: A set to store the states that need to be entered.
-            states_for_default_entry: A set to store compound states requiring default entry
-            processing.
-            default_history_content: A dictionary to hold temporary content for history states.
-        """
-        for transition in transitions:
-            # Determine the ancestor state (transition domain)
-            ancestor = self.get_transition_domain(transition)
-            if (
-                ancestor is not None
-                and not ancestor._is_root
-                and (
-                    ancestor in transition.targets
-                    or (
-                        self._complete_on_enclosing_target
-                        and len(transition.targets) == 1
-                        and ancestor._parent == transition.targets[0]
-                    )
-                )
-            ):
-                continue
-
-            # Process each target state of the transition
-            for target_state in transition.targets:
-                info = StateTransition(transition=transition, state=target_state)
-                self.add_descendant_states_to_enter(
-                    info, states_to_enter, states_for_default_entry, default_history_content
-                )
-
-            # Add ancestor states to enter for each effective target state
-            for effective_target in self.get_effective_target_states(transition):
-                if effective_target == ancestor:
-                    continue
-                info = StateTransition(transition=transition, state=effective_target)
-                self.add_ancestor_states_to_enter(
-                    info,
-                    ancestor,
-                    states_to_enter,
-                    states_for_default_entry,
-                    default_history_content,
-                )
-
-    def add_descendant_states_to_enter(
-        self,
-        info: StateTransition,
-        states_to_enter,
-        states_for_default_entry,
-        default_history_content,
-    ):
-        """
-        Add the given state and its descendants to the entry set.
-
-        Args:
-            state: The state to add to the entry set.
-            states_to_enter: A set to store the states that need to be entered.
-            states_for_default_entry: A set to track compound states requiring default entry
-            processing.
-            default_history_content: A dictionary to hold temporary content for history states.
-        """
-        state = info.state
-
-        if state and state.is_history:
+        def on_history(info: StateTransition) -> None:
             self._add_history_states_to_enter(
                 info,
-                cast(HistoryState, state),
+                cast(HistoryState, info.state),
                 states_to_enter,
                 states_for_default_entry,
                 default_history_content,
+                on_history,
             )
-            return
 
-        # Add the state to the entry set
-        states_to_enter.add(info)
-        state = info.state
-
-        if state.parallel:
-            self._add_regions_to_enter(
-                info, states_to_enter, states_for_default_entry, default_history_content
-            )
-        elif state.is_compound:
-            self._add_initial_states_to_enter(
-                info, states_to_enter, states_for_default_entry, default_history_content
+        for transition in transitions:
+            populate_entry_set(
+                transition,
+                self.get_transition_domain(transition),
+                self.get_effective_target_states(transition),
+                self._complete_on_enclosing_target,
+                states_to_enter,
+                states_for_default_entry,
+                on_history,
             )
 
     def _add_history_states_to_enter(
@@ -944,6 +1035,7 @@ class BaseEngine:
         states_to_enter,
         states_for_default_entry,
         default_history_content,
+        on_history: Callable[[StateTransition], None],
     ):
         """Add the states a history state stands for.
 
@@ -968,11 +1060,11 @@ class BaseEngine:
                 if state.type.is_deep:
                     states_to_enter.add(info_to_add)
                 else:
-                    self.add_descendant_states_to_enter(
+                    add_descendants_to_enter(
                         info_to_add,
                         states_to_enter,
                         states_for_default_entry,
-                        default_history_content,
+                        on_history,
                     )
         elif state.transitions:
             self._debug(
@@ -988,11 +1080,11 @@ class BaseEngine:
             ]
             default_history_content[parent] = infos
             for info_to_add in infos:
-                self.add_descendant_states_to_enter(
+                add_descendants_to_enter(
                     info_to_add,
                     states_to_enter,
                     states_for_default_entry,
-                    default_history_content,
+                    on_history,
                 )
         else:
             self._debug(
@@ -1004,112 +1096,23 @@ class BaseEngine:
             )
             parent_info = StateTransition(transition=info.transition, state=parent)
             if self.get_transition_domain(info.transition) == parent:
-                # The parent stays active: only its default descendants are entered.
-                self._add_initial_states_to_enter(
-                    parent_info, states_to_enter, states_for_default_entry, default_history_content
+                add_compound_initial_to_enter(
+                    parent_info, states_to_enter, states_for_default_entry, on_history
                 )
             else:
-                self.add_descendant_states_to_enter(
-                    parent_info, states_to_enter, states_for_default_entry, default_history_content
+                add_descendants_to_enter(
+                    parent_info, states_to_enter, states_for_default_entry, on_history
                 )
             return
 
         for info_to_add in infos:
-            self.add_ancestor_states_to_enter(
+            add_ancestors_to_enter(
                 info_to_add,
                 parent,
                 states_to_enter,
                 states_for_default_entry,
-                default_history_content,
+                on_history,
             )
-
-    def _add_regions_to_enter(
-        self,
-        info: StateTransition,
-        states_to_enter,
-        states_for_default_entry,
-        default_history_content,
-    ):
-        """Add each region of a parallel state, unless a state inside it is already entered."""
-        for child_state in info.state.states:
-            if not any(s.state.is_descendant(child_state) for s in states_to_enter):
-                info_to_add = StateTransition(transition=info.transition, state=child_state)
-                self.add_descendant_states_to_enter(
-                    info_to_add,
-                    states_to_enter,
-                    states_for_default_entry,
-                    default_history_content,
-                )
-
-    def _add_initial_states_to_enter(
-        self,
-        info: StateTransition,
-        states_to_enter,
-        states_for_default_entry,
-        default_history_content,
-    ):
-        """Add the states a compound state's initial transition targets."""
-        state = info.state
-        transition = next((t for t in state.transitions if t.initial), None)
-        if transition is None:
-            return
-        states_for_default_entry.add(StateTransition(transition=transition, state=state))
-        # Process all targets (supports multi-target initial transitions for parallel regions)
-        for initial_target in transition.targets:
-            info_initial = StateTransition(transition=transition, state=initial_target)
-            self.add_descendant_states_to_enter(
-                info_initial,
-                states_to_enter,
-                states_for_default_entry,
-                default_history_content,
-            )
-        for initial_target in transition.targets:
-            info_initial = StateTransition(transition=transition, state=initial_target)
-            self.add_ancestor_states_to_enter(
-                info_initial,
-                state,
-                states_to_enter,
-                states_for_default_entry,
-                default_history_content,
-            )
-
-    def add_ancestor_states_to_enter(
-        self,
-        info: StateTransition,
-        ancestor,
-        states_to_enter,
-        states_for_default_entry,
-        default_history_content,
-    ):
-        """
-        Add ancestors of the given state to the entry set.
-
-        Args:
-            state: The state whose ancestors are to be added.
-            ancestor: The upper bound ancestor (exclusive) to stop at.
-            states_to_enter: A set to store the states that need to be entered.
-            states_for_default_entry: A set to track compound states requiring default entry
-            processing.
-            default_history_content: A dictionary to hold temporary content for history states.
-        """
-        state = info.state
-        assert state
-        for anc in state.ancestors(parent=ancestor):
-            # Add the ancestor to the entry set
-            info_to_add = StateTransition(transition=info.transition, state=anc)
-            states_to_enter.add(info_to_add)
-
-            if anc.parallel:
-                # Handle parallel states
-                for child in anc.states:
-                    if not any(s.state.is_descendant(child) for s in states_to_enter):
-                        info_to_add = StateTransition(transition=info.transition, state=child)
-                        self.add_descendant_states_to_enter(
-                            info_to_add,
-                            states_to_enter,
-                            states_for_default_entry,
-                            default_history_content,
-                        )
 
     def _check_root_final_state(self):
         """SCXML spec: terminate when the root configuration is final.

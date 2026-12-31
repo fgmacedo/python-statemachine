@@ -1247,6 +1247,7 @@ class TestProtectedApiAttrsCompleteness:
             "_add_listener",
             "_attach_listeners",
             "_bind_event",
+            "_bound_events",
             "_build_configuration",
             "_callbacks",
             "_check_instance_callback_names",

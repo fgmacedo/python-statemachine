@@ -2,6 +2,9 @@ from itertools import count
 from typing import TYPE_CHECKING
 from typing import Any
 
+from .callbacks import _GENERIC_AFTER_TRANSITION
+from .callbacks import _GENERIC_BEFORE_TRANSITION
+from .callbacks import _GENERIC_ON_TRANSITION
 from .callbacks import CallbackGroup
 from .callbacks import CallbackPriority
 from .callbacks import CallbackSpec
@@ -12,6 +15,7 @@ from .exceptions import InvalidDefinition
 from .i18n import _
 
 if TYPE_CHECKING:
+    from .event import Event
     from .statemachine import State
 
 
@@ -25,6 +29,17 @@ _TRANSITION_GROUPERS: dict[str, CallbackGroup] = {
     "after": CallbackGroup.AFTER,
     "cond": CallbackGroup.COND,
 }
+
+_GENERIC_TRANSITION_SPECS = (
+    _GENERIC_BEFORE_TRANSITION,
+    _GENERIC_ON_TRANSITION,
+    _GENERIC_AFTER_TRANSITION,
+)
+_GENERIC_TRANSITION_NAMES = (
+    "before_transition",
+    "on_transition",
+    "after_transition",
+)
 
 
 class Transition:
@@ -132,7 +147,12 @@ class Transition:
             if internal:
                 raise InvalidDefinition(_("Initial transitions cannot be marked internal."))
 
-        self._events = Events() if event is None else Events().add(event)
+        if event is None:
+            ev = object.__new__(Events)
+            ev._items = []
+            self._events = ev
+        else:
+            self._events = Events().add(event)
         self._specs = CallbackSpecList()
         self._order: int = _next_transition_order()
         if (
@@ -144,6 +164,62 @@ class Transition:
             or unless is not None
         ):
             self._add_inline_callbacks(validators, before, on, after, cond, unless)
+
+    @classmethod
+    def _dsl_single(cls, source: "State", target: "State | None") -> "Transition":
+        self = object.__new__(cls)
+        self.source = source
+        self._targets = [target] if target is not None else []
+        self.internal = False
+        self.initial = False
+        self.is_self = target is source
+        ev = object.__new__(Events)
+        ev._items = []
+        self._events = ev
+        self._specs = CallbackSpecList._empty()
+        self._order = _next_transition_order()
+        return self
+
+    @classmethod
+    def _compiled(
+        cls,
+        source: "State",
+        target: "State | list[State] | None" = None,
+        *,
+        internal: bool = False,
+        initial: bool = False,
+        events: "list[Event] | None" = None,
+        order: int = 0,
+    ) -> "Transition":
+        self = object.__new__(cls)
+        self.source = source
+        if isinstance(target, list):
+            self._targets = target
+            first_target = target[0] if target else None
+        elif target is not None:
+            self._targets = [target]
+            first_target = target
+        else:
+            self._targets = []
+            first_target = None
+        self.internal = internal
+        self.initial = initial
+        self.is_self = first_target is source
+        if internal and not (
+            self.is_self or (first_target is not None and first_target.is_descendant(source))
+        ):
+            raise InvalidDefinition(
+                _(
+                    "Not a valid internal transition from source {source!r}, "
+                    "target {target!r} should be self or a descendant."
+                ).format(source=source, target=first_target)
+            )
+        ev = object.__new__(Events)
+        ev._items = events if events is not None else []
+        self._events = ev
+        self._specs = CallbackSpecList._empty()
+        self._order = order or _next_transition_order()
+        return self
 
     def _add_inline_callbacks(self, validators, before, on, after, cond, unless) -> None:
         if validators is not None:
@@ -213,68 +289,54 @@ class Transition:
             return
 
         events = self._events._items
-        if not specs.items and len(events) == 1 and events[0] != "transition":
-            event = events[0]
-            same_event_cond = event.is_same_event
-            before_ev = f"before_{event}"
-            on_ev = f"on_{event}"
-            after_ev = f"after_{event}"
-            specs._add_conventions_unchecked(
-                (
-                    CallbackSpec(
+        if not specs._items:
+            if not events:
+                specs._add_conventions_unchecked(
+                    _GENERIC_TRANSITION_SPECS,
+                    _GENERIC_TRANSITION_NAMES,
+                )
+                return
+            if len(events) == 1 and events[0] != "transition":
+                event = events[0]
+                same_event_cond = event.is_same_event
+                before_ev = f"before_{event}"
+                on_ev = f"on_{event}"
+                after_ev = f"after_{event}"
+                conv = CallbackSpec._convention
+                specs._add_conventions_unchecked(
+                    (
+                        _GENERIC_BEFORE_TRANSITION,
+                        _GENERIC_ON_TRANSITION,
+                        conv(
+                            before_ev,
+                            CallbackGroup.BEFORE,
+                            CallbackPriority.NAMING,
+                            same_event_cond,
+                        ),
+                        conv(on_ev, CallbackGroup.ON, CallbackPriority.NAMING, same_event_cond),
+                        conv(
+                            after_ev,
+                            CallbackGroup.AFTER,
+                            CallbackPriority.NAMING,
+                            same_event_cond,
+                        ),
+                        _GENERIC_AFTER_TRANSITION,
+                    ),
+                    (
                         "before_transition",
-                        CallbackGroup.BEFORE,
-                        is_convention=True,
-                        priority=CallbackPriority.GENERIC,
-                    ),
-                    CallbackSpec(
                         "on_transition",
-                        CallbackGroup.ON,
-                        is_convention=True,
-                        priority=CallbackPriority.GENERIC,
-                    ),
-                    CallbackSpec(
                         before_ev,
-                        CallbackGroup.BEFORE,
-                        is_convention=True,
-                        cond=same_event_cond,
-                        priority=CallbackPriority.NAMING,
-                    ),
-                    CallbackSpec(
                         on_ev,
-                        CallbackGroup.ON,
-                        is_convention=True,
-                        cond=same_event_cond,
-                        priority=CallbackPriority.NAMING,
-                    ),
-                    CallbackSpec(
                         after_ev,
-                        CallbackGroup.AFTER,
-                        is_convention=True,
-                        cond=same_event_cond,
-                        priority=CallbackPriority.NAMING,
-                    ),
-                    CallbackSpec(
                         "after_transition",
-                        CallbackGroup.AFTER,
-                        is_convention=True,
-                        priority=CallbackPriority.AFTER,
                     ),
-                ),
-                (
-                    "before_transition",
-                    "on_transition",
-                    before_ev,
-                    on_ev,
-                    after_ev,
-                    "after_transition",
-                ),
-            )
-            return
+                )
+                return
 
+        add_spec = specs._add_convention_spec
         add = specs._add_convention
-        add("before_transition", CallbackGroup.BEFORE, CallbackPriority.GENERIC)
-        add("on_transition", CallbackGroup.ON, CallbackPriority.GENERIC)
+        add_spec(_GENERIC_BEFORE_TRANSITION)
+        add_spec(_GENERIC_ON_TRANSITION)
 
         for event in events:
             same_event_cond = event.is_same_event
@@ -282,7 +344,7 @@ class Transition:
             add(f"on_{event}", CallbackGroup.ON, CallbackPriority.NAMING, same_event_cond)
             add(f"after_{event}", CallbackGroup.AFTER, CallbackPriority.NAMING, same_event_cond)
 
-        add("after_transition", CallbackGroup.AFTER, CallbackPriority.AFTER)
+        add_spec(_GENERIC_AFTER_TRANSITION)
 
     def match(self, event: str):
         return self._events.match(event)

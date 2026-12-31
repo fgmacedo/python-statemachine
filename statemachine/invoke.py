@@ -316,6 +316,8 @@ class InvokeManager:
 
     def cancel_for_state(self, state: "State"):
         """Called by ``_exit_states()`` before exiting a state."""
+        if not self._active and not self._pending:
+            return
         self._debug("%s invoke cancel_for_state: %s", self._log_id, state.id)
         for inv_id, inv in list(self._active.items()):
             if inv.state_id == state.id and not inv.ctx.cancelled.is_set():
@@ -327,6 +329,8 @@ class InvokeManager:
 
     def cancel_all(self):
         """Cancel all active invocations."""
+        if not self._active:
+            return
         self._debug("%s invoke cancel_all: %d active", self._log_id, len(self._active))
         for inv_id in list(self._active.keys()):
             self._cancel(inv_id)
@@ -351,6 +355,8 @@ class InvokeManager:
 
     def spawn_pending_sync(self):
         """Spawn invoke handlers for all states marked for invocation (sync engine)."""
+        if not self._pending and not self._active:
+            return
         # Opportunistically clean up finished invocations before spawning new ones.
         self._cleanup_terminated()
 
@@ -443,6 +449,8 @@ class InvokeManager:
 
     async def spawn_pending_async(self):
         """Spawn invoke handlers for all states marked for invocation (async engine)."""
+        if not self._pending and not self._active:
+            return
         # Opportunistically clean up finished invocations before spawning new ones.
         self._cleanup_terminated()
 
@@ -692,18 +700,7 @@ class InvokeManager:
 
     # --- Helpers ---
 
-    def handle_external_event(self, trigger_data) -> None:
-        """Run finalize blocks and autoforward for active invocations.
-
-        Called by the engine before processing each external event.
-        For each active invocation whose handler has ``on_finalize`` or
-        ``on_event`` (autoforward), delegate accordingly.
-        """
-        event_name = str(trigger_data.event) if trigger_data.event else None
-        if event_name is None:
-            return
-
-        # Tag done.invoke events with the invokeid
+    def _tag_completion_event(self, event_name: str, trigger_data: "TriggerData") -> None:
         if event_name.startswith("done.invoke."):
             invokeid = event_name[len("done.invoke.") :]
             trigger_data.kwargs.setdefault("_invokeid", invokeid)
@@ -712,6 +709,19 @@ class InvokeManager:
             inv_id = self._pending_error_ids.pop(id(trigger_data.kwargs.get("error")), None)
             if inv_id is not None:
                 self._pending_outcomes.pop(inv_id, None)
+
+    def handle_external_event(self, trigger_data) -> None:
+        """Run finalize blocks and autoforward for active invocations.
+
+        Called by the engine before processing each external event.
+        For each active invocation whose handler has ``on_finalize`` or
+        ``on_event`` (autoforward), delegate accordingly.
+        """
+        if (not self._active and not self._pending_outcomes) or not trigger_data.event:
+            return
+        event_name = str(trigger_data.event)
+
+        self._tag_completion_event(event_name, trigger_data)
 
         for inv in list(self._active.values()):
             handler = inv._handler

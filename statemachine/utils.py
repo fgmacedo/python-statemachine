@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -11,7 +12,7 @@ def qualname(cls):
     """
     Returns a fully qualified name of the class, to avoid name collisions.
     """
-    return ".".join([cls.__module__, cls.__name__])
+    return f"{cls.__module__}.{cls.__name__}"
 
 
 def ensure_iterable(obj):
@@ -27,6 +28,7 @@ def ensure_iterable(obj):
         return [obj]
 
 
+@functools.lru_cache(maxsize=2048)
 def humanize_id(id: str) -> str:
     """Convert a machine identifier to a human-readable name.
 
@@ -39,6 +41,8 @@ def humanize_id(id: str) -> str:
     >>> humanize_id("error.execution")
     'Error execution'
     """
+    if "_" not in id and "." not in id:
+        return id.strip().capitalize()
     return id.replace("_", " ").replace(".", " ").strip().capitalize()
 
 
