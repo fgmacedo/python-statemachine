@@ -10,6 +10,7 @@ import pytest
 from statemachine.contrib.diagram.extract import extract
 from statemachine.contrib.diagram.model import DiagramGraph
 from statemachine.contrib.diagram.model import DiagramState
+from statemachine.io import create_machine_class_from_definition
 from statemachine.orderedset import OrderedSet
 
 from statemachine import HistoryState
@@ -350,8 +351,8 @@ class TestDiagram:
         graph = extract(Regions)
 
         ids = [state.id for state in _flatten(graph.states)]
-        assert ids == ["off", "p", "a", "p_a_idle", "p_a_busy", "b", "p_b_idle", "p_b_busy"]
-        assert {("p_a_idle", "p_a_busy", "Go a"), ("p_b_idle", "p_b_busy", "Go b")} <= self._edges(
+        assert ids == ["off", "p", "a", "p.a.idle", "p.a.busy", "b", "p.b.idle", "p.b.busy"]
+        assert {("p.a.idle", "p.a.busy", "Go a"), ("p.b.idle", "p.b.busy", "Go b")} <= self._edges(
             graph
         )
 
@@ -362,25 +363,30 @@ class TestDiagram:
 
         active = {state.id for state in _flatten(extract(sm).states) if state.is_active}
 
-        assert active == {"p", "a", "p_a_idle", "b", "p_b_busy"}
+        assert active == {"p", "a", "p.a.idle", "b", "p.b.busy"}
 
     def test_qualified_node_id_avoids_an_existing_id(self):
-        class Clash(StateChart):
-            class p(State.Parallel, initial=True):
-                class a(State.Compound):
-                    idle = State(value=1, initial=True)
-                    p_a_idle = State(value=2)
-                    go_a = idle.to(p_a_idle)
-
-                class b(State.Compound):
-                    idle = State(value=3, initial=True)
-                    p_b_idle = State(value=4)
-                    go_b = idle.to(p_b_idle)
+        Clash = create_machine_class_from_definition(
+            "Clash",
+            states={
+                "idle": {"initial": True, "on": {"go": [{"target": "p"}]}},
+                "p": {
+                    "on": {"restart": [{"target": "p"}]},
+                    "states": {
+                        "idle": {
+                            "value": "inner",
+                            "initial": True,
+                            "on": {"next": [{"target": "p.idle"}]},
+                        },
+                        "p.idle": {},
+                    },
+                },
+            },
+        )
 
         ids = [state.id for state in _flatten(extract(Clash).states)]
 
-        assert len(ids) == len(set(ids))
-        assert {"p_a_idle", "p_b_idle"} <= set(ids)
+        assert ids == ["idle", "p", "p.idle_", "p.idle"]
 
     def test_top_level_state_keeps_its_id(self):
         class Nested(StateChart):
@@ -390,23 +396,36 @@ class TestDiagram:
 
         assert [state.id for state in _flatten(extract(Nested).states)] == [
             "run",
-            "run_run",
+            "run.run",
             "fast",
         ]
 
     def test_paths_that_join_to_the_same_text_get_distinct_ids(self):
-        class Joined(StateChart):
-            class p(State.Compound, initial=True):
-                class a_b(State.Compound, initial=True):
-                    idle = State(value=1, initial=True)
-
-            class p_a(State.Compound):
-                class b(State.Compound, initial=True):
-                    idle = State(value=2, initial=True)
-
-            go = p.to(p_a)
-            back = p_a.to(p)
+        Joined = create_machine_class_from_definition(
+            "Joined",
+            states={
+                "p": {
+                    "initial": True,
+                    "on": {"go": [{"target": "p.a"}]},
+                    "states": {
+                        "a.b": {
+                            "initial": True,
+                            "states": {"idle": {"value": 1, "initial": True}},
+                        }
+                    },
+                },
+                "p.a": {
+                    "on": {"back": [{"target": "p"}]},
+                    "states": {
+                        "b": {
+                            "initial": True,
+                            "states": {"idle": {"value": 2, "initial": True}},
+                        }
+                    },
+                },
+            },
+        )
 
         ids = [state.id for state in _flatten(extract(Joined).states)]
 
-        assert len(ids) == len(set(ids))
+        assert ids == ["p", "a.b", "p.a.b.idle", "p.a", "b", "p.a.b.idle_"]

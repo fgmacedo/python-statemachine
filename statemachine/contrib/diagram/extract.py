@@ -29,7 +29,7 @@ def _node_ids(states: "list[State]") -> "dict[State, str]":
         node_id = state.id
         ancestors = [ancestor.id for ancestor in state.ancestors()]
         if ancestors and counts[node_id] > 1:
-            node_id = "_".join([*reversed(ancestors), node_id])
+            node_id = ".".join([*reversed(ancestors), node_id])
             while node_id in taken:
                 node_id += "_"
             taken.add(node_id)
