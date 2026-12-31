@@ -1,4 +1,3 @@
-import asyncio
 import threading
 from bisect import insort
 from collections.abc import Callable
@@ -653,15 +652,13 @@ class CallbacksExecutor:
         on_error: "Callable[[Exception], None] | None" = None,
     ) -> list[Any]:
         event_str = ctx.event_str
-        if on_error is None:
-            matching = [cb for cb in self.items if self._matches_ctx(cb, event_str, ctx)]
-            if not matching:
-                return []
-            if len(matching) == 1:
-                return [await self._invoke_one_async_ctx(matching[0], ctx)]
-            return await asyncio.gather(*(self._invoke_one_async_ctx(cb, ctx) for cb in matching))
-
         results: list[Any] = []
+        if on_error is None:
+            for cb in self.items:
+                if self._matches_ctx(cb, event_str, ctx):
+                    results.append(await self._invoke_one_async_ctx(cb, ctx))
+            return results
+
         for cb in self.items:
             if not self._matches_ctx(cb, event_str, ctx):
                 continue
@@ -731,15 +728,13 @@ class CallbacksExecutor:
     async def async_call(
         self, *args, on_error: "Callable[[Exception], None] | None" = None, **kwargs
     ) -> list[Any]:
+        results: list[Any] = []
         if on_error is None:
-            matching = [callback for callback in self.items if callback.condition(*args, **kwargs)]
-            if not matching:
-                return []
-            if len(matching) == 1:
-                return [await matching[0](*args, **kwargs)]
-            return await asyncio.gather(*(callback(*args, **kwargs) for callback in matching))
+            for callback in self.items:
+                if callback.condition(*args, **kwargs):
+                    results.append(await callback(*args, **kwargs))
+            return results
 
-        results = []
         for callback in self.items:
             if callback.condition(*args, **kwargs):  # pragma: no branch
                 try:

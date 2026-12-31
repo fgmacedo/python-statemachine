@@ -39,11 +39,11 @@ from .i18n import _
 from .model import Model
 from .signature import SignatureAdapter
 from .state import InstanceState
+from .state import State
 from .utils import run_async_from_sync
 
 if TYPE_CHECKING:
     from .compiler import CompiledStateChart
-    from .state import State
     from .states import States
 
 TModel = TypeVar("TModel")
@@ -329,6 +329,8 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
     def __getstate__(self):
         inst_dict: dict[str, Any] = object.__getattribute__(self, "__dict__")
         state = {k: v for k, v in inst_dict.items() if not isinstance(v, InstanceState)}
+        state["history_values"] = {k: [s.value for s in v] for k, v in self.history_values.items()}
+        state["_engine_running"] = self._engine.running
         del state["_callbacks"]
         del state["_config"]
         del state["_engine"]
@@ -337,8 +339,14 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         listeners = state.pop("_listeners")
+        raw_history = state.pop("history_values", {})
+        engine_running = state.pop("_engine_running", True)
         inst_dict: dict[str, Any] = object.__getattribute__(self, "__dict__")
         inst_dict.update(state)
+        self.history_values = {
+            k: [self.states_map[v.value if isinstance(v, State) else v] for v in vals]
+            for k, vals in raw_history.items()
+        }
         self._bound_events = {}
         self._callbacks = CallbacksRegistry()
         self._config = self._build_configuration()
@@ -350,7 +358,10 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         if listeners:
             self._attach_listeners(listeners.values(), check_names=False)
         self._engine = self._get_engine()
-        self._engine.start()
+        if engine_running:
+            self._engine.start()
+        else:
+            self._engine.running = False
 
     def _get_initial_configuration(self):
         initial_state_values = self.start_configuration_values

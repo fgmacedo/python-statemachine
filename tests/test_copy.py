@@ -9,6 +9,7 @@ from enum import auto
 import pytest
 from statemachine.states import States
 
+from statemachine import HistoryState
 from statemachine import State
 from statemachine import StateChart
 
@@ -224,6 +225,86 @@ class _PicklableCompoundChart(StateChart):
 
     done = State(final=True)
     leave = shire.to(done)
+
+
+class _PicklableHistoryChart(StateChart):
+    class outer(State.Compound, initial=True):
+        class inner(State.Compound, initial=True):
+            a = State(initial=True)
+            b = State()
+            step = a.to(b) | b.to(a)
+
+        sh = HistoryState(type="shallow")
+        dh = HistoryState(type="deep")
+
+    outside = State()
+    done = State(final=True)
+
+    leave = outer.to(outside)
+    restore = outside.to(outer.dh)
+    finish = outer.to(done) | outside.to(done)
+
+    def __init__(self):
+        self.entered: list[str] = []
+        super().__init__()
+
+    def on_enter_b(self):
+        self.entered.append("b")
+
+
+def test_copy_preserves_recorded_history_and_rebinds_state_callbacks(copy_method):
+    sm = _PicklableHistoryChart()
+    sm.step()
+    sm.leave()
+    assert "dh" in sm.history_values
+    assert "sh" in sm.history_values
+    # Pre-copy canonical State identity verifies BaseEngine._record_history unwraps InstanceState.
+    assert all(s is _PicklableHistoryChart.states_map[s.value] for s in sm.history_values["dh"])
+    assert all(s is _PicklableHistoryChart.states_map[s.value] for s in sm.history_values["sh"])
+
+    sm2 = copy_method(sm)
+    assert [s.id for s in sm2.history_values["dh"]] == [s.id for s in sm.history_values["dh"]]
+    assert [s.id for s in sm2.history_values["sh"]] == [s.id for s in sm.history_values["sh"]]
+    assert all(s is _PicklableHistoryChart.states_map[s.value] for s in sm2.history_values["dh"])
+    assert all(s is _PicklableHistoryChart.states_map[s.value] for s in sm2.history_values["sh"])
+
+    sm2.restore()
+    assert "b" in sm2.configuration_values
+    assert sm2.outer.inner.b.is_history is False
+    assert sm2.entered == ["b", "b"]
+
+
+def test_copy_preserves_terminated_state_and_stopped_engine(copy_method):
+    sm = _PicklableHistoryChart()
+    sm.finish()
+    assert sm.is_terminated is True
+
+    sm2 = copy_method(sm)
+    assert sm2.is_terminated is True
+    assert sm2.done.is_active
+
+    sm_async_stopped = AsyncTrafficLightMachine()
+    sm_async_stopped._engine.stop()
+    sm_async_copy = copy_method(sm_async_stopped)
+    assert sm_async_copy.is_terminated is True
+    assert sm_async_copy.current_state_value is None
+
+
+def test_setstate_accepts_legacy_payload_without_engine_running_and_raw_state_history():
+    sm = _PicklableHistoryChart()
+    sm.step()
+    sm.leave()
+    legacy_state = sm.__getstate__()
+    del legacy_state["_engine_running"]
+    legacy_state["history_values"] = {
+        "dh": [copy.deepcopy(_PicklableHistoryChart.states_map["b"])],
+    }
+
+    restored = object.__new__(_PicklableHistoryChart)
+    restored.__setstate__(legacy_state)
+    assert restored.is_terminated is False
+    assert restored.history_values["dh"] == [_PicklableHistoryChart.states_map["b"]]
+    assert restored.history_values["dh"][0] is _PicklableHistoryChart.states_map["b"]
 
 
 class _PicklableModel:
