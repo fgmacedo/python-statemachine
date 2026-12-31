@@ -203,8 +203,8 @@ class TestInternalTransitions:
 
         assert recorder.log == [
             "exit browsing",
-            "exit booked",
             "exit hotel",
+            "exit booked",
             "exit flight",
             "exit planning",
             "effect replan",

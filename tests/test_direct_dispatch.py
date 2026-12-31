@@ -1660,7 +1660,7 @@ class TestPublicContractRegressions:
             (OrderedSet(["A", "b1"]), "go", ["b1"], ["A", "C"]),
             ({"A", "b1"}, "go", ["b1"], ["A", "C"]),
             (OrderedSet(["A", "B", "b1", "b2"]), "go", ["b2", "b1", "B"], ["A", "C"]),
-            (OrderedSet(["A", "B", "b1", "D"]), "leave_root", ["b1", "B", "D", "A"], ["D"]),
+            (OrderedSet(["A", "B", "b1", "D"]), "leave_root", ["D", "b1", "B", "A"], ["D"]),
             (OrderedSet(["A", "B", "b1"]), "leave_root", ["b1", "B", "A"], ["D"]),
             ({"A", "B", "b1"}, "leave_root", ["b1", "B", "A"], ["D"]),
         ]:

@@ -734,7 +734,8 @@ class _BlueprintCompiler:
                 spec.bind_to_machine = True
             specs._add(spec, group=binding.group)
 
-    def _assign_order_and_initials(self, parent: State, order: int = 1) -> None:
+    def _assign_order_and_initials(self, parent: State, order: int = 1) -> int:
+        """Number the descendants of ``parent`` depth first and return the next free number."""
         children = (
             parent.states._states.values() if isinstance(parent.states, States) else parent.states
         )
@@ -746,16 +747,16 @@ class _BlueprintCompiler:
             state.document_order = order
             order += 1
             if state.states:
-                self._assign_order_and_initials(state, order)
+                order = self._assign_order_and_initials(state, order)
             if state._is_declared_initial:
                 declared.append(state)
 
         if parent._parallel:
-            return
+            return order
 
         explicit = [t for t in parent.transitions.transitions if t.initial]
         if self._resolve_explicit_or_empty_initial(parent, declared, explicit):
-            return
+            return order
 
         initial = declared[0] if declared else first_child
         assert initial is not None
@@ -764,6 +765,7 @@ class _BlueprintCompiler:
         if not parent._is_root:
             self.transition_owners[transition._specs._uid] = parent
         parent.transitions.transitions.append(transition)
+        return order
 
     def _resolve_explicit_or_empty_initial(
         self,
