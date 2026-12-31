@@ -200,8 +200,68 @@ class TestMermaidRendererActiveState:
         )
         result = MermaidRenderer().render(graph)
         assert "classDef active" in result
-        assert "s1:::active" in result
-        assert "s2:::active" not in result
+        assert "class s1 active" in result
+        assert "class s2 active" not in result
+
+    def test_ids_are_limited_to_what_the_class_statement_accepts(self):
+        graph = DiagramGraph(
+            name="Dotted",
+            states=[
+                DiagramState(
+                    id="p.a",
+                    name="P.a",
+                    type=StateType.REGULAR,
+                    is_initial=True,
+                    is_active=True,
+                    children=[
+                        DiagramState(
+                            id="p.a.idle",
+                            name="Idle",
+                            type=StateType.REGULAR,
+                            is_initial=True,
+                            is_active=True,
+                        ),
+                        DiagramState(id="fim_é", name="fim_é", type=StateType.REGULAR),
+                    ],
+                ),
+            ],
+            transitions=[DiagramTransition(source="p.a.idle", targets=["fim_é"], event="go")],
+            compound_state_ids={"p.a"},
+        )
+
+        assert MermaidRenderer().render(graph).splitlines() == [
+            "stateDiagram-v2",
+            "    direction LR",
+            '    state "P.a" as p_a {',
+            '        state "Idle" as p_a_idle',
+            '        state "fim_é" as fim__',
+            "        [*] --> p_a_idle",
+            "        p_a_idle --> fim__ : go",
+            "    }",
+            "    [*] --> p_a",
+            "",
+            "    classDef active fill:#40E0D0,stroke:#333",
+            "    class p_a_idle active",
+            "    class p_a active",
+        ]
+        assert graph.states[0].id == "p.a"
+
+    def test_limited_ids_stay_distinct(self):
+        graph = DiagramGraph(
+            name="Clash",
+            states=[
+                DiagramState(id="a.b", name="1", type=StateType.REGULAR, is_active=True),
+                DiagramState(id="a-b", name="2", type=StateType.REGULAR),
+                DiagramState(id="a_b", name="3", type=StateType.REGULAR),
+            ],
+        )
+
+        result = MermaidRenderer().render(graph)
+
+        assert 'state "1" as a_b_\n' in result
+        assert 'state "2" as a_b__\n' in result
+        assert 'state "3" as a_b\n' in result
+        assert "class a_b_ active" in result
 
     def test_no_active_state_no_classdef(self):
         graph = DiagramGraph(
@@ -503,7 +563,7 @@ class TestMermaidGraphMachine:
 
         sm = TrafficLightMachine()
         result = MermaidGraphMachine(sm).get_mermaid()
-        assert "green:::active" in result
+        assert "class green active" in result
 
     def test_facade_custom_config(self):
         from tests.examples.traffic_light_machine import TrafficLightMachine
@@ -561,7 +621,7 @@ class TestMermaidRendererEdgeCases:
             compound_state_ids={"comp"},
         )
         result = MermaidRenderer().render(graph)
-        assert "comp:::active" in result
+        assert "class comp active" in result
 
     def test_cross_scope_transition_rendered_at_parent(self):
         """Transition crossing compound boundaries is rendered at the parent scope."""
@@ -699,4 +759,4 @@ class TestMermaidRendererIntegration:
         sm = TrafficLightMachine()
         sm.send("cycle")
         result = MermaidGraphMachine(sm).get_mermaid()
-        assert "yellow:::active" in result
+        assert "class yellow active" in result

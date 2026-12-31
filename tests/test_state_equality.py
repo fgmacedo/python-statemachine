@@ -365,6 +365,16 @@ class TestDiagram:
 
         assert active == {"p", "a", "p.a.idle", "b", "p.b.busy"}
 
+    def test_mermaid_highlights_the_active_state_of_each_region(self):
+        sm = Regions()
+        sm.send("enter")
+        sm.send("go_b")
+
+        lines = format(sm, "mermaid").splitlines()
+
+        highlighted = [line.split()[1] for line in lines if line.startswith("    class ")]
+        assert highlighted == ["p_a_idle", "a", "p_b_busy", "b", "p"]
+
     def test_qualified_node_id_avoids_an_existing_id(self):
         Clash = create_machine_class_from_definition(
             "Clash",

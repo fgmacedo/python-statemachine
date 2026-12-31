@@ -267,7 +267,7 @@ class TestDiagramCmdLine:
         )
 
         content = out.read_text()
-        assert "yellow:::active" in content
+        assert "class yellow active" in content
 
 
 class TestQuickChart:
@@ -1604,7 +1604,7 @@ class TestFormat:
         sm = TrafficLightMachine()
         result = f"{sm:mermaid}"
         assert "stateDiagram-v2" in result
-        assert "green:::active" in result
+        assert "class green active" in result
 
     def test_format_mermaid_class(self):
         from tests.examples.traffic_light_machine import TrafficLightMachine

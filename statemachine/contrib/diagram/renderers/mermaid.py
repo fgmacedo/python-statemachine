@@ -1,4 +1,7 @@
+import re
+from collections.abc import Iterator
 from dataclasses import dataclass
+from dataclasses import replace
 
 from ..model import ActionType
 from ..model import DiagramAction
@@ -6,6 +9,55 @@ from ..model import DiagramGraph
 from ..model import DiagramState
 from ..model import DiagramTransition
 from ..model import StateType
+
+
+def _node_ids(states: list[DiagramState]) -> dict[str, str]:
+    """Map each state id to one made only of ASCII letters, digits and ``_``.
+
+    Mermaid draws any id, but its ``class`` statement accepts only these characters.
+    """
+    ids = [state.id for state in _iter_states(states)]
+    result = {state_id: re.sub(r"\W", "_", state_id, flags=re.ASCII) for state_id in ids}
+    taken = {state_id for state_id in ids if result[state_id] == state_id}
+    for state_id, node_id in result.items():
+        if node_id == state_id:
+            continue
+        while node_id in taken:
+            node_id += "_"
+        taken.add(node_id)
+        result[state_id] = node_id
+    return result
+
+
+def _iter_states(states: list[DiagramState]) -> Iterator[DiagramState]:
+    for state in states:
+        yield state
+        yield from _iter_states(state.children)
+
+
+def _rename_states(states: list[DiagramState], node_ids: dict[str, str]) -> list[DiagramState]:
+    return [
+        replace(state, id=node_ids[state.id], children=_rename_states(state.children, node_ids))
+        for state in states
+    ]
+
+
+def _with_node_ids(graph: DiagramGraph) -> DiagramGraph:
+    """Copy *graph* with ids that every Mermaid statement accepts."""
+    node_ids = _node_ids(graph.states)
+    return replace(
+        graph,
+        states=_rename_states(graph.states, node_ids),
+        transitions=[
+            replace(
+                transition,
+                source=node_ids.get(transition.source, transition.source),
+                targets=[node_ids.get(target, target) for target in transition.targets],
+            )
+            for transition in graph.transitions
+        ],
+        compound_state_ids={node_ids[state_id] for state_id in graph.compound_state_ids},
+    )
 
 
 @dataclass
@@ -42,6 +94,7 @@ class MermaidRenderer:
 
     def render(self, graph: DiagramGraph) -> str:
         """Render a DiagramGraph to a Mermaid stateDiagram-v2 string."""
+        graph = _with_node_ids(graph)
         self._active_ids = []
         self._rendered_transitions = set()
         self._compound_ids = graph.compound_state_ids
@@ -64,7 +117,7 @@ class MermaidRenderer:
             lines.append("")
             lines.append(f"    classDef active fill:{cfg.active_fill},stroke:{cfg.active_stroke}")
             for sid in self._active_ids:
-                lines.append(f"    {sid}:::active")
+                lines.append(f"    class {sid} active")
 
         return "\n".join(lines) + "\n"
 

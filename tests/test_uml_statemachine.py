@@ -376,7 +376,7 @@ class TestAllowEmptyRegions:
         assert not re.search(r"__initial_\d+ -> a\b", dot_src)
         assert "[*] --> waiting" in mermaid_src
         assert "[*] --> a" not in mermaid_src
-        assert "s1:::active" in mermaid_src
+        assert "class s1 active" in mermaid_src
         assert "S1" in md_src
         assert "S1" in rst_src
 
