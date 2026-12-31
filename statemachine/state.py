@@ -536,14 +536,16 @@ class State:
         if self is other:
             return True
         value = self.value
-        if value is None or self._is_root:
-            return False
         if isinstance(other, State):
             return (
-                bool(value == other.value)
+                value is not None
+                and bool(value == other.value)
+                and not self._is_root
                 and not other._is_root
                 and self.is_history == other.is_history
             )
+        if value is None or self._is_root:
+            return NotImplemented
         return bool(value == other)
 
     def __hash__(self):
@@ -801,7 +803,7 @@ class InstanceState(State):
         if name == "_state" or (name.startswith("__") and name.endswith("__")):
             raise AttributeError(name)
         value = getattr(self._state, name)
-        if isinstance(value, State):
+        if isinstance(value, State) and not value.is_history:
             value = self._instance_states.get(value.value, value)
         setattr(self, name, value)
         return value

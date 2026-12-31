@@ -6,8 +6,10 @@ root-state structure, and isolation across subclasses.
 """
 
 import threading
+from collections.abc import Iterator
 from dataclasses import dataclass
 from dataclasses import field
+from itertools import count
 from typing import Any
 from typing import cast
 
@@ -333,7 +335,7 @@ class _BlueprintCompiler:
         state_aliases = {alias: self._resolve_ref(ref) for alias, ref in broot.state_aliases}
 
         # 6. Assign document order and default initial states/transitions across the whole tree.
-        self._assign_order_and_initials(self.root)
+        self._assign_order_and_initials(self.root, count(1))
 
         initial_state = next(s for s in top_states._states.values() if s._initial)
         final_states = [s for s in top_states._states.values() if s._final]
@@ -734,8 +736,8 @@ class _BlueprintCompiler:
                 spec.bind_to_machine = True
             specs._add(spec, group=binding.group)
 
-    def _assign_order_and_initials(self, parent: State, order: int = 1) -> int:
-        """Number the descendants of ``parent`` depth first and return the next free number."""
+    def _assign_order_and_initials(self, parent: State, order: Iterator[int]) -> None:
+        """Number the descendants of ``parent`` depth first and mark the default initials."""
         children = (
             parent.states._states.values() if isinstance(parent.states, States) else parent.states
         )
@@ -744,19 +746,18 @@ class _BlueprintCompiler:
         for state in children:
             if first_child is None:
                 first_child = state
-            state.document_order = order
-            order += 1
+            state.document_order = next(order)
             if state.states:
-                order = self._assign_order_and_initials(state, order)
+                self._assign_order_and_initials(state, order)
             if state._is_declared_initial:
                 declared.append(state)
 
         if parent._parallel:
-            return order
+            return
 
         explicit = [t for t in parent.transitions.transitions if t.initial]
         if self._resolve_explicit_or_empty_initial(parent, declared, explicit):
-            return order
+            return
 
         initial = declared[0] if declared else first_child
         assert initial is not None
@@ -765,7 +766,6 @@ class _BlueprintCompiler:
         if not parent._is_root:
             self.transition_owners[transition._specs._uid] = parent
         parent.transitions.transitions.append(transition)
-        return order
 
     def _resolve_explicit_or_empty_initial(
         self,

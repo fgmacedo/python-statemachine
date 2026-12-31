@@ -59,3 +59,26 @@ async def test_a_region_is_entered_and_exited_as_a_block(sm_runner, cls):
     sm.trace.clear()
     await sm_runner.send(sm, "leave")
     assert sm.trace == [*(f"exit {state_id}" for state_id in reversed(entered)), "enter last"]
+
+
+async def test_conflict_right_after_entry_is_won_by_the_region_declared_first(sm_runner):
+    class Conflict(StateChart):
+        class p(State.Parallel, initial=True):
+            class a(State.Compound):
+                class a1(State.Compound, initial=True):
+                    class a2(State.Compound, initial=True):
+                        a3 = State(initial=True)
+
+            class b(State.Compound):
+                b1 = State(initial=True)
+
+        from_a = State(final=True)
+        from_b = State(final=True)
+
+        go = p.a.a1.a2.a3.to(from_a) | p.b.b1.to(from_b)
+
+    sm = await sm_runner.start(Conflict)
+
+    await sm_runner.send(sm, "go")
+
+    assert list(sm.configuration_values) == ["from_a"]

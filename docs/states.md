@@ -402,6 +402,10 @@ True
 
 ```
 
+The `id` still names what the statechart derives from it. Callbacks such as `on_enter_idle()`, the
+`In('idle')` condition and the events `done.state.idle` and `done.invoke.idle` apply to every state
+with that `id`. Use different ids for states that need their own.
+
 A state that is not part of a statechart yet and has no `value` is equal only to itself, and a
 history state is never equal to a regular state.
 

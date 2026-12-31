@@ -4,6 +4,7 @@ import copy
 import pickle
 import subprocess
 import sys
+from unittest import mock
 
 import pytest
 from statemachine.contrib.diagram.extract import extract
@@ -119,6 +120,7 @@ class TestMeaningOfEquality:
         assert root != ExpressOrder._root_state
         assert root != root.value
         assert Order.draft != root
+        assert State(value=root.value) != root
 
     def test_history_state_is_not_the_state_with_the_same_value(self):
         class Player(StateChart):
@@ -127,6 +129,12 @@ class TestMeaningOfEquality:
                 h = HistoryState(value="playing")
 
         assert Player.playing != Player.playing.h
+        assert Player().playing.h == Player.playing.h
+
+    @pytest.mark.parametrize("state", [State("Draft"), Order.draft])
+    def test_comparison_with_another_type_lets_it_answer(self, state):
+        assert state == mock.ANY
+        assert mock.ANY == state
 
 
 @pytest.mark.timeout(5)
@@ -303,6 +311,26 @@ class TestSharedIdsAcrossStates:
         await sm_runner.send(sm, "go_b")
         assert [inv.ctx.cancelled.is_set() for inv in invocations] == [True, True]
 
+    async def test_leaving_a_state_keeps_the_pending_invocation_of_the_other_region(
+        self, sm_runner
+    ):
+        invoked: list[str] = []
+
+        class Workers(StateChart):
+            class p(State.Parallel, initial=True):
+                class a(State.Compound):
+                    idle = State(value="a_idle", initial=True, invoke=lambda: invoked.append("a"))
+                    busy = State(value="a_busy")
+                    idle.to(busy)
+
+                class b(State.Compound):
+                    idle = State(value="b_idle", initial=True, invoke=lambda: invoked.append("b"))
+
+        await sm_runner.start(Workers)
+        await sm_runner.sleep(0.05)
+
+        assert invoked == ["b"]
+
 
 def _flatten(states: list[DiagramState]) -> list[DiagramState]:
     return [found for state in states for found in (state, *_flatten(state.children))]
@@ -353,3 +381,32 @@ class TestDiagram:
 
         assert len(ids) == len(set(ids))
         assert {"p_a_idle", "p_b_idle"} <= set(ids)
+
+    def test_top_level_state_keeps_its_id(self):
+        class Nested(StateChart):
+            class run(State.Compound, initial=True):
+                class run(State.Compound, value="inner", initial=True):
+                    fast = State(initial=True)
+
+        assert [state.id for state in _flatten(extract(Nested).states)] == [
+            "run",
+            "run_run",
+            "fast",
+        ]
+
+    def test_paths_that_join_to_the_same_text_get_distinct_ids(self):
+        class Joined(StateChart):
+            class p(State.Compound, initial=True):
+                class a_b(State.Compound, initial=True):
+                    idle = State(value=1, initial=True)
+
+            class p_a(State.Compound):
+                class b(State.Compound, initial=True):
+                    idle = State(value=2, initial=True)
+
+            go = p.to(p_a)
+            back = p_a.to(p)
+
+        ids = [state.id for state in _flatten(extract(Joined).states)]
+
+        assert len(ids) == len(set(ids))

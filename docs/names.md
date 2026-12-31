@@ -69,9 +69,9 @@ True
 
 ```
 
-When two nested states in different regions share the same `id` (with distinct `value` and
-`name`), bare `states["<id>"]` raises `KeyError`; use the dot-qualified path
-`states["<parent>.<child>"]` instead.
+When two nested states in different regions share the same `id` (each with its own `value`, see
+{ref}`state-equality`), bare `states["<id>"]` raises `KeyError`; use the full dot-qualified path
+instead, from the top-level state down, such as `states["<parent>.<region>.<child>"]`.
 
 
 (name-clash-warning)=
