@@ -1,3 +1,4 @@
+import pytest
 from statemachine.contrib.diagram import MermaidGraphMachine
 from statemachine.contrib.diagram.model import ActionType
 from statemachine.contrib.diagram.model import DiagramAction
@@ -7,6 +8,7 @@ from statemachine.contrib.diagram.model import DiagramTransition
 from statemachine.contrib.diagram.model import StateType
 from statemachine.contrib.diagram.renderers.mermaid import MermaidRenderer
 from statemachine.contrib.diagram.renderers.mermaid import MermaidRendererConfig
+from statemachine.io import create_machine_class_from_definition
 
 from statemachine import State
 from statemachine import StateChart
@@ -234,9 +236,9 @@ class TestMermaidRendererActiveState:
             "    direction LR",
             '    state "P.a" as p_a {',
             '        state "Idle" as p_a_idle',
-            '        state "fim_é" as fim__',
+            '        state "fim_é" as fim_ue9',
             "        [*] --> p_a_idle",
-            "        p_a_idle --> fim__ : go",
+            "        p_a_idle --> fim_ue9 : go",
             "    }",
             "    [*] --> p_a",
             "",
@@ -245,6 +247,72 @@ class TestMermaidRendererActiveState:
             "    class p_a active",
         ]
         assert graph.states[0].id == "p.a"
+
+    @pytest.mark.parametrize("separator", [".", "_"])
+    def test_ids_stay_distinct_from_the_start_and_end_nodes_of_mermaid(self, separator):
+        start, end = f"job{separator}start", f"job{separator}end"
+        machine = create_machine_class_from_definition(
+            "Jobs",
+            states={
+                "job": {
+                    "initial": True,
+                    "states": {
+                        start: {"initial": True, "on": {"run": [{"target": end}]}},
+                        end: {"final": True},
+                    },
+                    "on": {"stop": [{"target": "root_end"}]},
+                },
+                "root_end": {"final": True},
+            },
+        )
+
+        lines = [line.strip() for line in format(machine, "mermaid").splitlines()]
+
+        assert "[*] --> job_start_" in lines
+        assert "job_start_ --> job_end_ : Run" in lines
+        assert "job_end_ --> [*]" in lines
+        assert "job --> root_end_ : Stop" in lines
+
+    def test_ids_that_only_look_like_start_and_end_nodes_are_kept(self):
+        graph = DiagramGraph(
+            name="FrontEnd",
+            states=[DiagramState(id="front_end", name="Front end", type=StateType.REGULAR)],
+        )
+
+        assert 'state "Front end" as front_end\n' in MermaidRenderer().render(graph)
+
+    def test_compound_with_a_limited_id_inside_a_region_is_redirected(self):
+        class Regions(StateChart):
+            class p(State.Parallel, initial=True):
+                class a(State.Compound):
+                    idle = State(value=1, initial=True)
+
+                    class work(State.Compound, value=2):
+                        x = State(value=3, initial=True)
+
+                    begin = idle.to(work)
+
+                class b(State.Compound):
+                    class work(State.Compound, value=4, initial=True):
+                        x = State(value=5, initial=True)
+
+        lines = [line.strip() for line in format(Regions, "mermaid").splitlines()]
+
+        assert "idle --> p_a_work_x : Begin" in lines
+
+    def test_references_to_unknown_states_are_kept(self):
+        graph = DiagramGraph(
+            name="Unknown",
+            states=[DiagramState(id="a", name="A", type=StateType.REGULAR)],
+            transitions=[
+                DiagramTransition(source="a", targets=["ghost"], event="go"),
+                DiagramTransition(source="ghost", targets=["a"], event="back"),
+            ],
+        )
+
+        assert MermaidRenderer().render(graph) == (
+            'stateDiagram-v2\n    direction LR\n    state "A" as a\n'
+        )
 
     def test_limited_ids_stay_distinct(self):
         graph = DiagramGraph(
