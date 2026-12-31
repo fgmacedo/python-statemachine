@@ -97,7 +97,7 @@ class TestMeaningOfEquality:
         sm = Order()
 
         assert Order.draft == 1
-        assert 1 == sm.draft
+        assert sm.draft == 1
         assert Order.draft != 2
         assert hash(Order.draft) == hash(sm.draft) == hash(1)
         assert 1 in sm.configuration
@@ -105,8 +105,9 @@ class TestMeaningOfEquality:
 
     def test_states_without_a_value_are_equal_only_to_themselves(self):
         state = State("Draft")
+        same_state = state
 
-        assert state == state  # noqa: PLR0124
+        assert state == same_state
         assert state != State("Draft")
         assert state != None  # noqa: E711
         assert len({state, State("Draft")}) == 2
@@ -114,7 +115,7 @@ class TestMeaningOfEquality:
     def test_root_is_equal_only_to_itself(self):
         root = Order._root_state
 
-        assert root == root  # noqa: PLR0124
+        assert root == Order()._engine._root
         assert root != ExpressOrder._root_state
         assert root != root.value
         assert Order.draft != root
