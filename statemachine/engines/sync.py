@@ -23,6 +23,7 @@ from ..transition import Transition
 from .base import _ERROR_EXECUTION
 from .base import _PLAN_MISSING
 from .base import BaseEngine
+from .base import _document_order
 from .base import _processing_step
 from .base import _running_engine
 from .base import _static_exit_matches_raw
@@ -484,11 +485,10 @@ class SyncEngine(BaseEngine):
         kwargs: dict[str, Any],
     ) -> Any:
         states_map = self.sm.states_map
+        atomic_states = [state for val in raw_val if (state := states_map[val]).is_atomic]
+        atomic_states.sort(key=_document_order)
         enabled: list[Transition] = []
-        for val in raw_val:
-            raw_state = states_map[val]
-            if not raw_state.is_atomic:
-                continue
+        for raw_state in atomic_states:
             picked = self._select_for_atomic_state(raw_state, bound_event, registry, args, kwargs)
             if picked is not None:
                 enabled.append(picked)
@@ -933,7 +933,7 @@ class SyncEngine(BaseEngine):
         """Select the eventless transitions that match the trigger data."""
         enabled_transitions = OrderedSet[Transition]()
         compiled = self._compiled
-        for raw_state in self._iter_active_atomic_states():
+        for raw_state in self._active_atomic_states():
             for transition in compiled.eventless_transitions(raw_state):
                 if self._conditions_match(transition, trigger_data):
                     enabled_transitions.add(transition)
@@ -949,7 +949,7 @@ class SyncEngine(BaseEngine):
         event_str = str(event) if event is not None else ""
         compiled = self._compiled
         event_cache = compiled._event_match_cache
-        for raw_state in self._iter_active_atomic_states():
+        for raw_state in self._active_atomic_states():
             candidates = event_cache.get((id(raw_state), event_str))
             if candidates is None:
                 candidates = compiled.match_event(raw_state, event_str)

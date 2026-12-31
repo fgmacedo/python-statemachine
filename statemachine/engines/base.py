@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from heapq import heappop
 from heapq import heappush
+from operator import attrgetter
 from queue import Empty
 from queue import PriorityQueue
 from threading import Lock
@@ -42,6 +43,7 @@ if TYPE_CHECKING:
     from ..statemachine import StateChart
 
 _PLAN_MISSING: Any = object()
+_document_order = attrgetter("document_order")
 _SENTINEL: Any = object()
 _QUEUE_INIT_LOCK = Lock()
 
@@ -781,15 +783,15 @@ class BaseEngine:
         parents = {state._parent for state in config}
         return (state for state in config if state.is_atomic or state not in parents)
 
-    def _iter_active_atomic_states(self) -> Iterator[State]:
-        """Yield compiled atomic states active as leaves in the current configuration."""
+    def _active_atomic_states(self) -> list[State]:
+        """Compiled atomic states active as leaves in the configuration, in document order."""
         if self._may_have_empty_regions:
-            for state in self._active_leaf_states():
-                yield state._state if type(state) is InstanceState else state
-            return
-        for state in self.sm.configuration:
-            if state.is_atomic:
-                yield state._state if type(state) is InstanceState else state
+            active = self._active_leaf_states()
+        else:
+            active = (state for state in self.sm.configuration if state.is_atomic)
+        states = [state._state if type(state) is InstanceState else state for state in active]
+        states.sort(key=_document_order)
+        return states
 
     def _emit_done_state(
         self,
