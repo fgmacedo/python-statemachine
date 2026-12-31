@@ -670,6 +670,58 @@ class TestMermaidRendererEdgeCases:
         assert "state comp {" in result
         assert '"comp"' not in result
 
+    def test_double_quotes_in_an_atomic_state_name_are_escaped(self):
+        class Doc(StateChart):
+            waiting = State('Waiting for "ok"', initial=True)
+            done = State(final=True)
+            approve = waiting.to(done)
+
+        assert MermaidGraphMachine(Doc).get_mermaid().splitlines() == [
+            "stateDiagram-v2",
+            "    direction LR",
+            '    state "Waiting for #quot;ok#quot;" as waiting',
+            '    state "Done" as done',
+            "    [*] --> waiting",
+            "    done --> [*]",
+            "    waiting --> done : Approve",
+        ]
+
+    def test_double_quotes_in_a_compound_state_name_are_escaped(self):
+        class Doc(StateChart):
+            class review(State.Compound, name='In "review"', initial=True):
+                reading = State(initial=True)
+
+        result = MermaidGraphMachine(Doc).get_mermaid()
+        assert '    state "In #quot;review#quot;" as review {' in result.splitlines()
+        assert '"review"' not in result
+
+    def test_double_quotes_in_a_parallel_state_name_are_escaped(self):
+        class Doc(StateChart):
+            class both(State.Parallel, name='Both "sides"', initial=True):
+                class left(State.Compound, name='The "left" side'):
+                    a = State(initial=True)
+
+                class right(State.Compound):
+                    b = State(initial=True)
+
+        lines = MermaidGraphMachine(Doc).get_mermaid().splitlines()
+        assert '    state "Both #quot;sides#quot;" as both {' in lines
+        assert '        state "The #quot;left#quot; side" as left {' in lines
+
+    def test_double_quotes_in_an_id_equal_to_the_name_are_escaped(self):
+        graph = DiagramGraph(
+            name="QuotedId",
+            states=[
+                DiagramState(id='say "hi"', name='say "hi"', type=StateType.REGULAR),
+            ],
+        )
+
+        assert MermaidRenderer().render(graph).splitlines() == [
+            "stateDiagram-v2",
+            "    direction LR",
+            '    state "say #quot;hi#quot;" as say__hi_',
+        ]
+
     def test_active_compound_state(self):
         """Compound state that is active gets classDef."""
         graph = DiagramGraph(

@@ -46,6 +46,15 @@ def _edge_node_ids(owner: str, children: list[DiagramState]) -> set[str]:
     return {f"{owner}_start", f"{owner}_end"} if has_final else {f"{owner}_start"}
 
 
+def _quoted(name: str) -> str:
+    """*name* between double quotes, as the ``state "<name>" as <id>`` statement takes it.
+
+    Mermaid has no escape character: a ``"`` inside the name ends it and the diagram is not
+    parsed. The entity ``#quot;`` is drawn as a double quote.
+    """
+    return '"{}"'.format(name.replace('"', "#quot;"))
+
+
 def _iter_states(states: list[DiagramState]) -> Iterator[DiagramState]:
     for state in states:
         yield state
@@ -238,7 +247,7 @@ class MermaidRenderer:
         pad = "    " * indent
 
         if state.name != state.id:
-            lines.append(f'{pad}state "{state.name}" as {state.id}')
+            lines.append(f"{pad}state {_quoted(state.name)} as {state.id}")
 
         actions = [a for a in state.actions if a.type != ActionType.INTERNAL or a.body]
         if actions:
@@ -258,7 +267,7 @@ class MermaidRenderer:
         pad = "    " * indent
 
         if state.type == StateType.PARALLEL:
-            lines.append(f'{pad}state "{state.name}" as {state.id} {{')
+            lines.append(f"{pad}state {_quoted(state.name)} as {state.id} {{")
             regions = [c for c in state.children if c.is_parallel_area or c.children]
             for i, region in enumerate(regions):
                 if i > 0:
@@ -268,7 +277,7 @@ class MermaidRenderer:
         else:
             label = state.name if state.name != state.id else ""
             if label:
-                lines.append(f'{pad}state "{label}" as {state.id} {{')
+                lines.append(f"{pad}state {_quoted(label)} as {state.id} {{")
             else:
                 lines.append(f"{pad}state {state.id} {{")
 
