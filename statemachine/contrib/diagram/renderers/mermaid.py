@@ -1,4 +1,7 @@
+import re
+from collections.abc import Iterator
 from dataclasses import dataclass
+from dataclasses import replace
 
 from ..model import ActionType
 from ..model import DiagramAction
@@ -6,6 +9,71 @@ from ..model import DiagramGraph
 from ..model import DiagramState
 from ..model import DiagramTransition
 from ..model import StateType
+
+
+def _ascii_word(match: re.Match[str]) -> str:
+    char = match[0]
+    return "_" if char.isascii() else f"u{ord(char):x}"
+
+
+def _node_ids(states: list[DiagramState]) -> dict[str, str]:
+    """Map each state id to one made only of ASCII letters, digits and ``_``.
+
+    The ``class`` statement of Mermaid accepts only these characters. Mermaid also names the
+    ``[*]`` nodes of a compound state ``<id>_start`` and ``<id>_end``, with ``root`` for the top
+    level, so the names in use are not available.
+    """
+    result: dict[str, str] = {}
+    reserved = _edge_node_ids("root", states)
+    for state in _iter_states(states):
+        result[state.id] = re.sub(r"\W", _ascii_word, state.id, flags=re.ASCII)
+        if state.children:
+            reserved |= _edge_node_ids(result[state.id], state.children)
+    kept = {state_id for state_id, node_id in result.items() if node_id == state_id} - reserved
+    taken = kept | reserved
+    for state_id, node_id in result.items():
+        if state_id in kept:
+            continue
+        while node_id in taken:
+            node_id += "_"
+        taken.add(node_id)
+        result[state_id] = node_id
+    return result
+
+
+def _edge_node_ids(owner: str, children: list[DiagramState]) -> set[str]:
+    has_final = any(child.type == StateType.FINAL for child in children)
+    return {f"{owner}_start", f"{owner}_end"} if has_final else {f"{owner}_start"}
+
+
+def _iter_states(states: list[DiagramState]) -> Iterator[DiagramState]:
+    for state in states:
+        yield state
+        yield from _iter_states(state.children)
+
+
+def _rename_states(states: list[DiagramState], node_ids: dict[str, str]) -> list[DiagramState]:
+    return [
+        replace(state, id=node_ids[state.id], children=_rename_states(state.children, node_ids))
+        for state in states
+    ]
+
+
+def _with_node_ids(graph: DiagramGraph) -> DiagramGraph:
+    """The states and transitions of *graph*, with ids that every Mermaid statement accepts."""
+    node_ids = _node_ids(graph.states)
+    return DiagramGraph(
+        name=graph.name,
+        states=_rename_states(graph.states, node_ids),
+        transitions=[
+            replace(
+                transition,
+                source=node_ids.get(transition.source, transition.source),
+                targets=[node_ids.get(target, target) for target in transition.targets],
+            )
+            for transition in graph.transitions
+        ],
+    )
 
 
 @dataclass
@@ -34,7 +102,6 @@ class MermaidRenderer:
         self.config = config or MermaidRendererConfig()
         self._active_ids: list[str] = []
         self._rendered_transitions: set[tuple] = set()
-        self._compound_ids: set[str] = set()
         self._initial_transitions: dict[str, DiagramTransition] = {}
         self._initial_child_map: dict[str, str] = {}
         self._parallel_descendant_ids: set[str] = set()
@@ -42,9 +109,9 @@ class MermaidRenderer:
 
     def render(self, graph: DiagramGraph) -> str:
         """Render a DiagramGraph to a Mermaid stateDiagram-v2 string."""
+        graph = _with_node_ids(graph)
         self._active_ids = []
         self._rendered_transitions = set()
-        self._compound_ids = graph.compound_state_ids
         self._initial_transitions = {t.source: t for t in graph.transitions if t.is_initial}
         self._initial_child_map = self._build_initial_child_map(graph.states)
         self._parallel_descendant_ids = self._collect_parallel_descendants(graph.states)
@@ -64,7 +131,7 @@ class MermaidRenderer:
             lines.append("")
             lines.append(f"    classDef active fill:{cfg.active_fill},stroke:{cfg.active_stroke}")
             for sid in self._active_ids:
-                lines.append(f"    {sid}:::active")
+                lines.append(f"    class {sid} active")
 
         return "\n".join(lines) + "\n"
 
@@ -124,11 +191,7 @@ class MermaidRenderer:
         this is where Mermaid's rendering bug (mermaid-js/mermaid#4052) occurs.
         Compound states outside parallel regions are left unchanged.
         """
-        while (
-            state_id in self._compound_ids
-            and state_id in self._parallel_descendant_ids
-            and state_id in self._initial_child_map
-        ):
+        while state_id in self._parallel_descendant_ids and state_id in self._initial_child_map:
             state_id = self._initial_child_map[state_id]
         return state_id
 

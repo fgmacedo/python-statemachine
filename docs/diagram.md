@@ -131,7 +131,7 @@ stateDiagram-v2
     red --> green : Cycle
 <BLANKLINE>
     classDef active fill:#40E0D0,stroke:#333
-    green:::active
+    class green active
 <BLANKLINE>
 
 >>> print(f"{sm:md}")

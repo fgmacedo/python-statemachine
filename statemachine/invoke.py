@@ -169,7 +169,7 @@ class Invocation:
     """Tracks a single active invocation."""
 
     invokeid: str
-    state_id: str
+    state: "State"
     ctx: InvokeContext
     thread: "threading.Thread | None" = None
     task: "asyncio.Task[Any] | None" = None
@@ -320,9 +320,9 @@ class InvokeManager:
             return
         self._debug("%s invoke cancel_for_state: %s", self._log_id, state.id)
         for inv_id, inv in list(self._active.items()):
-            if inv.state_id == state.id and not inv.ctx.cancelled.is_set():
+            if inv.state == state and not inv.ctx.cancelled.is_set():
                 self._cancel(inv_id)
-        self._pending = [(s, kw) for s, kw in self._pending if s.id != state.id]
+        self._pending = [(s, kw) for s, kw in self._pending if s != state]
         # Don't cleanup here — terminated invocations must stay in _active
         # so that handle_external_event can still run finalize blocks for
         # done.invoke events that are already queued.
@@ -396,7 +396,7 @@ class InvokeManager:
             )
 
         ctx = self._make_context(state, event_kwargs, handler=handler)
-        invocation = Invocation(invokeid=ctx.invokeid, state_id=state.id, ctx=ctx)
+        invocation = Invocation(invokeid=ctx.invokeid, state=state, ctx=ctx)
 
         invocation._handler = handler
         self._active[ctx.invokeid] = invocation
@@ -474,7 +474,7 @@ class InvokeManager:
             self._enqueue_error(e)
             return
         ctx = self._make_context(state, event_kwargs, handler=handler)
-        invocation = Invocation(invokeid=ctx.invokeid, state_id=state.id, ctx=ctx)
+        invocation = Invocation(invokeid=ctx.invokeid, state=state, ctx=ctx)
 
         invocation._handler = handler
         self._active[ctx.invokeid] = invocation

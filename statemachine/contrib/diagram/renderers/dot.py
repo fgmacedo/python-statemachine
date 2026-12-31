@@ -53,7 +53,8 @@ class DotRenderer:
         self._compound_bidir_ids = graph.bidirectional_compound_ids
         self._initial_transitions = {t.source: t for t in graph.transitions if t.is_initial}
         dot = self._create_graph(graph.name)
-        self._render_states(graph.states, graph.transitions, dot)
+        self._render_states(graph.states, dot)
+        self._add_transitions(graph.transitions, dot)
         return dot
 
     def _create_graph(self, name: str) -> pydot.Dot:
@@ -119,12 +120,11 @@ class DotRenderer:
     def _render_states(
         self,
         states: list[DiagramState],
-        transitions: list[DiagramTransition],
         parent_graph: "pydot.Dot | pydot.Subgraph",
         extra_nodes: list[pydot.Node] | None = None,
         owner_state_id: "str | None" = None,
     ) -> None:
-        """Render states and transitions into the parent graph."""
+        """Render states and their initial arrows into the parent graph."""
         # The atomic subgraph groups all non-compound states and the inner
         # initial dot (when inside a compound cluster) so Graphviz places them
         # in the same rank region, keeping the initial arrow short.
@@ -164,14 +164,11 @@ class DotRenderer:
                 anchor_nodes = self._create_compound_anchor_nodes(state)
                 self._render_states(
                     state.children,
-                    transitions,
                     subgraph,
                     extra_nodes=anchor_nodes,
                     owner_state_id=state.id,
                 )
                 parent_graph.add_subgraph(subgraph)
-                # Add transitions originating from this compound state
-                self._add_transitions_for_state(state, transitions, parent_graph)
             else:
                 atomic_subgraph.add_node(self._create_atomic_node(state))
                 has_atomic = True
@@ -182,11 +179,6 @@ class DotRenderer:
 
         if has_atomic:
             parent_graph.add_subgraph(atomic_subgraph)
-
-        # Add transitions for atomic/history states
-        for state in states:
-            if not state.children:
-                self._add_transitions_for_state(state, transitions, parent_graph)
 
     @staticmethod
     def _place_extra_nodes(
@@ -450,21 +442,17 @@ class DotRenderer:
             )
         return "<br/>".join(rows)
 
-    def _add_transitions_for_state(
-        self,
-        state: DiagramState,
-        all_transitions: list[DiagramTransition],
-        graph: "pydot.Dot | pydot.Subgraph",
-    ) -> None:
-        """Add edges for all non-internal transitions originating from this state."""
-        for transition in all_transitions:
-            if transition.source != state.id or transition.is_internal:
-                continue
-            # Skip implicit initial transitions — represented by the black-dot initial node.
-            if transition.is_initial:
+    def _add_transitions(self, transitions: list[DiagramTransition], dot: pydot.Dot) -> None:
+        """Add the edges of all transitions, except the internal and the initial ones.
+
+        Graphviz places in a cluster every node named by an edge declared there, so the edges
+        go in the root graph.
+        """
+        for transition in transitions:
+            if transition.is_internal or transition.is_initial:
                 continue
             for edge in self._create_edges(transition):
-                graph.add_edge(edge)
+                dot.add_edge(edge)
 
     def _create_edges(self, transition: DiagramTransition) -> list[pydot.Edge]:
         """Create pydot.Edge objects for a transition."""

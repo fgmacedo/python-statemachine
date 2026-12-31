@@ -35,7 +35,7 @@ True
 | Parameter | Default | Description |
 |---|---|---|
 | `name` | `""` | Human-readable display name. Defaults to the attribute name, capitalized. Accepts any object castable to `str` (e.g. a lazy translation proxy), resolved via `str()` at display time. |
-| `value` | `None` | Custom value for this state, accessible via `configuration_values`. |
+| `value` | The `id` | Value that identifies this state, accessible via `configuration_values`. |
 | `initial` | `False` | Marks this as the initial state. Exactly one per machine (or per compound). |
 | `final` | `False` | Marks this as a final (accepting) state. No outgoing transitions allowed. |
 | `enter` | `None` | Callback(s) to run when entering this state. See {ref}`state-actions`. |
@@ -358,6 +358,71 @@ True
 See {ref}`querying-configuration` for how to inspect which states are currently
 active at runtime.
 ```
+
+
+(state-equality)=
+
+## State identity and equality
+
+The `value` of a state identifies it in the whole statechart, and two states are equal when
+their values are equal. A state declared without a `value` gets its `id` as the `value`, so in a
+statechart that sets no `value` the states are identified by their `id`:
+
+```py
+>>> class Door(StateChart):
+...     closed = State(initial=True)
+...     opened = State()
+...     toggle = closed.to(opened) | opened.to(closed)
+
+>>> Door.closed.value
+'closed'
+
+```
+
+The `id` and the `name` are not compared, so states that share an `id` in different regions are
+different states when each one sets its own `value`. Without it, both would get the same `id` as
+their `value`, and the class raises `InvalidDefinition`:
+
+```py
+>>> class Office(StateChart):
+...     class open(State.Parallel, initial=True):
+...         class printer(State.Compound):
+...             idle = State(value="printer_idle", initial=True)
+...             busy = State(value="printer_busy")
+...             print_page = idle.to(busy)
+...         class scanner(State.Compound):
+...             idle = State(value="scanner_idle", initial=True)
+...             busy = State(value="scanner_busy")
+...             scan_page = idle.to(busy)
+
+>>> Office.open.printer.idle == Office.open.scanner.idle
+False
+
+>>> sm = Office()
+>>> sm.send("scan_page")
+>>> sorted(sm.configuration_values)
+['open', 'printer', 'printer_idle', 'scanner', 'scanner_busy']
+
+```
+
+The same state seen through the class, an instance or a subclass is equal, and a state is also
+equal to its raw value, with the same hash:
+
+```py
+>>> sm.open.printer.idle == Office.open.printer.idle
+True
+
+>>> "printer_idle" in sm.configuration
+True
+
+```
+
+The `id` still names what the statechart derives from it. Callbacks such as `on_enter_idle()`, the
+`In('idle')` condition and the events `done.state.idle` and `done.invoke.idle` apply to every state
+with that `id`. Use different ids for states that need their own.
+
+A state that is not part of a statechart yet and has no `value` is equal only to itself, and a
+history state is never equal to a regular state.
 
 
 (states from enum types)=

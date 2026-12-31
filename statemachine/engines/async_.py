@@ -150,7 +150,7 @@ class AsyncEngine(BaseEngine):
     ) -> "OrderedSet[Transition]":
         enabled_transitions: "OrderedSet[Transition]" = OrderedSet()
         compiled = self._compiled
-        for raw_state in self._iter_active_atomic_states():
+        for raw_state in self._active_atomic_states():
             for transition in compiled.eventless_transitions(raw_state):
                 if await self._conditions_match(transition, trigger_data):
                     enabled_transitions.add(transition)
@@ -165,7 +165,7 @@ class AsyncEngine(BaseEngine):
         event_str = str(event) if event is not None else ""
         compiled = self._compiled
         event_cache = compiled._event_match_cache
-        for raw_state in self._iter_active_atomic_states():
+        for raw_state in self._active_atomic_states():
             candidates = event_cache.get((id(raw_state), event_str))
             if candidates is None:
                 candidates = compiled.match_event(raw_state, event_str)

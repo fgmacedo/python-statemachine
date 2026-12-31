@@ -1,5 +1,7 @@
+from collections import Counter
 from typing import TYPE_CHECKING
 
+from ...graph import iterate_states
 from .model import ActionType
 from .model import DiagramAction
 from .model import DiagramGraph
@@ -16,6 +18,23 @@ if TYPE_CHECKING:
 
     # A StateChart class or instance — both expose the same structural metadata.
     MachineRef: TypeAlias = StateChart | type[StateChart]
+
+
+def _node_ids(states: "list[State]") -> "dict[State, str]":
+    """Map each state to a node id: its own id, or its path when other states share that id."""
+    counts = Counter(state.id for state in states)
+    taken = set(counts)
+    result: "dict[State, str]" = {}
+    for state in states:
+        node_id = state.id
+        ancestors = [ancestor.id for ancestor in state.ancestors()]
+        if ancestors and counts[node_id] > 1:
+            node_id = ".".join([*reversed(ancestors), node_id])
+            while node_id in taken:
+                node_id += "_"
+            taken.add(node_id)
+        result[state] = node_id
+    return result
 
 
 def _determine_state_type(state: "State") -> StateType:
@@ -88,9 +107,9 @@ def _extract_state_actions(state: "State", getter) -> list[DiagramAction]:
 
 def _extract_state(
     state: "State",
-    machine: "MachineRef",
     getter,
     active_values: set,
+    node_ids: "dict[State, str]",
 ) -> DiagramState:
     state_type = _determine_state_type(state)
     is_active = state.value in active_values
@@ -98,14 +117,14 @@ def _extract_state(
 
     children: list[DiagramState] = []
     for substate in state.states:
-        children.append(_extract_state(substate, machine, getter, active_values))
+        children.append(_extract_state(substate, getter, active_values, node_ids))
     for history_state in getattr(state, "history", []):
-        children.append(_extract_state(history_state, machine, getter, active_values))
+        children.append(_extract_state(history_state, getter, active_values, node_ids))
 
     actions = _extract_state_actions(state, getter)
 
     return DiagramState(
-        id=state.id,
+        id=node_ids[state],
         name=str(state.name),
         type=state_type,
         actions=actions,
@@ -145,12 +164,14 @@ def _format_event_names(transition: "Transition") -> str:
     return " ".join(display)
 
 
-def _extract_transitions_from_state(state: "State", getter) -> list[DiagramTransition]:
+def _extract_transitions_from_state(
+    state: "State", getter, node_ids: "dict[State, str]"
+) -> list[DiagramTransition]:
     """Extract transitions from a single state (non-recursive)."""
     result: list[DiagramTransition] = []
     for transition in state.transitions:
         targets = transition.targets if transition.targets else []
-        target_ids = [t.id for t in targets]
+        target_ids = [node_ids[t] for t in targets]
 
         cond_strs = [str(c) for c in transition.cond]
         actions: list[str] = []
@@ -161,7 +182,7 @@ def _extract_transitions_from_state(state: "State", getter) -> list[DiagramTrans
 
         result.append(
             DiagramTransition(
-                source=transition.source.id,
+                source=node_ids[transition.source],
                 targets=target_ids,
                 event=_format_event_names(transition),
                 guards=cond_strs,
@@ -170,20 +191,6 @@ def _extract_transitions_from_state(state: "State", getter) -> list[DiagramTrans
                 is_initial=transition.initial,
             )
         )
-    return result
-
-
-def _extract_all_transitions(states, getter) -> list[DiagramTransition]:
-    """Recursively extract transitions from all states."""
-    result: list[DiagramTransition] = []
-    for state in states:
-        result.extend(_extract_transitions_from_state(state, getter))
-        if state.states:
-            result.extend(_extract_all_transitions(state.states, getter))
-        for history_state in getattr(state, "history", []):
-            result.extend(_extract_transitions_from_state(history_state, getter))
-            if history_state.states:  # pragma: no cover
-                result.extend(_extract_all_transitions(history_state.states, getter))
     return result
 
 
@@ -291,17 +298,18 @@ def extract(machine_or_class: "MachineRef") -> DiagramGraph:
     if isinstance(machine, StateChart) and hasattr(machine, "configuration_values"):
         active_values = set(machine.configuration_values)
 
-    states: list[DiagramState] = []
-    for state in machine.states:
-        states.append(_extract_state(state, machine, getter, active_values))
-
-    transitions = _extract_all_transitions(machine.states, getter)
-
     root = getattr(machine, "_root_state", None)
-    if root is not None and root.history:
-        for hist in root.history:
-            states.append(_extract_state(hist, machine, getter, active_values))
-            transitions.extend(_extract_transitions_from_state(hist, getter))
+    root_history = root.history if root is not None else []
+    top_states = [*machine.states, *root_history]
+    all_states = list(iterate_states(top_states))
+    node_ids = _node_ids(all_states)
+
+    states = [_extract_state(state, getter, active_values, node_ids) for state in top_states]
+    transitions = [
+        transition
+        for state in all_states
+        for transition in _extract_transitions_from_state(state, getter, node_ids)
+    ]
 
     compound_ids = _collect_compound_ids(states)
     bidir_ids = _collect_bidirectional_compound_ids(transitions, compound_ids)

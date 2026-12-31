@@ -1,3 +1,4 @@
+import json
 import re
 from contextlib import contextmanager
 from unittest import mock
@@ -266,7 +267,7 @@ class TestDiagramCmdLine:
         )
 
         content = out.read_text()
-        assert "yellow:::active" in content
+        assert "class yellow active" in content
 
 
 class TestQuickChart:
@@ -1603,7 +1604,7 @@ class TestFormat:
         sm = TrafficLightMachine()
         result = f"{sm:mermaid}"
         assert "stateDiagram-v2" in result
-        assert "green:::active" in result
+        assert "class green active" in result
 
     def test_format_mermaid_class(self):
         from tests.examples.traffic_light_machine import TrafficLightMachine
@@ -2133,3 +2134,33 @@ class TestGraphvizErrors:
         assert "failed to generate diagram" in message
         assert "dot -Tsvg failed" in message
         assert "syntax error" in message
+
+
+def test_state_outside_a_region_is_not_drawn_inside_it():
+    class SM(StateChart):
+        off = State(initial=True)
+
+        class p(State.Parallel):
+            class a(State.Compound):
+                a1 = State(initial=True)
+
+            class b(State.Compound):
+                b1 = State(initial=True)
+                b2 = State()
+                advance = b1.to(b2)
+
+        enter = off.to(p)
+        leave = p.b.b2.to(off)
+
+    layout = DotGraphMachine(SM)().create(format="dot_json")
+    objects = json.loads(layout)["objects"]
+    names = {obj["_gvid"]: obj["name"] for obj in objects}
+    members = {
+        obj["name"]: {names[gvid] for gvid in obj.get("nodes", [])}
+        for obj in objects
+        if obj["name"].startswith("cluster_")
+    }
+
+    assert {"b1", "b2"} <= members["cluster_b"]
+    assert "off" not in members["cluster_b"]
+    assert "off" not in members["cluster_p"]

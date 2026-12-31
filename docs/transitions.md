@@ -491,5 +491,8 @@ ancestor states. This follows the SCXML specification: the most specific
 
 ```
 
-If two transitions at the same level would exit overlapping states (a conflict),
-the one declared first wins.
+If two transitions enabled in different regions would exit overlapping states (a conflict),
+the one from the region declared first wins. Guards are evaluated, and the `on` actions of
+transitions taken together run, in the same order.
+
+Among the transitions of a single state, the first one declared whose guards pass wins.

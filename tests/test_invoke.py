@@ -1689,7 +1689,7 @@ class TestInvokeManagerUnit:
 
         handler = Mock(spec=[])  # no on_event
         ctx = InvokeContext(invokeid="test_id", state_id="s1", send=Mock(), machine=Mock())
-        inv = Invocation(invokeid="test_id", state_id="s1", ctx=ctx, _handler=handler)
+        inv = Invocation(invokeid="test_id", state=State("S1"), ctx=ctx, _handler=handler)
         manager._active["test_id"] = inv
 
         assert manager.send_to_child("test_id", "event") is False

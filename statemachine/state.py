@@ -283,7 +283,7 @@ class State:
 
         value: A specific value to the storage and retrieval of states.
             If specified, you can use It to map a more friendly representation to a low-level
-            value.
+            value. Defaults to the ``id`` of the state.
         initial: Set ``True`` if the ``State`` is the initial one. There must be one and only
             one initial state in a statemachine. Defaults to ``False``.
             If not specified, the default initial state is the first child state in document order.
@@ -383,7 +383,6 @@ class State:
         "transitions",
         "_specs",
         "document_order",
-        "_hash",
         "enter",
         "exit",
         "invoke",
@@ -435,7 +434,6 @@ class State:
             validate_donedata_final(final)
             self._specs.add(donedata, group=CallbackGroup.ENTER, priority=CallbackPriority.INLINE)
         self.document_order = 0
-        self._hash = id(self)
         if self.states or self.history:
             self._init_states()
 
@@ -461,7 +459,6 @@ class State:
         self.transitions = TransitionList._from_list([])
         self._specs = CallbackSpecList._empty()
         self.document_order = 0
-        self._hash = hash((str(name), "__root__"))
         return self
 
     @classmethod
@@ -489,7 +486,6 @@ class State:
         self.transitions = TransitionList._from_list([])
         self._specs = CallbackSpecList._empty()
         self.document_order = 0
-        self._hash = hash((str(name), sid))
         if bp.extra_attrs:
             for attr_name, attr_val in bp.extra_attrs:
                 setattr(self, attr_name, attr_val)
@@ -539,17 +535,22 @@ class State:
     def __eq__(self, other):
         if self is other:
             return True
-        if self._is_root or (isinstance(other, State) and other._is_root):
-            return False
-        return (
-            isinstance(other, State)
-            and self.name == other.name
-            and self.id == other.id
-            or (self.value == other)
-        )
+        value = self.value
+        if isinstance(other, State):
+            return (
+                value is not None
+                and bool(value == other.value)
+                and not self._is_root
+                and not other._is_root
+                and self.is_history == other.is_history
+            )
+        if value is None or self._is_root:
+            return NotImplemented
+        return bool(value == other)
 
     def __hash__(self):
-        return self._hash
+        value = self.value
+        return id(self) if value is None else hash(value)
 
     def _setup(self):
         specs = self._specs
@@ -606,7 +607,6 @@ class State:
             self.value = id
         if not self.name:
             self.name = humanize_id(self._id)
-        self._hash = hash((str(self.name), self._id))
 
         return self
 
@@ -708,7 +708,6 @@ class _NestedStateShell(State):
         self._token = token
         self.transitions = TransitionList._from_list([])
         self.document_order = 0
-        self._hash = id(self)
         if parent is not None:
             self._set_id(bp.id)
 
@@ -774,7 +773,7 @@ class InstanceState(State):
     fields or have custom logic (id, initial, final, parallel, is_active).
     """
 
-    __slots__ = ("_state", "_machine", "_instance_states")
+    __slots__ = ("_state", "_hash", "_machine", "_instance_states")
 
     def __init__(
         self,
@@ -783,9 +782,9 @@ class InstanceState(State):
         instance_states: "Mapping[Any, State]",
     ):
         self._state = state
+        self._hash = hash(state.value)
         self._machine = ref(machine)
         self._instance_states = instance_states
-        self._hash = state._hash
         # No _init_states(): it would rebind the shared children's ``parent`` to this proxy.
 
     @classmethod
@@ -797,16 +796,16 @@ class InstanceState(State):
     ) -> "InstanceState":
         self = object.__new__(cls)
         self._state = state
+        self._hash = hash(state.value)
         self._machine = machine_ref
         self._instance_states = instance_states
-        self._hash = state._hash
         return self
 
     def __getattr__(self, name: str):
         if name == "_state" or (name.startswith("__") and name.endswith("__")):
             raise AttributeError(name)
         value = getattr(self._state, name)
-        if isinstance(value, State):
+        if isinstance(value, State) and not value.is_history:
             value = self._instance_states.get(value.value, value)
         setattr(self, name, value)
         return value
@@ -823,9 +822,9 @@ class InstanceState(State):
     def __copy__(self) -> "InstanceState":
         copied = object.__new__(type(self))
         copied._state = self._state
+        copied._hash = self._hash
         copied._machine = self._machine
         copied._instance_states = self._instance_states
-        copied._hash = self._hash
         return copied
 
     @property
