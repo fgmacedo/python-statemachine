@@ -302,7 +302,7 @@ class CallbackSpecList:
         self.factory = factory
         self._sealed: bool = False
         self._owner: Any = None
-        self._pending_setup: "Callable[[], None] | None" = None
+        self._pending_setup: "tuple[Callable[[Any], None], Any] | None" = None
 
     @classmethod
     def _empty(cls) -> "CallbackSpecList":
@@ -317,14 +317,15 @@ class CallbackSpecList:
         self._pending_setup = None
         return self
 
-    def defer_setup(self, fn: Callable[[], None]) -> None:
-        self._pending_setup = fn
+    def defer_setup(self, fn: Callable[[Any], None], owner: Any) -> None:
+        self._pending_setup = (fn, owner)
 
     def _materialize(self) -> None:
         with _SPEC_MATERIALIZE_LOCK:
-            setup = self._pending_setup
-            if setup is not None:
-                setup()
+            pending = self._pending_setup
+            if pending is not None:
+                fn, owner = pending
+                fn(owner)
                 self._pending_setup = None
 
     @property

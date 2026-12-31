@@ -234,13 +234,7 @@ class Event(AddCallbacksMixin, str):
             if bound_events is not None:
                 bound = bound_events.get(self.id)
                 if bound is None:
-                    bound = BoundEvent(
-                        id=self.id,
-                        name=self.name,
-                        delay=self.delay,
-                        internal=self.internal,
-                        _sm=instance,
-                    )
+                    bound = BoundEvent._bind_declared(self, instance)
                     bound_events[self.id] = bound
                 return bound
         return BoundEvent(
@@ -306,6 +300,26 @@ class Event(AddCallbacksMixin, str):
 
 
 class BoundEvent(Event):
+    @classmethod
+    def _bind_declared(cls, event: Event, sm: "StateChart") -> "BoundEvent":
+        instance = str.__new__(cls, event.id)
+        d = instance.__dict__
+        d["id"] = event.id
+        d["name"] = event.name
+        if event._explicit_name is not None:
+            d["_explicit_name"] = event._explicit_name
+        if event.delay or event._explicit_delay is not None:
+            d["delay"] = event.delay
+            d["_explicit_delay"] = event._explicit_delay
+        if event.internal or event._explicit_internal is not None:
+            d["internal"] = event.internal
+            d["_explicit_internal"] = event._explicit_internal
+        d["_has_real_id"] = True
+        d["_sm"] = sm
+        d["_match_exact"] = event._match_exact
+        d["_match_prefix"] = event._match_prefix
+        return instance
+
     @classmethod
     def for_machine(
         cls,

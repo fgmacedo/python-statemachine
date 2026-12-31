@@ -75,6 +75,9 @@ class CompiledStateChart:
     _default_initial_entry_states: Any = field(
         default=_MISSING, init=False, repr=False, compare=False
     )
+    _default_initial_callback_keys: "frozenset[str] | None" = field(
+        default=None, init=False, repr=False, compare=False
+    )
     _named_chain_cache: dict[int, tuple[Transition, ...]] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
@@ -116,6 +119,7 @@ class CompiledStateChart:
         self._default_initial_transitions = None
         self._initial_transitions_by_state = {}
         self._default_initial_entry_states = _MISSING
+        self._default_initial_callback_keys = None
         self._named_chain_cache = {}
         self._eventless_chain_cache = {}
         self._event_match_cache = {}
@@ -155,6 +159,22 @@ class CompiledStateChart:
         result = compute_default_initial_entry_states(self.initial_state)
         self._default_initial_entry_states = result
         return result
+
+    def default_initial_callback_keys(self, entry_states: tuple[State, ...]) -> frozenset[str]:
+        """Return registry keys that would execute during default initial state entry."""
+        cached = self._default_initial_callback_keys
+        if cached is not None:
+            return cached
+        raw_keys: set[str] = set()
+        for s in entry_states:
+            raw_keys.add(s.enter.key)
+            raw_keys.add(s.invoke.key)
+            for t in s.transitions.transitions:
+                if t.initial:
+                    raw_keys.add(t.on.key)
+        cached = frozenset(raw_keys)
+        self._default_initial_callback_keys = cached
+        return cached
 
     def match_event(self, state: State, event_str: str) -> tuple[Transition, ...]:
         """Return transitions matching ``event_str`` from ``state`` and its ancestors."""
@@ -855,13 +875,13 @@ class _BlueprintCompiler:
         if specs._items:
             node._setup()
         else:
-            specs.defer_setup(node._setup)
+            specs.defer_setup(State._setup, node)
         for t in node.transitions.transitions:
             tspecs = t._specs
             if tspecs._items:
                 t._setup()
             else:
-                tspecs.defer_setup(t._setup)
+                tspecs.defer_setup(Transition._setup, t)
         for child in node.states:
             self._setup_and_seal_node(child)
         for hist in node.history:

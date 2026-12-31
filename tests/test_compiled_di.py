@@ -282,14 +282,14 @@ class TestCallbackSpecListMaterializeThreadSafety:
         entered = threading.Event()
         release = threading.Event()
 
-        def setup():
+        def setup(_owner):
             nonlocal calls
             calls += 1
             entered.set()
             release.wait(timeout=2.0)
             spec_list._add_convention("on_enter_s1", CallbackGroup.ENTER, CallbackPriority.GENERIC)
 
-        spec_list.defer_setup(setup)
+        spec_list.defer_setup(setup, object())
 
         observed: list[int] = []
         n_threads = 8

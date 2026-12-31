@@ -1484,7 +1484,7 @@ class TestPublicContractRegressions:
 
         sm = PropertyModelSC()
         assert isinstance(sm.model, CustomModel)
-        assert "model" in sm._seen_attrs
+        assert {"model", "state_field", "_engine"} <= set(sm._seen_attrs)
         assert sm.current_state_value == "s1"
         sm.go()
         assert sm.current_state_value == "s2"

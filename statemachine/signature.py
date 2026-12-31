@@ -289,11 +289,20 @@ class SignatureAdapter(Signature):
     is_coroutine: bool = False
     _bind_cache: dict[BindCacheKey, BindTemplate]
     _params_tuple: tuple[Parameter, ...]
+    _cached_hash: int | None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._bind_cache = {}
         self._params_tuple = tuple(self.parameters.values())
+        self._cached_hash = None
+
+    def __hash__(self) -> int:
+        cached = self._cached_hash
+        if cached is None:
+            cached = super().__hash__()
+            self._cached_hash = cached
+        return cached
 
     @classmethod
     @signature_cache

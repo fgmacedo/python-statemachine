@@ -208,27 +208,32 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
         start_values = (
             [start_value] if start_value is not None else list(self.start_configuration_values)
         )
-        self.model = resolved_model
-        self.history_values = {}
-        self.state_field = state_field
-        self.start_configuration_values = start_values
-        self._callbacks = CallbacksRegistry()
-        self._listeners = {}
-        self._bound_events = {}
-        self._config = self._build_configuration()
+        inst_dict: dict[str, Any] = object.__getattribute__(self, "__dict__")
+        has_pre_init_attrs = bool(inst_dict)
+        set_attr = (
+            object.__setattr__ if type(self).__setattr__ is StateChart.__setattr__ else setattr
+        )
+        set_attr(self, "model", resolved_model)
+        set_attr(self, "history_values", {})
+        set_attr(self, "state_field", state_field)
+        set_attr(self, "start_configuration_values", start_values)
+        set_attr(self, "_callbacks", CallbacksRegistry())
+        set_attr(self, "_listeners", {})
+        set_attr(self, "_bound_events", {})
+        set_attr(self, "_config", self._build_configuration())
 
         all_listeners: list[object] = (
             self._resolve_class_listeners(**kwargs) if self._class_listeners else []
         )
         if listeners:
             all_listeners.extend(listeners)
-        self._register_callbacks(all_listeners)
+        self._register_callbacks(all_listeners, has_pre_init_attrs=has_pre_init_attrs)
 
         # Activate the initial state, this only works if the outer scope is sync code.
         # for async code, the user should manually call `await sm.activate_initial_state()`
         # after state machine creation.
         engine = self._get_engine()
-        self._engine = engine
+        set_attr(self, "_engine", engine)
         engine.start(**kwargs)
 
     def _get_engine(self):
@@ -400,16 +405,27 @@ class StateChart(Generic[TModel], metaclass=StateMachineMetaclass):
             engine._on_callbacks_changed()
         return self
 
-    def _register_callbacks(self, listeners: list[object], check_names: bool = True):
+    def _register_callbacks(
+        self,
+        listeners: list[object],
+        check_names: bool = True,
+        *,
+        has_pre_init_attrs: bool = True,
+    ):
         cls = type(self)
-        inst_dict: dict[str, Any] = object.__getattribute__(self, "__dict__")
         if (
             not cls._class_has_callbacks()
             and not listeners
             and type(self.model) is Model
             and len(self.model.__dict__) == 1
             and self.state_field == "state"
-            and not any(k.startswith(_CONVENTION_PREFIXES) for k in inst_dict)
+            and (
+                not has_pre_init_attrs
+                or not any(
+                    k.startswith(_CONVENTION_PREFIXES)
+                    for k in object.__getattribute__(self, "__dict__")
+                )
+            )
         ):
             return
 

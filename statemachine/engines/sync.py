@@ -176,6 +176,25 @@ class SyncEngine(BaseEngine):
 
         self.activate_initial_state(**kwargs)
 
+    def _fast_initial_entry_states(self, kwargs: dict[str, Any]) -> "tuple[State, ...] | None":
+        if (
+            kwargs
+            or self.sm.start_configuration_values
+            or self._has_prepare
+            or self._may_have_empty_regions
+            or self._debug_enabled
+        ):
+            return None
+        entry_states = self._compiled.default_initial_entry_states()
+        if entry_states is None:
+            return None
+        registry = self.sm._callbacks._registry
+        if registry and not self._compiled.default_initial_callback_keys(entry_states).isdisjoint(
+            registry
+        ):
+            return None
+        return entry_states
+
     def activate_initial_state(self, **kwargs):
         """
         Activate the initial state.
@@ -187,26 +206,17 @@ class SyncEngine(BaseEngine):
         may depend on async code from the StateMachine.__init__ method.
         """
         if self.sm.current_state_value is None:
-            if (
-                not kwargs
-                and not self.sm.start_configuration_values
-                and not self._has_prepare
-                and not self._may_have_empty_regions
-                and not self._debug_enabled
-                and not self.sm._callbacks._registry
-            ):
-                entry_states = self._compiled.default_initial_entry_states()
-                if entry_states is not None:
-                    if len(entry_states) == 1:
-                        self.sm._config.set_single_value(entry_states[0].value)
-                    else:
-                        self.sm._config.set_many_states(entry_states)
-                    if self._compiled.has_eventless or (
-                        self.external_queue._queue is not None
-                        and not self.external_queue.is_empty()
-                    ):
-                        return self.processing_loop()
-                    return None
+            entry_states = self._fast_initial_entry_states(kwargs)
+            if entry_states is not None:
+                if len(entry_states) == 1:
+                    self.sm._config.set_single_value(entry_states[0].value)
+                else:
+                    self.sm._config.set_many_states(entry_states)
+                if self._compiled.has_eventless or (
+                    self.external_queue._queue is not None and not self.external_queue.is_empty()
+                ):
+                    return self.processing_loop()
+                return None
             trigger_data = BoundEvent("__initial__", _sm=self.sm).build_trigger(
                 machine=self.sm, **kwargs
             )

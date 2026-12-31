@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -27,6 +28,7 @@ def ensure_iterable(obj):
         return [obj]
 
 
+@functools.lru_cache(maxsize=2048)
 def humanize_id(id: str) -> str:
     """Convert a machine identifier to a human-readable name.
 

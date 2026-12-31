@@ -829,3 +829,91 @@ class TestLazyCallbackIndexAndSpecMaterialization:
         assert results == [["enter_a", "before_go", "on_go", "enter_b"]] * 8
         ConcurrentSM._build_callback_index()
         ConcurrentSM._refresh_mro_attrs_cache()
+
+    def test_fast_initial_activation_with_transition_only_vs_on_init_callbacks(self):
+        from statemachine.signature import SignatureAdapter
+
+        calls: list[str] = []
+
+        class CompoundTransitionOnlySC(StateChart):
+            class active(State.Compound, initial=True):
+                s1 = State(initial=True)
+                s2 = State()
+                step = s1.to(s2, on="record_step")
+
+            done = State(final=True)
+            finish = active.to(done)
+            internal_ping = Event(
+                active.s1.to.itself(internal=True),
+                name="Ping",
+                delay=0,
+                internal=True,
+            )
+            delayed_finish = Event(active.s2.to(done), delay=25, internal=False)
+
+            def record_step(self):
+                calls.append("step")
+
+        sm1 = CompoundTransitionOnlySC()
+        sm2 = CompoundTransitionOnlySC()
+        assert list(sm1.configuration_values) == ["active", "s1"]
+        assert list(sm2.configuration_values) == ["active", "s1"]
+        assert sm1.internal_ping.internal is True
+        assert sm1.internal_ping._explicit_name == "Ping"
+        assert sm1.internal_ping._explicit_delay == 0
+        assert sm1.delayed_finish.delay == 25
+        assert sm1.delayed_finish._explicit_internal is False
+        sm1.step()
+        assert calls == ["step"]
+
+        class NonBlueprintAttrSM(StateMachine):
+            __blueprint__ = "user_tag"
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+        sm_tag = NonBlueprintAttrSM()
+        sm_tag.go()
+        assert sm_tag.current_state_value == "b"
+
+        class PropertyStateFieldSM(StateMachine):
+            a = State(initial=True)
+            b = State(final=True)
+            go = a.to(b)
+
+            def __init__(self):
+                self.on_go = lambda: calls.append("pre_init_on_go")
+                super().__init__()
+
+            @property
+            def state_field(self) -> str:
+                return self._custom_sf
+
+            @state_field.setter
+            def state_field(self, val: str) -> None:
+                self._custom_sf = val
+
+        sm_prop = PropertyStateFieldSM()
+        sm_prop.go()
+        assert sm_prop.current_state_value == "b"
+        assert calls == ["step", "pre_init_on_go"]
+
+        init_calls: list[str] = []
+
+        class CompoundWithOnInitSC(StateChart):
+            class active(State.Compound, initial=True):
+                s1 = State(initial=True)
+                s2 = State(final=True)
+                step = s1.to(s2)
+
+            def on_init_active(self):
+                init_calls.append("init_active")
+
+        sm_init = CompoundWithOnInitSC()
+        assert list(sm_init.configuration_values) == ["active", "s1"]
+        assert init_calls == ["init_active"]
+
+        sig = SignatureAdapter.from_callable(lambda x, y=1: x + y)
+        first_hash = hash(sig)
+        assert sig._cached_hash == first_hash
+        assert hash(sig) == first_hash

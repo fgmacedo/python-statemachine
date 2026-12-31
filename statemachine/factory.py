@@ -111,19 +111,17 @@ _REBUILT_INTERNAL_KEYS: frozenset[str] = _INTERNAL_METADATA_ATTRS
 
 def _extract_rebuilt_attrs(
     attrs: dict[str, Any],
-) -> tuple[dict[str, Any], "StateChartBlueprint | None", "StateBlueprint | None"]:
+) -> tuple[dict[str, Any], StateChartBlueprint, "StateBlueprint | None"]:
     """Handle class decorators like ``@dataclass(slots=True)`` that rebuild a class from
     its ``__dict__``, stripping compiled metadata so it is recompiled cleanly."""
-    rebuilt_bp = attrs.get("__blueprint__")
-    if isinstance(rebuilt_bp, StateChartBlueprint):
-        rebuilt_own = attrs.get("__own_blueprint__")
-        cleaned = {
-            k: v
-            for k, v in attrs.items()
-            if k not in _REBUILT_INTERNAL_KEYS and not getattr(v, "_is_root", False)
-        }
-        return cleaned, rebuilt_bp, rebuilt_own
-    return attrs, None, None
+    rebuilt_bp: StateChartBlueprint = attrs["__blueprint__"]
+    rebuilt_own: "StateBlueprint | None" = attrs.get("__own_blueprint__")
+    cleaned = {
+        k: v
+        for k, v in attrs.items()
+        if k not in _REBUILT_INTERNAL_KEYS and not getattr(v, "_is_root", False)
+    }
+    return cleaned, rebuilt_bp, rebuilt_own
 
 
 def _collect_mro_ancestors(cls: type) -> list[tuple[type, StateBlueprint]]:
@@ -204,7 +202,11 @@ class StateMachineMetaclass(type):
         *,
         register: bool = True,
     ):
-        attrs_for_type, _, _ = _extract_rebuilt_attrs(attrs)
+        attrs_for_type = (
+            _extract_rebuilt_attrs(attrs)[0]
+            if "__blueprint__" in attrs and isinstance(attrs["__blueprint__"], StateChartBlueprint)
+            else attrs
+        )
         shadowed = _PROTECTED_API_ATTRS & attrs_for_type.keys()
         if shadowed:
             class_attrs = {
@@ -224,7 +226,10 @@ class StateMachineMetaclass(type):
         register: bool = True,
     ) -> None:
         scope = pop_body_scope(attrs)
-        cleaned_attrs, rebuilt_bp, rebuilt_own = _extract_rebuilt_attrs(attrs)
+        if "__blueprint__" in attrs and isinstance(attrs["__blueprint__"], StateChartBlueprint):
+            cleaned_attrs, rebuilt_bp, rebuilt_own = _extract_rebuilt_attrs(attrs)
+        else:
+            cleaned_attrs, rebuilt_bp, rebuilt_own = attrs, None, None
         super().__init__(name, bases, cleaned_attrs)
         if register:
             registry.register(cls)
