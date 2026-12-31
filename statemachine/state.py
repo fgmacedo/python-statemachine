@@ -283,7 +283,7 @@ class State:
 
         value: A specific value to the storage and retrieval of states.
             If specified, you can use It to map a more friendly representation to a low-level
-            value.
+            value. Defaults to the ``id`` of the state.
         initial: Set ``True`` if the ``State`` is the initial one. There must be one and only
             one initial state in a statemachine. Defaults to ``False``.
             If not specified, the default initial state is the first child state in document order.
@@ -773,7 +773,7 @@ class InstanceState(State):
     fields or have custom logic (id, initial, final, parallel, is_active).
     """
 
-    __slots__ = ("_state", "_machine", "_instance_states")
+    __slots__ = ("_state", "_hash", "_machine", "_instance_states")
 
     def __init__(
         self,
@@ -782,6 +782,7 @@ class InstanceState(State):
         instance_states: "Mapping[Any, State]",
     ):
         self._state = state
+        self._hash = hash(state.value)
         self._machine = ref(machine)
         self._instance_states = instance_states
         # No _init_states(): it would rebind the shared children's ``parent`` to this proxy.
@@ -795,6 +796,7 @@ class InstanceState(State):
     ) -> "InstanceState":
         self = object.__new__(cls)
         self._state = state
+        self._hash = hash(state.value)
         self._machine = machine_ref
         self._instance_states = instance_states
         return self
@@ -812,7 +814,7 @@ class InstanceState(State):
         return self._state == other
 
     def __hash__(self):
-        return hash(self._state.value)
+        return self._hash
 
     def __repr__(self):
         return repr(self._state)
@@ -820,6 +822,7 @@ class InstanceState(State):
     def __copy__(self) -> "InstanceState":
         copied = object.__new__(type(self))
         copied._state = self._state
+        copied._hash = self._hash
         copied._machine = self._machine
         copied._instance_states = self._instance_states
         return copied
