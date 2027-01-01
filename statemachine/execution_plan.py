@@ -52,6 +52,24 @@ class StaticTransitionPlan:
     has_final: bool
 
 
+def can_be_active_together(first: State, second: State) -> bool:
+    """Whether two targets can coexist, regardless of the recorded history."""
+    for history, other in ((first, second), (second, first)):
+        parent = history._parent
+        if (
+            history.is_history
+            and parent is not None
+            and (other is parent or other.is_descendant(parent))
+        ):
+            return False
+
+    # Keep supporting explicit entry of an ancestor alongside its descendant.
+    if first is second or first.is_descendant(second) or second.is_descendant(first):
+        return True
+    common = next((a for a in first.ancestors() if second.is_descendant(a)), None)
+    return common is not None and common.parallel
+
+
 def find_lcca(states: list[State]) -> "State | None":
     """Return the Least Common Compound Ancestor containing all ``states``, or ``None``."""
     head, *tail = states
