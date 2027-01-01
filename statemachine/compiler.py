@@ -9,6 +9,7 @@ import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
 from dataclasses import field
+from itertools import combinations
 from itertools import count
 from typing import Any
 from typing import cast
@@ -31,6 +32,7 @@ from .event import Event
 from .exceptions import InvalidDefinition
 from .execution_plan import StaticTransitionPlan
 from .execution_plan import build_static_transition_plan
+from .execution_plan import can_be_active_together
 from .execution_plan import chain_eventless_transitions
 from .execution_plan import chain_named_transitions
 from .execution_plan import compute_default_initial_entry_states
@@ -581,6 +583,17 @@ class _BlueprintCompiler:
             ]
         return (self._resolve_ref(t_bp.source),)
 
+    @staticmethod
+    def _validate_multiple_targets(source: State, targets: list[State]) -> None:
+        for first, second in combinations(targets, 2):
+            if not can_be_active_together(first, second):
+                raise InvalidDefinition(
+                    _(
+                        "Targets '{}' and '{}' of a transition from '{}' cannot be active "
+                        "together; they must be in different regions of a parallel state."
+                    ).format(first.id, second.id, source.id)
+                )
+
     def _build_compiled_transition(
         self,
         owner: State,
@@ -594,6 +607,9 @@ class _BlueprintCompiler:
             self._validate_history_transition(source, resolved_events, t_bp)
         if t_bp.initial:
             self._validate_initial_transition(source, target_arg, event_objs, t_bp)
+
+        if isinstance(target_arg, list):
+            self._validate_multiple_targets(source, target_arg)
 
         transition = Transition._compiled(
             source=source,

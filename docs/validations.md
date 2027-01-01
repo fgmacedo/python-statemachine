@@ -221,6 +221,12 @@ in 4.0. Listeners are checked when they are attached, by the constructor or by
 Disable with `validate_callback_name_conflicts = False`; the method then runs for both.
 
 
+### Multiple transition targets
+
+Targets on separate branches must be in different regions of a parallel state.
+A history state cannot be targeted together with its parent or any descendant of
+that parent, since the recorded state may conflict with the explicit target.
+
 ### Internal transition targets
 
 Internal transitions must target the same state (self) or a descendant —
@@ -404,6 +410,7 @@ Expressions support `and`, `or`, `not`, and parentheses. See
 | Trap states                       | Class definition| `validate_trap_states`     |
 | Final state reachability          | Class definition| `validate_final_reachability` |
 | Callback names bound twice        | Class definition, instance, listeners | `validate_callback_name_conflicts` |
+| Multiple transition targets       | Class definition| No                         |
 | Internal transition targets       | Class definition| No                         |
 | Initial transition rules          | Class definition| No                         |
 | `donedata` on final states only   | Class definition| No                         |

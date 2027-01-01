@@ -367,3 +367,56 @@ class TestRootAndValidationHistoryStates:
         sm = await sm_runner.start(cls)
         await sm_runner.send(sm, "go")
         assert ["x"] == calls
+
+
+def _multi_target_definition(targets: str, internal: bool = False) -> dict:
+    return {
+        "mode": {
+            "initial": True,
+            "on": {"mix": [{"target": targets, "internal": internal}]},
+            "history": {"saved": {}},
+            "states": {
+                "idle": {"initial": True, "on": {"start": [{"target": "active"}]}},
+                "active": {
+                    "parallel": True,
+                    "states": {
+                        "left": {"states": {"ready": {"initial": True}}},
+                        "right": {
+                            "history": {"last": {}},
+                            "states": {
+                                "waiting": {"initial": True, "on": {"go": [{"target": "done"}]}},
+                                "done": {},
+                            },
+                        },
+                    },
+                },
+            },
+        }
+    }
+
+
+@pytest.mark.parametrize("internal", [False, True])
+@pytest.mark.parametrize(
+    "targets",
+    [
+        "saved done",
+        "done saved",
+        "last done",
+        "last right",
+        "idle done",
+        "waiting done",
+        "ready waiting done",
+    ],
+)
+def test_incompatible_targets_rejected_at_definition(targets, internal):
+    with pytest.raises(InvalidDefinition, match="cannot be active together"):
+        create_machine_class_from_definition("Chart", _multi_target_definition(targets, internal))
+
+
+@pytest.mark.parametrize("targets", ["ready done", "ready last", "left done"])
+async def test_targets_in_separate_regions(sm_runner, targets):
+    chart = create_machine_class_from_definition("Chart", _multi_target_definition(targets))
+    sm = await sm_runner.start(chart)
+    await sm_runner.send(sm, "mix")
+    right = "waiting" if targets == "ready last" else "done"
+    assert set(sm.configuration_values) == {"mode", "active", "left", "ready", "right", right}
