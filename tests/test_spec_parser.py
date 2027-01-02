@@ -239,6 +239,29 @@ def test_bare_v_is_a_variable_name():
     assert expr.__name__ == "v"
 
 
+@pytest.mark.parametrize(
+    ("literal", "expected_val"),
+    [
+        ("'hello!'", "hello!"),
+        ('"hello!"', "hello!"),
+        ("'a^b'", "a^b"),
+        ('"v"', "v"),
+        ("'a v b'", "a v b"),
+        (r"'it\'s! ^ v'", "it's! ^ v"),
+    ],
+)
+def test_operators_inside_string_literals_are_preserved(literal, expected_val):
+    def hook(name):
+        def _fn(*args, **kwargs):
+            return expected_val
+
+        _fn.__name__ = name
+        return _fn
+
+    expr = parse_boolean_expr(f"msg == {literal}", hook, operator_mapping)
+    assert expr() is True
+
+
 def test_empty_expression():
     expr = ""
     with pytest.raises(SyntaxError):
