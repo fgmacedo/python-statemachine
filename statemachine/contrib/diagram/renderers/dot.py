@@ -45,17 +45,42 @@ class DotRenderer:
         self.config = config or DotRendererConfig()
         self._compound_ids: set[str] = set()
         self._compound_bidir_ids: set[str] = set()
+        self._compound_descendants: dict[str, set[str]] = {}
+        self._compound_parent_graphs: dict[str, pydot.Dot | pydot.Subgraph] = {}
+        self._waypoint_counter: int = 0
         self._initial_transitions: dict[str, DiagramTransition] = {}
 
     def render(self, graph: DiagramGraph) -> pydot.Dot:
         """Render a DiagramGraph to a pydot.Dot object."""
         self._compound_ids = graph.compound_state_ids
         self._compound_bidir_ids = graph.bidirectional_compound_ids
+        self._compound_descendants = self._build_compound_descendants(graph.states)
+        self._compound_parent_graphs = {}
+        self._waypoint_counter = 0
         self._initial_transitions = {t.source: t for t in graph.transitions if t.is_initial}
         dot = self._create_graph(graph.name)
         self._render_states(graph.states, dot)
         self._add_transitions(graph.transitions, dot)
         return dot
+
+    @classmethod
+    def _build_compound_descendants(cls, states: list[DiagramState]) -> dict[str, set[str]]:
+        """Map each compound state ID to the set of all its descendant state IDs."""
+        result: dict[str, set[str]] = {}
+        for state in states:
+            if state.children:
+                result[state.id] = cls._collect_descendant_ids(state.children)
+                result.update(cls._build_compound_descendants(state.children))
+        return result
+
+    @classmethod
+    def _collect_descendant_ids(cls, states: list[DiagramState]) -> set[str]:
+        """Collect all state IDs in a subtree recursively."""
+        ids: set[str] = set()
+        for state in states:
+            ids.add(state.id)
+            ids.update(cls._collect_descendant_ids(state.children))
+        return ids
 
     def _create_graph(self, name: str) -> pydot.Dot:
         cfg = self.config
@@ -161,6 +186,7 @@ class DotRenderer:
                 has_atomic = True
             elif state.children:
                 subgraph = self._create_compound_subgraph(state)
+                self._compound_parent_graphs[state.id] = parent_graph
                 anchor_nodes = self._create_compound_anchor_nodes(state)
                 self._render_states(
                     state.children,
@@ -451,40 +477,86 @@ class DotRenderer:
         for transition in transitions:
             if transition.is_internal or transition.is_initial:
                 continue
-            for edge in self._create_edges(transition):
+            for edge in self._create_edges(transition, dot=dot):
                 dot.add_edge(edge)
 
-    def _create_edges(self, transition: DiagramTransition) -> list[pydot.Edge]:
+    def _create_edges(
+        self,
+        transition: DiagramTransition,
+        dot: pydot.Dot | None = None,
+    ) -> list[pydot.Edge]:
         """Create pydot.Edge objects for a transition."""
         target_ids: list[str | None] = list(transition.targets) if transition.targets else [None]
 
         cond = ", ".join(transition.guards)
         cond_html = f"<br/>[{_escape_html(cond)}]" if cond else ""
 
-        return [
-            self._create_single_edge(transition, target_id, i, cond_html)
-            for i, target_id in enumerate(target_ids)
-        ]
+        edges: list[pydot.Edge] = []
+        for i, target_id in enumerate(target_ids):
+            edges.extend(self._create_edges_for_target(transition, target_id, i, cond_html, dot))
+        return edges
 
-    def _create_single_edge(
+    def _is_compound_internal_target(self, source_id: str, target_id: str | None) -> bool:
+        """Return True if *source_id* is a compound state and *target_id* lies inside it."""
+        if source_id not in self._compound_ids:
+            return False
+        effective_target = source_id if target_id is None else target_id
+        return effective_target == source_id or effective_target in self._compound_descendants.get(
+            source_id, set()
+        )
+
+    def _create_edges_for_target(
         self,
         transition: DiagramTransition,
         target_id: str | None,
         index: int,
         cond_html: str,
-    ) -> pydot.Edge:
-        """Create a single pydot.Edge for one target of a transition."""
+        dot: pydot.Dot | None = None,
+    ) -> list[pydot.Edge]:
+        """Create one or two pydot.Edge objects for a single transition target.
+
+        Graphviz ignores ``ltail=cluster_X`` and warns ``head is inside tail cluster``
+        whenever the target node is inside ``cluster_X`` (a compound state's self-transition
+        or transition to one of its own descendants).  Routing such edges through an
+        invisible waypoint node placed outside ``cluster_X`` lets Graphviz clip the
+        outgoing segment cleanly at the cluster border with no warnings.
+        """
         src, dst, extra = self._resolve_edge_endpoints(transition, target_id)
-        has_substates = bool(extra)
         html_label = self._build_edge_label(transition.event, cond_html, index)
 
-        return pydot.Edge(
-            src,
-            dst,
-            label=html_label,
-            minlen=2 if has_substates else 1,
-            **extra,
-        )
+        if dot is not None and self._is_compound_internal_target(transition.source, target_id):
+            waypoint_id = f"__edge_{transition.source}_{self._waypoint_counter}"
+            self._waypoint_counter += 1
+            parent_graph = self._compound_parent_graphs.get(transition.source, dot)
+            parent_graph.add_node(
+                pydot.Node(
+                    waypoint_id,
+                    shape="point",
+                    style="invis",
+                    width=0,
+                    height=0,
+                    fixedsize="true",
+                )
+            )
+            out_extra: dict[str, Any] = {"ltail": extra["ltail"]}
+            in_extra: dict[str, Any] = {}
+            if "lhead" in extra:
+                in_extra["lhead"] = extra["lhead"]
+            return [
+                pydot.Edge(src, waypoint_id, arrowhead="none", minlen=1, **out_extra),
+                pydot.Edge(waypoint_id, dst, label=html_label, minlen=1, **in_extra),
+            ]
+
+        has_substates = bool(extra)
+        return [
+            pydot.Edge(
+                src,
+                dst,
+                label=html_label,
+                minlen=2 if has_substates else 1,
+                **extra,
+            )
+        ]
 
     def _resolve_edge_endpoints(
         self,

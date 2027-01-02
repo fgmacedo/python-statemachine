@@ -120,3 +120,109 @@ class TestGraphvizWithoutDot:
         main([self._QUALNAME, str(out)])
 
         assert out.read_text(encoding="utf-8").startswith("digraph TrafficLightMachine {")
+
+
+class TestCompoundSelfAndDescendantDotEdges:
+    """Issue #753: DOT output for compound self/descendant edges and targetless transitions."""
+
+    def test_targetless_compound_transition_extracted_as_internal_action(self):
+        from statemachine.contrib.diagram.extract import extract
+        from statemachine.contrib.diagram.model import ActionType
+
+        from statemachine import State
+        from statemachine import StateChart
+
+        class Ticket(StateChart):
+            class open(State.Compound):
+                new = State(initial=True)
+                escalated = State()
+                work = new.to(escalated)
+
+            closed = State(final=True)
+
+            escalate = open.to(open.escalated)
+            restart = open.to.itself()
+            comment = open.to(None, on="add_comment")
+            noop = open.to(None)
+            close = open.to(closed)
+
+            def add_comment(self): ...
+
+        graph = extract(Ticket)
+        open_state = next(s for s in graph.states if s.id == "open")
+        internal_actions = [a.body for a in open_state.actions if a.type == ActionType.INTERNAL]
+        assert internal_actions == ["comment / add_comment"]
+
+        by_event = {t.event.lower(): t for t in graph.transitions if t.event}
+        assert by_event["comment"].is_internal is True
+        assert by_event["noop"].is_internal is True
+        assert by_event["restart"].is_internal is False
+        assert by_event["escalate"].is_internal is False
+
+    def test_dot_routes_compound_to_descendant_and_self_via_external_waypoints(self):
+        from statemachine import State
+        from statemachine import StateChart
+
+        class Ticket(StateChart):
+            class open(State.Compound):
+                new = State(initial=True)
+                escalated = State()
+                work = new.to(escalated)
+
+            closed = State(final=True)
+
+            escalate = open.to(open.escalated)
+            restart = open.to.itself()
+            comment = open.to(None, on="add_comment")
+            close = open.to(closed)
+
+            def add_comment(self): ...
+
+        dot_source = format(Ticket, "dot")
+        # Targetless transition appears as an action inside cluster_open, not as an edge
+        assert "comment / add_comment" in dot_source
+        assert ">Comment<" not in dot_source
+
+        # Compound-to-descendant and compound-to-self edges route through external waypoints
+        assert "__edge_open_0" in dot_source
+        assert "__edge_open_1" in dot_source
+        assert (
+            'open_anchor_out -> __edge_open_0 [arrowhead=none, minlen=1, ltail="cluster_open"]'
+            in dot_source
+        )
+        assert "__edge_open_0 -> escalated" in dot_source
+        assert (
+            'open_anchor_out -> __edge_open_1 [arrowhead=none, minlen=1, ltail="cluster_open"]'
+            in dot_source
+        )
+        assert "__edge_open_1 -> open_anchor_in" in dot_source
+        assert 'lhead="cluster_open"' in dot_source
+
+        # No edge directly connects an open anchor to a node inside cluster_open with ltail
+        assert "open_anchor_out -> escalated" not in dot_source
+        assert "open_anchor_out -> open_anchor_in" not in dot_source
+
+    def test_dot_nested_compound_waypoint_stays_in_parent_cluster(self):
+        from statemachine import State
+        from statemachine import StateChart
+
+        class Nested(StateChart):
+            class outer(State.Compound, initial=True):
+                class inner(State.Compound, initial=True):
+                    a = State(initial=True)
+                    b = State()
+                    step = a.to(b)
+
+                jump = inner.to(inner.b)
+
+        dot_source = format(Nested, "dot")
+        assert "__edge_inner_0" in dot_source
+        assert (
+            'inner_anchor -> __edge_inner_0 [arrowhead=none, minlen=1, ltail="cluster_inner"]'
+            in dot_source
+        )
+        assert "__edge_inner_0 -> b" in dot_source
+        # Waypoint must be declared inside cluster_outer, before its closing brace
+        outer_start = dot_source.index("subgraph cluster_outer")
+        waypoint_pos = dot_source.index("__edge_inner_0 [")
+        assert waypoint_pos > outer_start

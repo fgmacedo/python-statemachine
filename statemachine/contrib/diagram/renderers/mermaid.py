@@ -295,6 +295,13 @@ class MermaidRenderer:
 
             lines.append(f"{pad}}}")
 
+        actions = [a for a in state.actions if a.type != ActionType.INTERNAL or a.body]
+        if actions:
+            lines.append(f"{pad}note right of {state.id}")
+            for action in actions:
+                lines.append(f"{pad}    {self._format_action(action)}")
+            lines.append(f"{pad}end note")
+
         if state.is_active:
             self._active_ids.append(state.id)
 
@@ -346,6 +353,12 @@ class MermaidRenderer:
                 compound_descendants[sid] = self._all_descendants_map[sid]
                 expanded |= self._all_descendants_map[sid]
 
+        # Mermaid-js 11 only draws the last of multiple self-transitions on the
+        # same compound state.  Merge their labels into a single edge so every
+        # self-transition remains visible.
+        compound_self_labels: dict[str, list[str]] = {}
+        pending: list[tuple[str, str, DiagramTransition | None]] = []
+
         for t in transitions:
             if t.is_initial or t.is_internal:
                 continue
@@ -353,9 +366,7 @@ class MermaidRenderer:
             targets = t.targets if t.targets else [t.source]
 
             # All endpoints must be reachable from this scope
-            if t.source not in expanded:
-                continue
-            if not all(target in expanded for target in targets):
+            if t.source not in expanded or not all(target in expanded for target in targets):
                 continue
 
             # Skip transitions fully internal to a single compound —
@@ -366,13 +377,50 @@ class MermaidRenderer:
             # Resolve endpoints for rendering (redirect compound → initial child)
             source = self._resolve_endpoint(t.source)
             resolved_targets = [self._resolve_endpoint(tid) for tid in targets]
+            self._queue_scope_targets(t, source, resolved_targets, compound_self_labels, pending)
 
-            for target in resolved_targets:
-                key = (source, target, t.event)
-                if key in self._rendered_transitions:
-                    continue
-                self._rendered_transitions.add(key)
-                self._render_single_transition(t, source, target, lines, indent)
+        self._flush_scope_transitions(pending, compound_self_labels, lines, indent)
+
+    def _queue_scope_targets(
+        self,
+        transition: DiagramTransition,
+        source: str,
+        resolved_targets: list[str],
+        compound_self_labels: dict[str, list[str]],
+        pending: list[tuple[str, str, DiagramTransition | None]],
+    ) -> None:
+        for target in resolved_targets:
+            key = (source, target, transition.event)
+            if key in self._rendered_transitions:
+                continue
+            self._rendered_transitions.add(key)
+            if source == target and source in self._all_descendants_map:
+                if source not in compound_self_labels:
+                    compound_self_labels[source] = []
+                    pending.append((source, target, None))
+                label = self._format_transition_label(transition)
+                if label:
+                    compound_self_labels[source].append(label)
+            else:
+                pending.append((source, target, transition))
+
+    def _flush_scope_transitions(
+        self,
+        pending: list[tuple[str, str, DiagramTransition | None]],
+        compound_self_labels: dict[str, list[str]],
+        lines: list[str],
+        indent: int,
+    ) -> None:
+        pad = "    " * indent
+        for source, target, transition in pending:
+            if transition is None:
+                merged = ", ".join(compound_self_labels[source])
+                if merged:
+                    lines.append(f"{pad}{source} --> {target} : {merged}")
+                else:
+                    lines.append(f"{pad}{source} --> {target}")
+            else:
+                self._render_single_transition(transition, source, target, lines, indent)
 
     @staticmethod
     def _is_fully_internal(
@@ -386,6 +434,15 @@ class MermaidRenderer:
                 return True
         return False
 
+    @staticmethod
+    def _format_transition_label(transition: DiagramTransition) -> str:
+        label_parts: list[str] = []
+        if transition.event:
+            label_parts.append(transition.event)
+        if transition.guards:
+            label_parts.append(f"[{', '.join(transition.guards)}]")
+        return " ".join(label_parts)
+
     def _render_single_transition(
         self,
         transition: DiagramTransition,
@@ -395,13 +452,7 @@ class MermaidRenderer:
         indent: int,
     ) -> None:
         pad = "    " * indent
-        label_parts: list[str] = []
-        if transition.event:
-            label_parts.append(transition.event)
-        if transition.guards:
-            label_parts.append(f"[{', '.join(transition.guards)}]")
-
-        label = " ".join(label_parts)
+        label = self._format_transition_label(transition)
         if label:
             lines.append(f"{pad}{source} --> {target} : {label}")
         else:

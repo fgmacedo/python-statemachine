@@ -101,15 +101,22 @@ the command line.
 | `dot` | | [Graphviz DOT](https://graphviz.org/doc/info/lang.html) language source | pydot |
 | `svg` | | SVG markup (generated via DOT) | pydot, Graphviz |
 
-[^mermaid]: Mermaid has a known rendering bug
-    ([mermaid-js/mermaid#4052](https://github.com/mermaid-js/mermaid/issues/4052))
-    where transitions targeting or originating from a compound state inside a
-    parallel region crash the renderer.  As a workaround, the `MermaidRenderer`
-    redirects such transitions to the compound's initial child state.  The
-    visual result is equivalent — Mermaid draws the arrow crossing into the
-    compound boundary — but the arrow points to the child rather than the
-    compound border.  This workaround will be revisited when the upstream bug
-    is resolved.
+[^mermaid]: Mermaid has a few known `stateDiagram-v2` rendering limitations:
+
+    - Transitions targeting or originating from a compound state inside a
+      parallel region crash the renderer
+      ([mermaid-js/mermaid#4052](https://github.com/mermaid-js/mermaid/issues/4052)).
+      As a workaround, the `MermaidRenderer` redirects such transitions to the
+      compound's initial child state.  The visual result is equivalent — Mermaid
+      draws the arrow crossing into the compound boundary — but the arrow points
+      to the child rather than the compound border.
+    - Mermaid-js 11 only draws the last of multiple self-transitions on the same
+      compound state, so `MermaidRenderer` merges their labels onto a single
+      self-loop edge.
+    - Mermaid-js 11 cannot draw an arrow from a compound state directly to one
+      of its own descendants (it renders the transition label without an arrow).
+      Use the Graphviz (`dot`/`svg`) renderer when compound-to-descendant edges
+      must be drawn clearly.
 
 
 ### Using `format()`
