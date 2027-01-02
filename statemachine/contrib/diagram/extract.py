@@ -83,6 +83,16 @@ def _actions_getter(machine: "MachineRef"):
     return getter
 
 
+def _is_internal_diagram_transition(transition: "Transition") -> bool:
+    """Return True for transitions that exit and enter no state.
+
+    Both atomic ``internal=True`` self-transitions and targetless transitions
+    (``to(None)``) leave the active configuration unchanged, so they are drawn
+    as internal actions inside the state rather than as transition edges.
+    """
+    return transition.is_atomic_internal_self or not transition.targets
+
+
 def _extract_state_actions(state: "State", getter) -> list[DiagramAction]:
     actions: list[DiagramAction] = []
 
@@ -95,7 +105,7 @@ def _extract_state_actions(state: "State", getter) -> list[DiagramAction]:
         actions.append(DiagramAction(type=ActionType.EXIT, body=exit_))
 
     for transition in state.transitions:
-        if transition.is_atomic_internal_self:
+        if _is_internal_diagram_transition(transition):
             on_text = str(getter(transition.on))
             if on_text:
                 actions.append(
@@ -187,7 +197,7 @@ def _extract_transitions_from_state(
                 event=_format_event_names(transition),
                 guards=cond_strs,
                 actions=actions,
-                is_internal=transition.is_atomic_internal_self,
+                is_internal=_is_internal_diagram_transition(transition),
                 is_initial=transition.initial,
             )
         )

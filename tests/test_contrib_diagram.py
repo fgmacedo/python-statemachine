@@ -2164,3 +2164,34 @@ def test_state_outside_a_region_is_not_drawn_inside_it():
     assert {"b1", "b2"} <= members["cluster_b"]
     assert "off" not in members["cluster_b"]
     assert "off" not in members["cluster_p"]
+
+
+def test_compound_self_and_descendant_edges_emit_no_graphviz_warning():
+    """Issue #753: compound-to-descendant and compound self-transitions produce no dot warnings."""
+    import subprocess
+
+    class Ticket(StateChart):
+        class open(State.Compound):
+            new = State(initial=True)
+            escalated = State()
+            work = new.to(escalated)
+
+        closed = State(final=True)
+
+        escalate = open.to(open.escalated)
+        restart = open.to.itself()
+        comment = open.to(None, on="add_comment")
+        close = open.to(closed)
+
+        def add_comment(self): ...
+
+    dot_source = format(Ticket, "dot")
+    proc = subprocess.run(
+        ["dot", "-Tsvg"],
+        input=dot_source.encode("utf-8"),
+        capture_output=True,
+        check=True,
+    )
+    assert proc.stderr == b""
+    assert b"<svg" in proc.stdout
+    assert "comment / add_comment" in dot_source

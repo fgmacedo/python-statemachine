@@ -880,3 +880,68 @@ class TestMermaidRendererIntegration:
         sm.send("cycle")
         result = MermaidGraphMachine(sm).get_mermaid()
         assert "class yellow active" in result
+
+    def test_compound_targetless_action_and_self_transitions(self):
+        """Issue #753: targetless compound transition is shown as an action, not a self-edge."""
+
+        class Ticket(StateChart):
+            class open(State.Compound):
+                new = State(initial=True)
+                escalated = State()
+                work = new.to(escalated)
+
+            closed = State(final=True)
+
+            escalate = open.to(open.escalated)
+            restart = open.to.itself()
+            comment = open.to(None, on="add_comment")
+            close = open.to(closed)
+
+            def add_comment(self): ...
+
+        result = format(Ticket, "mermaid")
+        assert "note right of open\n        comment / add_comment\n    end note" in result
+        assert "open --> open : Restart" in result
+        assert "open --> open : Comment" not in result
+        assert "open --> escalated : Escalate" in result
+        assert "open --> closed : Close" in result
+
+    def test_multiple_compound_self_transitions_merged(self):
+        """Issue #753: multiple self-transitions on a compound state are merged onto one edge."""
+
+        class MultiSelf(StateChart):
+            class open(State.Compound, initial=True):
+                new = State(initial=True)
+
+            closed = State(final=True)
+
+            restart = open.to.itself()
+            retry = open.to.itself()
+            close = open.to(closed)
+
+        result = format(MultiSelf, "mermaid")
+        assert "open --> open : Restart, Retry" in result
+        assert result.count("open --> open") == 1
+
+    def test_eventless_compound_self_transition(self):
+        """An unlabeled compound self-transition emits an arrow without a trailing colon."""
+        graph = DiagramGraph(
+            name="UnlabeledCompoundSelf",
+            states=[
+                DiagramState(
+                    id="comp",
+                    name="Comp",
+                    type=StateType.REGULAR,
+                    is_initial=True,
+                    children=[
+                        DiagramState(id="c1", name="C1", type=StateType.REGULAR, is_initial=True),
+                    ],
+                ),
+            ],
+            transitions=[
+                DiagramTransition(source="comp", targets=["comp"], event=""),
+            ],
+            compound_state_ids={"comp"},
+        )
+        result = MermaidRenderer().render(graph)
+        assert "    comp --> comp\n" in result
