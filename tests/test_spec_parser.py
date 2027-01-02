@@ -1,13 +1,28 @@
 import asyncio
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
 from statemachine.spec_parser import Functions
+from statemachine.spec_parser import UnsupportedExpression
 from statemachine.spec_parser import operator_mapping
 from statemachine.spec_parser import parse_boolean_expr
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+INVALID_IN_CALLS = [
+    "In()",
+    "In(b)",
+    "In(1 + 1)",
+    "In(1)",
+    "In('a', b)",
+    "In('a', None)",
+    "In(*ids)",
+    "In(state_id='b')",
+    "In('a', state_id='b')",
+    "In(**ids)",
+]
 
 
 def variable_hook(
@@ -384,3 +399,27 @@ def test_functions_get_unknown_raises():
     """Functions.get raises ValueError for unknown functions."""
     with pytest.raises(ValueError, match="Unsupported function"):
         Functions.get("nonexistent_function")
+
+
+@pytest.mark.parametrize("expression", INVALID_IN_CALLS)
+def test_invalid_in_call_is_rejected(expression):
+    with pytest.raises(UnsupportedExpression):
+        parse_boolean_expr(expression, variable_hook, operator_mapping)
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("In('a')", True),
+        ("In('a', 'b')", True),
+        ("In('a', 'c')", False),
+        ("In('c')", False),
+        ("not In('c') and In('b')", True),
+    ],
+)
+def test_in_call_requires_all_states(expression, expected):
+    machine = SimpleNamespace(configuration=[SimpleNamespace(id="a"), SimpleNamespace(id="b")])
+
+    parsed = parse_boolean_expr(expression, variable_hook, operator_mapping)
+
+    assert parsed(machine=machine) is expected

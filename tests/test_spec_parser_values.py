@@ -2,7 +2,10 @@
 AST-allowlist evaluator used to avoid ``eval`` on SCXML datamodel expressions)."""
 
 import pytest
+from statemachine.spec_parser import UnsupportedExpression
 from statemachine.spec_parser import parse_expr
+
+from tests.test_spec_parser import INVALID_IN_CALLS
 
 
 def hook_from(values: dict):
@@ -185,6 +188,11 @@ class TestRejectedExpressions:
     def test_unknown_function_rejected(self):
         with pytest.raises(ValueError, match="Unsupported function"):
             parse_expr("open('f')", hook_from({}))
+
+    @pytest.mark.parametrize("expr", INVALID_IN_CALLS)
+    def test_invalid_in_call_rejected(self, expr):
+        with pytest.raises(UnsupportedExpression):
+            parse_expr(expr, hook_from({"b": "b", "ids": ["b"]}))
 
     def test_empty_expression_raises_syntax_error(self):
         with pytest.raises(SyntaxError):

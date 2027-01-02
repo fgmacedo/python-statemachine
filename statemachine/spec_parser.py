@@ -162,6 +162,9 @@ class InState:
 
 @Functions.register("in")
 def build_in_call(*state_ids: str) -> Callable:
+    if not state_ids or not all(isinstance(state_id, str) for state_id in state_ids):
+        raise UnsupportedExpression("In() requires one or more state ids, given as strings")
+
     state_ids_set = set(state_ids)
 
     def decorated(*args, **kwargs):
@@ -312,13 +315,17 @@ def build_expression(  # noqa: C901
                 left_expr = right_expr
                 expressions.append(expression)
             return reduce(custom_and, expressions)
-        case ast.Call(func=ast.Name(id=func_id)):
+        case ast.Call(func=ast.Name(id=func_id), args=args, keywords=keywords):
             # Only allowlisted functions from the registry (e.g. ``In(...)``) are
             # callable. Method calls (``obj.method()``) have an ``ast.Attribute``
             # func and fall through to the ``case _`` guard below — this prevents
             # using calls as a sandbox-escape vector.
             constructor = Functions.get(func_id)
-            params = [arg.value for arg in node.args if isinstance(arg, ast.Constant)]
+            params = [arg.value for arg in args if isinstance(arg, ast.Constant)]
+            if keywords or len(params) != len(args):
+                raise UnsupportedExpression(
+                    f"{func_id}() only accepts constant positional arguments"
+                )
             return constructor(*params)
         case ast.UnaryOp(op=ast.Not()):
             return operator_mapping[type(node.op)](recurse(node.operand))
